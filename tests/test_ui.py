@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import http.client
 import io
@@ -2829,6 +2830,66 @@ def test_a_client_that_resets_while_sending_logs_nothing_and_gets_no_answer(
     time.sleep(0.2)  # the server is reading by now; if it isn't, the reset meets it there
     reset(conn)
     handled.wait()
+    assert handled.answers == []
+    assert not caplog.records and capsys.readouterr().err == ""
+
+
+def saved_files(site) -> dict[str, bytes]:
+    root = site.tmp_path
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+CV = b"Ada Lovelace\nBuilt agents at Acme."
+
+
+@pytest.mark.parametrize(
+    "path, kind, body",
+    [
+        ("/api/onboarding/files/resume", "application/octet-stream", CV),
+        ("/api/onboarding/files/cover_letter", "application/octet-stream", CV),
+        ("/api/onboarding/attachments", "application/octet-stream", CV),
+        ("/api/review/upload", "application/octet-stream", CV),
+        (
+            "/api/review/upload",
+            "application/json",
+            json.dumps({"name": "cv.txt", "data": base64.b64encode(CV).decode()}).encode(),
+        ),
+        # what every other action sends: whole as JSON, but shorter than it said it would be
+        (
+            "/api/onboarding/answer",
+            "application/json",
+            json.dumps({"step": "fields", "value": ["Space Tech"]}).encode(),
+        ),
+    ],
+    ids=[
+        "resume",
+        "cover letter",
+        "attachment",
+        "packet upload",
+        "packet upload as JSON",
+        "answer",
+    ],
+)
+def test_a_body_cut_off_partway_changes_nothing_and_logs_nothing(
+    site, handled, caplog, capsys, path, kind, body
+):
+    # An earlier file, to be replaced by the one that is cut off.
+    earlier = b"The resume saved before."
+    assert upload(site, "resume", earlier, name="cv.txt")[0] == 200
+    handled.wait()
+    before = saved_files(site)
+    assert before["onboarding/resume.txt"] == earlier
+    handled.answers.clear()
+    head = (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{site.port}\r\n"
+        f"X-Job-Pipeline-Token: {site.app.token}\r\nContent-Type: {kind}\r\n"
+        f"X-File-Name: cv.txt\r\nContent-Length: {len(body) + 1}\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", site.port), timeout=10) as conn:
+        conn.sendall(head.encode() + body)
+        conn.shutdown(socket.SHUT_WR)  # ends in order, one byte short: no reset to notice
+        handled.wait()
+    assert saved_files(site) == before
     assert handled.answers == []
     assert not caplog.records and capsys.readouterr().err == ""
 
