@@ -6,6 +6,8 @@ import math
 import os
 import re
 import shutil
+import socket
+import struct
 import sys
 import threading
 import time
@@ -1274,7 +1276,7 @@ def site(jobs, tmp_path):
         app=app, ws=ws, port=server.server_address[1], launch=launch, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
         onboarding=tmp_path / "onboarding", titles=titles, commute=commute, tmp_path=tmp_path,
-        rescan=rescan, variants=variants, kinds=kinds,
+        rescan=rescan, variants=variants, kinds=kinds, server=server,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -2752,6 +2754,98 @@ def test_a_file_error_answers_a_plain_message_and_logs_the_path(site, caplog):
     status, _, body = call(site, "GET", "/api/jobs")
     assert status == 500 and body["error"] == ui.FILE_TROUBLE
     assert logged_file(caplog) == str(site.tmp_path / "prefs.yaml")
+
+
+@pytest.fixture
+def handled(site, monkeypatch):
+    """What the server did with the requests of clients that may be gone: the status of each
+    answer it began, and wait(), which returns once it is done with the next request."""
+    done, answers = threading.Semaphore(0), []
+    shutdown_request, send_response = site.server.shutdown_request, ui.Handler.send_response
+
+    def closed(request):  # the last thing socketserver does, after printing any traceback
+        shutdown_request(request)
+        done.release()
+
+    def answer(self, code, message=None):
+        answers.append(int(code))
+        send_response(self, code, message)
+
+    monkeypatch.setattr(site.server, "shutdown_request", closed)
+    monkeypatch.setattr(ui.Handler, "send_response", answer)
+
+    def wait():
+        assert done.acquire(timeout=10)
+
+    return SimpleNamespace(answers=answers, wait=wait)
+
+
+def reset(conn: socket.socket) -> None:
+    """Close conn as a browser that drops a request can: with a reset."""
+    # two shorts on Windows, two ints elsewhere
+    linger = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "error", [BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError]
+)
+@pytest.mark.parametrize("path, status", [("/app.css", 200), ("/missing", 404)])
+def test_a_client_gone_before_its_answer_logs_nothing_and_gets_no_second_one(
+    site, handled, monkeypatch, caplog, capsys, error, path, status
+):
+    class Dropped(socket.socket):
+        def sendall(self, *args):  # each system has its own error for this
+            raise error("the client is gone")
+
+    accept = site.server.get_request
+
+    def dropped():
+        conn, address = accept()
+        return Dropped(fileno=conn.detach()), address
+
+    monkeypatch.setattr(site.server, "get_request", dropped)
+    with pytest.raises((http.client.HTTPException, OSError)):
+        call(site, "GET", path)
+    handled.wait()
+    assert handled.answers == [status]
+    assert not caplog.records and capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "GET /app",  # still sending its request line
+        "POST /api/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Job-Pipeline-Token: {token}\r\n"
+        "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",  # and its body
+    ],
+)
+def test_a_client_that_resets_while_sending_logs_nothing_and_gets_no_answer(
+    site, handled, caplog, capsys, sent
+):
+    conn = socket.create_connection(("127.0.0.1", site.port), timeout=10)
+    conn.sendall(sent.format(port=site.port, token=site.app.token).encode())
+    time.sleep(0.2)  # the server is reading by now; if it isn't, the reset meets it there
+    reset(conn)
+    handled.wait()
+    assert handled.answers == []
+    assert not caplog.records and capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "error", [BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError]
+)
+def test_a_connection_the_server_itself_loses_is_logged_and_answered(site, caplog, error):
+    lost = error("the board hung up")
+
+    def unreachable():
+        raise lost
+
+    site.ws.prefs = unreachable
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and body["error"] == ui.FILE_TROUBLE
+    assert [r.exc_info[1] for r in caplog.records if r.exc_info] == [lost]
 
 
 def test_a_broken_job_database_answers_without_its_path_and_logs_it(site, caplog):
@@ -4248,7 +4342,7 @@ def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_fil
     real = shutil.copyfileobj
 
     def copy(src, dst, *args):
-        if type(dst).__module__ == "socketserver":  # the reply, not a zip or sheet being built
+        if isinstance(dst, ui._ClientFile):  # the reply, not a zip or sheet being built
             streamed.append(src.tell())  # sent from the start of a file, not held as bytes
         return real(src, dst, *args)
 
@@ -4272,7 +4366,7 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
     real = shutil.copyfileobj
 
     def hang_up(src, dst, *args):
-        if type(dst).__module__ != "socketserver":  # a zip or sheet being built
+        if not isinstance(dst, ui._ClientFile):  # a zip or sheet being built
             return real(src, dst, *args)
         calls.append(src)
         raise ConnectionResetError("the browser went away")
@@ -7759,10 +7853,19 @@ def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, br
         if src.read_bytes() == resume.read_bytes():
             versions.append(src)
             return write_pdf(out / "rendered.pdf", len(versions))
-        letter_may_finish.wait(30)
         return write_pdf(out / "rendered.pdf", 9)
 
     with_pdfs(site, {"Fake": export})
+    make_pdf = site.ws.previews.pdf
+
+    def pdf(docx):
+        # Held here, not in export: renders run one at a time, so a letter held while it
+        # renders would keep the resume waiting whenever its request came first.
+        if docx.name != resume.name:
+            letter_may_finish.wait(30)
+        return make_pdf(docx)
+
+    site.ws.previews.pdf = pdf
     page = jobs_page(site, browser)
     loads = []
 
