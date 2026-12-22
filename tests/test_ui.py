@@ -7853,10 +7853,19 @@ def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, br
         if src.read_bytes() == resume.read_bytes():
             versions.append(src)
             return write_pdf(out / "rendered.pdf", len(versions))
-        letter_may_finish.wait(30)
         return write_pdf(out / "rendered.pdf", 9)
 
     with_pdfs(site, {"Fake": export})
+    make_pdf = site.ws.previews.pdf
+
+    def pdf(docx):
+        # Held here, not in export: renders run one at a time, so a letter held while it
+        # renders would keep the resume waiting whenever its request came first.
+        if docx.name != resume.name:
+            letter_may_finish.wait(30)
+        return make_pdf(docx)
+
+    site.ws.previews.pdf = pdf
     page = jobs_page(site, browser)
     loads = []
 
