@@ -47,7 +47,7 @@ The same steps work on Windows, macOS and Linux.
    git clone https://github.com/grffn9/job-pipeline.git
    cd job-pipeline
    uv sync
-   uv sync --extra fill   # optional: Playwright, for `apply --fill`
+   uv sync --extra fill   # optional: Playwright, for `apply --fill` and `--agent-fill`
    npm ci                 # model-backends (Node 24+), which AI calls and connections go through
    ```
 

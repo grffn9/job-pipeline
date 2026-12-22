@@ -254,9 +254,12 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
   SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
-  read, for the review's Read it in a browser; on a sign-in or check it stops, and in a
-  terminal `wait_for_person` opens the form on the agent's profile (`fill.hold`) for the person to
-  clear it, then resumes the agent on Enter.
+  read, for the review's Read it in a browser; every fill runs in a browser job-pipeline opened
+  (`fill.shared`), since one the agent opens closes with its run, and in the packet's
+  `.work/uploads/`, the only folder Playwright MCP then uploads from; on a sign-in or check it
+  stops, and in a terminal `wait_for_person` opens the form on the agent's profile (a tab of that
+  browser, or `fill.hold` for a read) for the person to clear it, then resumes the agent on Enter;
+  `tests/test_live_agent_fill.py` is the opt-in check with the real agent on a local form.
 - Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
   the prior-interview log in the account's jobs.db; `interview_prep.py` makes and saves practice
   questions and advice (`interview_prep.json`); `interview_api.py` is the section's request

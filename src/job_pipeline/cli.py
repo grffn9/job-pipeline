@@ -1554,7 +1554,9 @@ class _AgentForm:
         """The agent stopped on blocker: True once the person cleared it (in browser, else one
         opened for it) and wants it run again."""
         _print(f"  - {self.label}: stopped by {blocker}")
-        if blocker.startswith("timed out"):  # not something the person can clear
+        if (
+            blocker.startswith("timed out") or blocker == agent_fill.NO_TOOLS
+        ):  # not something the person can clear
             return False
         if not _clear_blocker(self.row["id"], self.url, blocker, self.handed, browser):
             return False
@@ -3178,8 +3180,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fill unreadable forms (Workday, Oracle, SmartRecruiters, Eightfold, llm) "
         "with a locked-down browser agent (Claude Code + Playwright MCP) from applicant.yaml "
-        "and the packet, stopping before Submit; several jobs' forms are filled one after another "
-        "in tabs of one browser, which needs the fill extra (experimental)",
+        "and the packet, stopping before Submit, one after another in tabs of one browser that "
+        "stays open for you; needs the fill extra (experimental)",
     )
     a.add_argument(
         "--dry-run",

@@ -2945,6 +2945,17 @@ def test_apply_agent_fill_stops_when_the_person_says_so(blocked, capsys):
     assert len(shows(blocked)) == 1 and len(blocked.agent_runs) == 1
 
 
+def test_apply_agent_fill_does_not_hand_over_a_browser_that_did_not_start(several, capsys):
+    from job_pipeline import agent_fill
+
+    ready(several, 3, "3_Acme_AIEngineer")
+    several.stopped["77"] = [agent_fill.NO_TOOLS]
+    assert run_apply(several, "3", "--agent-fill") == 1
+    assert shows(several) == [] and len(several.agent_runs) == 1
+    out = capsys.readouterr().out
+    assert agent_fill.NO_TOOLS in out and "filled in visible browser" not in out
+
+
 def test_apply_agent_fill_gives_up_after_handing_over_a_few_times(blocked, capsys):
     from job_pipeline import agent_fill
 

@@ -84,6 +84,13 @@ _STOPPED_RE = re.compile(
 )
 # What a STOPPED line names that is none of a CAPTCHA, sign-in or code.
 OTHER_BLOCKER = "a step for you to complete"
+# What it names when Playwright MCP wasn't there: nothing on the page for the person to clear.
+NO_TOOLS = "the browser tools not starting (run it again)"
+_NO_TOOLS_RE = re.compile(r"\bbrowser tools?\b", re.IGNORECASE)
+
+# Milliseconds Claude Code waits for Playwright MCP to start, unless MCP_TIMEOUT is set: past
+# its own 30 seconds, which npx on a busy computer outlasts, it runs without the browser tools.
+MCP_START_MS = 90_000
 
 
 # The @playwright/mcp release the browser agent runs. The Docker image installs this one
@@ -292,6 +299,7 @@ Apply URL: {url}
    or any final submission button. Leave the page ready for the human applicant to review.
 3. STOP IMMEDIATELY if you hit any sign-in, login, account creation step, CAPTCHA, bot check,
    or verification code. Report: "STOPPED: <blocker>" and do not attempt to bypass it.
+   If you have no browser tools to use, report: "STOPPED: no browser tools".
 4. NEVER touch, fill, or answer any voluntary self-identification, demographic, diversity,
    or EEO questions (gender, race, ethnicity, veteran status, disability status, pronouns).
 5. NEVER answer any legal, attestation, acknowledgment, consent, or certification questions
@@ -312,12 +320,14 @@ asked), fill any matching essay drafts, and report actions taken and fields left
 
 def _blocker(output: str) -> str | None:
     """What the agent stopped on, from the first "STOPPED:" line of its output (None without
-    one): a CAPTCHA, a sign-in or a code when that line names one, else OTHER_BLOCKER. Words
-    like "login" anywhere else in the output are the agent's report, not a stop."""
+    one): a CAPTCHA, a sign-in, a code or NO_TOOLS when that line names one, else OTHER_BLOCKER.
+    Words like "login" anywhere else in the output are the agent's report, not a stop."""
     stopped = _STOPPED_RE.search(output)
     if not stopped:
         return None
     what = stopped["what"]
+    if _NO_TOOLS_RE.search(what):
+        return NO_TOOLS
     if _CAPTCHA_ALERT_RE.search(what):
         return "a CAPTCHA (a bot check for you to complete)"
     if _SIGN_IN_ALERT_RE.search(what):
@@ -361,6 +371,12 @@ def parse_form_response(output: str) -> tuple[list[forms.Field], str, str | None
     return fields, text, blocker
 
 
+def _agent_env() -> dict[str, str]:
+    """The environment an agent gets (agent.child_env), with time for Playwright MCP to start."""
+    wait = (os.environ.get("MCP_TIMEOUT") or "").strip() or str(MCP_START_MS)
+    return {**agent.child_env(), "MCP_TIMEOUT": wait}
+
+
 @dataclass
 class AgentFillResult:
     stopped: str | None
@@ -396,6 +412,7 @@ def read_form(
         cwd=log_dir,
         log_dir=run_log_dir,
         timeout=timeout,
+        env=_agent_env(),
     )
     if res.timed_out:
         return [], "", "timed out while reading the application form"
@@ -461,6 +478,7 @@ def run_agent_fill(
         cwd=uploads,
         log_dir=run_log_dir,
         timeout=timeout,
+        env=_agent_env(),
     )
     if res.timed_out:
         return AgentFillResult(stopped="timed out", output=res.out, success=False)

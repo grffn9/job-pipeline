@@ -646,3 +646,50 @@ def test_a_missing_or_broken_form_read_loads_as_none(tmp_path):
     for text in ("{", "[]", '{"fields": "x"}', '{"fields": [{"kind": "long"}]}'):
         (tmp_path / "bad.json").write_text(text, encoding="utf-8")
         assert agent_fill.load_form(tmp_path / "bad.json") is None
+
+
+# ---------------------------------------------------------------- a slow Playwright MCP
+
+
+@pytest.mark.parametrize("asked, waits", [(None, "90000"), ("5000", "5000")])
+@pytest.mark.parametrize("run", ["read", "fill"])
+def test_a_browser_run_waits_for_a_slow_playwright_mcp(
+    on_path, documents, monkeypatch, tmp_path, run, asked, waits
+):
+    """Claude Code starts without the browser tools once MCP_TIMEOUT (30 seconds unset) is up."""
+    if asked:
+        monkeypatch.setenv("MCP_TIMEOUT", asked)
+    else:
+        monkeypatch.delenv("MCP_TIMEOUT", raising=False)
+    monkeypatch.setenv("JOB_PIPELINE_DB", "real.db")
+    envs = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        envs.append(env)
+        return agent.RunResult(0, False, "[]", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    if run == "read":
+        agent_fill.read_form(url, spec, tmp_path)
+    else:
+        agent_fill.run_agent_fill(url, ADA, RESUME, None, "", spec, tmp_path)
+    [env] = envs
+    assert env["MCP_TIMEOUT"] == waits
+    assert "JOB_PIPELINE_DB" not in env  # still only what an agent may have
+
+
+def test_a_fill_without_browser_tools_is_not_a_filled_form(
+    on_path, documents, monkeypatch, tmp_path
+):
+    prompts = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        prompts.append(prompt)
+        return agent.RunResult(0, False, "STOPPED: no browser tools\nNothing was opened.", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    spec = agent.AgentSpec("claude")
+    res = agent_fill.run_agent_fill("https://x.test/a", ADA, RESUME, None, "", spec, tmp_path)
+    assert '"STOPPED: no browser tools"' in prompts[0]
+    assert res.stopped == agent_fill.NO_TOOLS and not res.success
