@@ -718,6 +718,7 @@ function wire() {
     }
     button.disabled = false;
   });
+  $("#script-note").hidden = true; // the forms work from here on
 }
 
 async function start() {

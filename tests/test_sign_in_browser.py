@@ -170,6 +170,59 @@ def test_the_sign_in_form_works_before_the_page_knows_who_is_signed_in(server, b
     assert "password" not in page.url  # the browser's own submit would put it there
 
 
+def submit_without_the_script(page, form_id):
+    """Fill in every field of a form whose script never loaded and submit it both ways a person
+    can, by its button and by Enter; what the browser asked the server for because of it."""
+    form = page.locator(f"#{form_id}")
+    # only the script shows the page's other forms: show this one as if it had
+    form.evaluate("""form => {
+        for (let el = form; el; el = el.parentElement) el.hidden = false;
+    }""")
+    inputs = form.locator("input")
+    for i in range(inputs.count()):
+        inputs.nth(i).fill(f"secret{i}@example.com")
+    asked = []
+    page.on("request", lambda r: asked.append(f"{r.method} {r.url} {r.post_data}"))
+    form.locator("button[type=submit]").click()
+    page.wait_for_timeout(300)  # a submit's navigation would have started by now
+    if form.count():
+        inputs.last.press("Enter")
+        page.wait_for_timeout(300)
+    return asked
+
+
+@pytest.mark.parametrize("form_id", ["form-signin", "form-signup", "form-reset", "form-forgot"])
+def test_sign_in_fields_stay_put_when_the_script_does_not_load(server, browser, form_id):
+    page = browser.new_page()
+    page.route("**/signin.js", lambda route: route.abort())
+    page.goto(server + "/signin")
+    assert submit_without_the_script(page, form_id) == []
+    assert page.url == server + "/signin"
+    expect(page.locator("#script-note")).to_be_visible()
+    expect(page.locator("#script-note")).to_contain_text("Reload the page")
+
+
+def test_account_fields_stay_put_when_the_script_does_not_load(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin#signup")
+    expect(page.locator("#script-note")).to_have_attribute(
+        "hidden", ""
+    )  # the script loaded: nothing to say
+    sign_up(page, "Owner", OWNER)
+    expect(page).to_have_url(server + "/")
+    page.goto(server + "/account")
+    expect(page.locator("#me-email")).to_have_text(OWNER)
+    expect(page.locator("#script-note")).to_have_attribute("hidden", "")
+    page.route("**/account.js", lambda route: route.abort())
+    for form_id in ("password-form", "invite-form"):
+        page.goto("about:blank")
+        page.goto(server + "/account")
+        assert submit_without_the_script(page, form_id) == []
+        assert page.url == server + "/account"
+        expect(page.locator("#script-note")).to_be_visible()
+        expect(page.locator("#script-note")).to_contain_text("Reload the page")
+
+
 def test_emailed_links_in_a_browser(tmp_path, browser):
     """Invite, verify and forgotten-password links as they are mailed, opened from another site."""
     sent = []
