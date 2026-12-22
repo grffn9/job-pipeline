@@ -332,25 +332,27 @@ How it works:
    sponsorship, and left when either answer is unstated), uploads the packet's resume (and cover
    letter where asked), and enters drafted essay answers.
 4. **Hands over for submission**: The agent never submits the application. The visible browser
-   remains open for you to verify the answers, complete any remaining fields, and submit.
+   remains open until you close it, for you to verify the answers, complete any remaining fields,
+   and submit. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser on
+   the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
+   127.0.0.1, open only while that browser is, since a browser the agent opened itself would close
+   with its run. Forms the builds couldn't read are read before it opens.
 
 **Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
 first, then have the agent fill each form in turn, each in its own tab of one browser that stays
 open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
 on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
-was filled cleanly. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser
-on the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
-127.0.0.1, open only while that browser is. Forms the builds couldn't read are read before it opens.
+was filled cleanly.
 
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
 or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,
-it opens the form in a browser on the same browser profile the agent uses (`browser-profile/`,
-or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step yourself in that browser, then
-press Enter in the terminal: the browser closes and the agent runs again from the same profile,
-signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
+it opens the form in a tab of that browser (or, while reading the form, in a browser on the same
+profile, `browser-profile/` or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step
+yourself there, then press Enter in the terminal: that tab or browser closes and the agent runs
+again, signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
 hands over at most three times per fill. The agent itself never signs in, creates an account or
-solves a check, and still stops before Submit. Opening that browser needs Playwright
-(`uv sync --extra fill`); a run with no terminal (from a pipe or the ui) stops as before.
+solves a check, and still stops before Submit. A run with no terminal (from a pipe or the ui)
+doesn't hand over: it reports the step it stopped on.
 The read during a new job's build doesn't hand over itself: when it stops on such a step, the
 build goes on with the form unread (notes.md flags `application form read stopped`), and the fill
 step right after reads the form again first, handing that step to you as above and checking its
@@ -367,6 +369,8 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
 - **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
   `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
+- **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume
+  and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
   EEO questions (race, gender, veteran status, disability, pronouns) are never touched.

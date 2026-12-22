@@ -1,6 +1,7 @@
 """`apply --agent-fill`: fill unreadable application forms with a locked-down browser agent.
 
-Runs Claude Code with a Playwright MCP server attached to a visible browser:
+Runs Claude Code with a Playwright MCP server attached to a visible browser, which for a fill is
+one job-pipeline opened (fill.Shared), so the filled form stays open when the agent's run ends:
 - --strict-mcp-config with only the Playwright MCP server
 - Only Playwright browser tools allowed, with browser_evaluate and run-code tools denied
 - --permission-mode dontAsk
@@ -40,6 +41,7 @@ SAFE_BROWSER_TOOLS = (
     "browser_type",
     "browser_select_option",
     "browser_hover",
+    "browser_fill_form",
     "browser_file_upload",
     "browser_tabs",
     "browser_wait_for",
@@ -401,6 +403,19 @@ def read_form(
     return parse_form_response(res.out)
 
 
+def _uploads(folder: Path, resume: Path, letter: Path | None) -> tuple[Path, Path | None]:
+    """resume and letter copied into folder, emptied first, for the agent to upload: Playwright
+    MCP refuses a file outside the folder the agent runs in, so it runs in this one, which holds
+    nothing else of the packet's."""
+    shutil.rmtree(folder, ignore_errors=True)  # an earlier run's
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def copy(doc: Path) -> Path:
+        return Path(shutil.copyfile(doc, folder / doc.name))
+
+    return copy(resume), copy(letter) if letter else None
+
+
 def run_agent_fill(
     url: str,
     person: Applicant,
@@ -417,7 +432,8 @@ def run_agent_fill(
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
     the blocker the person cleared since the last run), in a new tab of the browser open at
-    endpoint (fill.Shared) when given, else in a browser of its own."""
+    endpoint (fill.Shared) when given, else in a browser of its own, which closes with the
+    filled form as the run ends."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     cfg = mcp_config(
@@ -426,6 +442,8 @@ def run_agent_fill(
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     argv = agent_fill_argv(spec, cfg_file)
+    uploads = log_dir / "uploads"
+    resume, letter = _uploads(uploads, resume, letter)
     prompt = fill_form_prompt(
         url,
         person,
@@ -440,7 +458,7 @@ def run_agent_fill(
     res = agent.run_headless(
         argv,
         prompt,
-        cwd=log_dir,
+        cwd=uploads,
         log_dir=run_log_dir,
         timeout=timeout,
     )
