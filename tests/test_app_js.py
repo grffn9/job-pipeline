@@ -633,24 +633,36 @@ def test_the_review_says_while_the_ai_revises_a_piece():
 # --- the review's PDFs, where the server can make them ---
 
 
+def pdf_review(**versions):
+    """#12's review with a PDF of each document, at the version of its file given ("" for one
+    the server couldn't read)."""
+    versions = {"resume": "r1", "letter": "l1"} | versions
+    pieces = [
+        p | {"pdf": p["file"].replace(".docx", ".pdf"), "version": versions.get(p["piece"], "")}
+        for p in REVIEW["pieces"]
+    ]
+    return REVIEW | {"pdf": True, "pieces": pieces}
+
+
 def pdf_views():
     out = review_views()
-    pieces = [p | {"pdf": p["file"].replace(".docx", ".pdf")} for p in REVIEW["pieces"]]
-    out["/api/review/12"] = REVIEW | {"pdf": True, "pieces": pieces}
-    out["/api/review/12/pdf/resume"] = {"pdf": "12_Acme_Resume.pdf"}
-    out["/api/review/12/pdf/letter"] = {"pdf": "12_Acme_Cover_Letter.pdf"}
+    out["/api/review/12"] = pdf_review()
+    out["/api/review/12/pdf/resume"] = {"pdf": "12_Acme_Resume.pdf", "version": "r1"}
+    out["/api/review/12/pdf/letter"] = {"pdf": "12_Acme_Cover_Letter.pdf", "version": "l1"}
     return out
 
 
 # LibreOffice's PDFs ask the viewer to open its sidebar, which in Firefox covers the page: the
 # frame asks Firefox (pagemode) and Chrome (navpanes) for the page alone.
 PAGE_ONLY = "#pagemode=none&navpanes=0"
+RESUME_FRAME = "/api/review/12/resume.pdf?version=r1" + PAGE_ONLY
+LETTER_FRAME = "/api/review/12/letter.pdf?version=l1" + PAGE_ONLY
 
 
 def test_the_review_shows_each_document_as_its_rendered_pdf():
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
     assert "/api/review/12/pdf/resume" in [c["path"] for c in shown["calls"]]
-    assert shown["frames"] == ["/api/review/12/resume.pdf" + PAGE_ONLY]
+    assert shown["frames"] == [RESUME_FRAME]
     assert "Jane Doe" not in shown["text"]  # the pages, not the text
     assert "/api/review/12/resume.pdf" in shown["links"]  # Download 12_Acme_Resume.pdf
     assert "Download 12_Acme_Resume.pdf" in shown["text"]
@@ -662,13 +674,9 @@ def test_the_review_renders_every_documents_pdf_as_it_opens():
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
     assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
-    assert shown["frames"] == ["/api/review/12/letter.pdf" + PAGE_ONLY]
+    assert shown["frames"] == [LETTER_FRAME]
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
     assert len(renders) == 2  # picking the tab asks for nothing more
-
-
-RESUME_FRAME = "/api/review/12/resume.pdf" + PAGE_ONLY
-LETTER_FRAME = "/api/review/12/letter.pdf" + PAGE_ONLY
 
 
 def test_the_pdf_shown_is_not_loaded_again_when_another_documents_pdf_is_ready():
@@ -702,16 +710,75 @@ def test_changing_tab_shows_that_documents_pdf_and_coming_back_the_first():
     assert shown["frames"] == [RESUME_FRAME]
 
 
+NEW_RESUME_FRAME = RESUME_FRAME.replace("r1", "r2")
+RENDER_RESUME = "/api/review/12/pdf/resume"
+
+
 def test_a_review_reloaded_after_an_undo_loads_the_documents_new_pdf():
-    """The frame's address is the same for every version, so the page must load it again."""
     out = pdf_views()
-    resume, letter = out["/api/review/12"]["pieces"]
-    changed = out["/api/review/12"] | {"pieces": [resume | {"undo": True}, letter]}
-    out["/api/review/12"] = [changed, out["/api/review/12"]]
+    before = pdf_review(resume="r2")
+    before["pieces"][0]["undo"] = True
+    out["/api/review/12"] = [before, pdf_review()]
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r2", "r1")]
     out["/api/review/undo"] = {"undone": "resume", "flags": []}
     shown = run_page(out, actions=[{"click": "review", "id": 12}, "undo"], confirm=True)
     assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"] == [NEW_RESUME_FRAME, RESUME_FRAME]
+
+
+def revised_pdf_views(**versions):
+    """#12's review, its files at these versions once a change request has ended."""
+    out = pdf_views()
+    done = run(2, [12], "done", what="revise", results={"12": {"state": "revised"}})
+    out["/api/runs"] = [{"runs": []}, {"runs": [done]}]
+    out["/api/review/12"] = [pdf_review(), pdf_review(**versions)]
+    return out
+
+
+REVISED = [{"click": "review", "id": 12}, {"revise": "Shorter"}]
+
+
+def test_a_change_to_another_document_keeps_the_pdf_being_read():
+    shown = run_page(revised_pdf_views(letter="l2"), actions=REVISED)
+    assert "Made your change: the preview shows it" in shown["text"]
+    assert shown["frames"] == shown["frameLoads"] == [RESUME_FRAME]
+    renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert renders.count(RENDER_RESUME) == 1
+    assert renders.count("/api/review/12/pdf/letter") == 2  # the changed one is made again
+
+
+def test_a_change_to_the_document_being_read_shows_its_new_pdf():
+    out = revised_pdf_views(resume="r2")
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r1", "r2")]
+    shown = run_page(out, actions=REVISED)
+    assert shown["frames"] == [NEW_RESUME_FRAME]
+    assert shown["frameLoads"] == [RESUME_FRAME, NEW_RESUME_FRAME]
+
+
+def test_a_pdf_made_from_a_newer_file_than_the_review_read_is_known_by_its_own_version():
+    """The file changed after the review's answer and before its PDF was made, then was put
+    back: the PDF shown is the changed one's, so the reload must not keep it."""
+    out = revised_pdf_views()
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r2", "r1")]
+    shown = run_page(out, actions=REVISED)
+    assert shown["frameLoads"] == [NEW_RESUME_FRAME, RESUME_FRAME]
+
+
+def test_a_document_whose_version_is_unknown_loads_again():
+    out = revised_pdf_views(resume="")
+    shown = run_page(out, actions=REVISED)
     assert shown["frameLoads"] == [RESUME_FRAME, RESUME_FRAME]
+
+
+def test_a_rebuild_that_ends_while_its_review_is_open_shows_the_new_pdf():
+    out = pdf_views()
+    going = run(2, [12], "running", job=12)
+    done = run(2, [12], "done", results={"12": {"state": "built", "message": ""}})
+    out["/api/runs"] = [{"runs": [going]}, {"runs": [done]}]
+    out["/api/review/12"] = [pdf_review(), pdf_review(resume="r2")]
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r1", "r2")]
+    shown = run_page(out, actions=[{"click": "review", "id": 12}, "poll"])
+    assert shown["frameLoads"] == [RESUME_FRAME, NEW_RESUME_FRAME]
 
 
 def test_download_for_submission_includes_the_pdfs_unless_unticked():
@@ -745,7 +812,7 @@ def test_a_pdf_that_failed_unticks_include_pdfs_and_the_review_says_why():
         failing={"/api/review/12/pdf/letter": "Couldn't make the PDF: Word crashed"},
         actions=[{"click": "review", "id": 12}],  # the resume, which rendered, is showing
     )
-    assert shown["frames"] == ["/api/review/12/resume.pdf" + PAGE_ONLY]
+    assert shown["frames"] == [RESUME_FRAME]
     assert shown["withPdfs"] == {"shown": True, "checked": False, "disabled": True}
     assert "/api/review/12/packet.zip" in shown["links"]
     assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
@@ -858,7 +925,7 @@ def test_a_page_break_starts_a_new_sheet():
 
 def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
     shown = run_page(page_views(pdf=True), actions=[{"click": "review", "id": 12}])
-    assert shown["frames"] == ["/api/review/12/resume.pdf" + PAGE_ONLY]
+    assert shown["frames"] == [RESUME_FRAME]
     assert shown["sheets"] == []
     failed = run_page(
         page_views(pdf=True),

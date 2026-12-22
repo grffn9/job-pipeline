@@ -339,6 +339,14 @@ How it works:
    127.0.0.1, open only while that browser is, since a browser the agent opened itself would close
    with its run. Forms the builds couldn't read are read before it opens.
 
+**The agent's report**: After each run the terminal shows what the agent says it filled and what it
+left for you, each line marked `|`, as plain text (terminal codes and invisible characters removed).
+A report over 40 lines is saved as plain text in the packet's `.work/agent_fill/report.txt`, and the
+terminal says so. It is the agent's own account, written after reading a web page, and nothing
+checks it against the form, so still check every field. When it says the resume isn't attached, or
+doesn't say that it is, the form isn't reported as ready to submit and `apply` exits 1; the browser
+still stays open for you to attach the resume and finish.
+
 **Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
 first, then have the agent fill each form in turn, each in its own tab of one browser that stays
 open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule

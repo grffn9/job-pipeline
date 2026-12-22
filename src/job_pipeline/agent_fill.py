@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import textwrap
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -29,6 +30,7 @@ from typing import Any
 from . import agent, forms
 from .agent import AgentSpec
 from .applicant import Applicant
+from .claude_login import ANSI
 from .llm import LLMError
 
 # The name mcp_config gives the Playwright server. Claude Code calls each of its tools
@@ -100,6 +102,21 @@ OTHER_BLOCKER = "a step for you to complete"
 # What it names when Playwright MCP wasn't there: nothing on the page for the person to clear.
 NO_TOOLS = "the browser tools not starting (run it again)"
 _NO_TOOLS_RE = re.compile(r"\bbrowser tools?\b", re.IGNORECASE)
+
+# The line the fill prompt has the agent say what became of the resume on, and its answers. Only
+# exactly ATTACHED or NO_RESUME_FIELD counts as said: anything else is UNKNOWN, so never ready.
+ATTACHED, NOT_ATTACHED, NO_RESUME_FIELD = "attached", "not attached", "no field"
+UNKNOWN = "unknown"
+_RESUME_RE = re.compile(
+    r"^[ \t]*(?:[-*+>][ \t]+)?[\"'`*_]*resume status[*_]*[ \t]*:(?P<status>.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# The agent's report as the terminal shows it (report_lines): lines cut to REPORT_WIDTH, and a
+# report over REPORT_LINES of them is read from REPORT_FILE, beside the agent's logs, instead.
+REPORT_WIDTH = 74
+REPORT_LINES = 40
+REPORT_FILE = "report.txt"
 
 # Milliseconds Claude Code waits for Playwright MCP to start, unless MCP_TIMEOUT is set: past
 # its own 30 seconds, which npx on a busy computer outlasts, it runs without the browser tools.
@@ -334,6 +351,11 @@ Apply URL: {url}
 
 Navigate to the form, fill the appropriate fields, upload the resume (and cover letter where
 asked), fill any matching essay drafts, and report actions taken and fields left for the applicant.
+Keep the report short and in plain text: what you filled, then what you left, naming each required
+field that is still empty. End it with one of these lines, exactly as written, for the resume:
+"RESUME STATUS: attached" only if the page shows the file attached after your upload,
+"RESUME STATUS: not attached" if the upload failed or you can't tell, or
+"RESUME STATUS: no field" if the form asks for no resume.
 """
 
 
@@ -354,6 +376,42 @@ def _blocker(output: str) -> str | None:
     if _CODE_ALERT_RE.search(what):
         return "a verification code"
     return OTHER_BLOCKER
+
+
+def _plain(output: str) -> str:
+    """output without terminal escape codes, control characters, or invisible and
+    text-direction ones; a carriage return is a line break, so nothing overwrites a line."""
+    text = ANSI.sub("", output.replace("\r\n", "\n").replace("\r", "\n"))
+    return "\n".join(
+        "".join(" " if ch.isspace() else ch for ch in line if ch.isspace() or ch.isprintable())
+        for line in text.splitlines()
+    )
+
+
+def report_lines(output: str) -> list[str]:
+    """The agent's report as plain text (_plain) to show the person, in lines of at most
+    REPORT_WIDTH, runs of blank ones as one. The web page the agent read may have shaped it."""
+    lines: list[str] = []
+    for line in _plain(output).strip().splitlines():
+        if line.strip():
+            lines += textwrap.wrap(line, REPORT_WIDTH, break_on_hyphens=False)
+        elif lines and lines[-1]:
+            lines.append("")
+    return lines
+
+
+def _resume_status(output: str) -> str:
+    """What the agent's report says became of the resume, from its "RESUME STATUS:" line: the
+    worst when it has several, and UNKNOWN without one or with any other answer."""
+    said = set()
+    for match in _RESUME_RE.finditer(_plain(output)):
+        status = match["status"].strip(" \"'`*_.").lower()
+        if status.startswith(NOT_ATTACHED):
+            return NOT_ATTACHED
+        said.add(status)
+    if len(said) == 1 and said <= {ATTACHED, NO_RESUME_FIELD}:
+        return said.pop()
+    return UNKNOWN
 
 
 def parse_form_response(output: str) -> tuple[list[forms.Field], str, str | None]:
@@ -400,7 +458,10 @@ def _agent_env() -> dict[str, str]:
 class AgentFillResult:
     stopped: str | None
     output: str
-    success: bool
+    success: bool  # it ran to its end, with the resume attached or no field for one
+    # What the report says became of the resume (_resume_status); "" for a run that didn't end
+    # cleanly, which is what to tell the person instead.
+    resume: str = ""
 
 
 def read_form(
@@ -505,8 +566,11 @@ def run_agent_fill(
         return AgentFillResult(stopped="timed out", output=res.out, success=False)
 
     _, _, blocker = parse_form_response(res.out)
-    success = (res.returncode == 0) and (blocker is None)
-    return AgentFillResult(stopped=blocker, output=res.out, success=success)
+    if blocker is not None or res.returncode != 0:
+        return AgentFillResult(stopped=blocker, output=res.out, success=False)
+    resume_status = _resume_status(res.out)
+    success = resume_status in (ATTACHED, NO_RESUME_FIELD)
+    return AgentFillResult(None, res.out, success, resume_status)
 
 
 def wait_for_person(

@@ -1650,6 +1650,24 @@ def _say_blocked(label: str, browser: fill.Shared) -> None:
         )
 
 
+def _agent_report(form: _AgentForm, output: str) -> None:
+    """Show the person the agent's report of a fill, as plain text, or where it is when long.
+    Every line is marked: a web page may have shaped it, so none may pass for one of ours."""
+    lines = agent_fill.report_lines(output)
+    if not lines:
+        return
+    whose = "The agent's own account, not checked against the form"
+    if len(lines) <= agent_fill.REPORT_LINES:
+        _print(f"    {whose}:")
+        for line in lines:
+            _print(f"    | {line}".rstrip())
+        return
+    path = form.folder / ".work" / "agent_fill" / agent_fill.REPORT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{whose}:\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    _print(f"    {whose}, is long: read it in {path}")
+
+
 def _agent_fill_form(
     form: _AgentForm,
     person: applicant.Applicant,
@@ -1683,15 +1701,29 @@ def _agent_fill_form(
                 )
         finally:
             _say_blocked(form.label, browser)
+        _agent_report(form, res.output)
         if not res.stopped:
             break
         if not form.cleared(res.stopped, browser):
             return 1
+    if res.resume in (agent_fill.NOT_ATTACHED, agent_fill.UNKNOWN):
+        why = (
+            "couldn't attach the resume"
+            if res.resume == agent_fill.NOT_ATTACHED
+            else "didn't say whether the resume is attached"
+        )
+        _print(
+            f"  ✗ {form.label}: not ready to submit, the browser agent {why}. Check the form's "
+            f"resume field, and attach it yourself if it's empty: {form.resume}"
+        )
+        return 1
     if not res.success:
         _print(f"  ✗ {form.label}: browser agent did not complete cleanly")
         return 1
 
     _print(f"  ✓ {form.label}: filled in visible browser, ready for review and submit")
+    if res.resume == agent_fill.NO_RESUME_FIELD:
+        _print("    The agent found no resume field on this form: check that none is waiting.")
     return 0
 
 
