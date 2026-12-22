@@ -172,6 +172,7 @@ FILL_TOOLS = [
     "browser_type",
     "browser_select_option",
     "browser_hover",
+    "browser_fill_form",
     "browser_file_upload",
     "browser_tabs",
     "browser_wait_for",
@@ -212,14 +213,12 @@ def test_a_read_is_allowed_only_the_tools_that_read(on_path, monkeypatch, tmp_pa
     assert not set(allowed) & set(denied)
 
 
-def test_a_fill_is_allowed_the_tools_that_fill(on_path, monkeypatch, tmp_path):
+def test_a_fill_is_allowed_the_tools_that_fill(on_path, documents, monkeypatch, tmp_path):
     person = Applicant("Ada", "Lovelace", "ada@example.com")
     url, spec = "https://example.com/apply", agent.AgentSpec("claude")
     allowed, denied = _tool_flags(
         monkeypatch,
-        lambda: agent_fill.run_agent_fill(
-            url, person, tmp_path / "r.docx", None, "", spec, tmp_path
-        ),
+        lambda: agent_fill.run_agent_fill(url, person, RESUME, None, "", spec, tmp_path),
     )
     assert allowed == [f"mcp__playwright__{tool}" for tool in FILL_TOOLS]
     assert not set(allowed) & set(denied)
