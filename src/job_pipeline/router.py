@@ -92,7 +92,8 @@ class BackendSpec:
     price_output: float = 0.0
     price_search: float = 0.0  # USD per web search
     # What a paid key is billed (USD per million tokens) for a model whose price here is its free
-    # tier's 0: agent_spend prices the packet agent by it, as a key doesn't say which it is.
+    # tier's 0. Spend on an account's own key counts at it (own_rates), as a key doesn't say which
+    # it is. The score, and spend on the server's key, keep the price above.
     paid_input: float = 0.0
     paid_output: float = 0.0
     bias: float = 0.0
@@ -128,15 +129,24 @@ class BackendSpec:
         cost = math.log10(1 + max(self.price_output, 0.0))
         return self.skills[task.name] + self.bias - task.cost_weight * cost
 
+    def own_rates(self) -> tuple[float, float]:
+        """USD per million tokens in and out that spend on an account's own key counts at: the
+        paid price where the list gives one, else the price."""
+        if self.paid_output > 0:
+            return self.paid_input, self.paid_output
+        return self.price_input, self.price_output
+
     def cost(self, used) -> float:
         """USD for what a call used (a Reply or Answers; plain text costs nothing known): what
-        the provider said it billed, else priced from the table."""
+        the provider said it billed, else priced from the table, on an account's own key at
+        own_rates."""
         billed = getattr(used, "usd", None)
         if billed is not None:
             return billed
+        rates = self.own_rates() if self.key else (self.price_input, self.price_output)
         return (
-            getattr(used, "input_tokens", 0) * self.price_input / 1e6
-            + getattr(used, "output_tokens", 0) * self.price_output / 1e6
+            getattr(used, "input_tokens", 0) * rates[0] / 1e6
+            + getattr(used, "output_tokens", 0) * rates[1] / 1e6
             + getattr(used, "searches", 0) * self.price_search
         )
 
