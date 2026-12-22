@@ -399,7 +399,7 @@ def test_run_agent_fill_succeeds_when_its_report_mentions_a_login(
     on_path, documents, monkeypatch, tmp_path
 ):
     def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
-        out = "Filled name and email, uploaded resume. Left the login email field for you."
+        out = "Filled name and email. Left the login email field.\nRESUME STATUS: attached"
         return agent.RunResult(returncode=0, timed_out=False, out=out, err="")
 
     monkeypatch.setattr(agent, "run_headless", fake_run)
@@ -470,7 +470,7 @@ def test_run_agent_fill_executes_and_reports_success(on_path, documents, monkeyp
         return agent.RunResult(
             returncode=0,
             timed_out=False,
-            out="Filled name, email, and uploaded resume. Left legal questions for applicant.",
+            out="Filled name and email. Left legal questions.\nRESUME STATUS: attached",
             err="",
         )
 
@@ -538,6 +538,67 @@ def test_run_agent_fill_handles_blocker(on_path, documents, monkeypatch, tmp_pat
     )
     assert res.success is False
     assert res.stopped == "a CAPTCHA (a bot check for you to complete)"
+
+
+@pytest.mark.parametrize(
+    ("report", "resume"),
+    [
+        ("Filled all.\nRESUME STATUS: attached", "attached"),
+        ("- **RESUME STATUS:** Attached.\nLeft: gender", "attached"),
+        ("RESUME STATUS: \x1b[32mattached\x1b[0m", "attached"),
+        ("RESUME STATUS: no field", "no field"),
+        ("RESUME STATUS: not attached (the upload was refused)", "not attached"),
+        ("RESUME STATUS: attached\nRESUME STATUS: not attached", "not attached"),
+        ("RESUME STATUS: attached?? the page still says No file chosen", "unknown"),
+        ("RESUME STATUS: attached failed", "unknown"),
+        ("RESUME STATUS: attached\nRESUME STATUS: unsure", "unknown"),
+        ("Filled everything and uploaded the resume.", "unknown"),
+        ("", "unknown"),
+    ],
+)
+def test_run_agent_fill_succeeds_only_when_the_agent_says_the_resume_is_attached(
+    on_path, documents, monkeypatch, tmp_path, report, resume
+):
+    ran = agent.RunResult(returncode=0, timed_out=False, out=report, err="")
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: ran)
+    spec = agent.AgentSpec("claude")
+    res = agent_fill.run_agent_fill("https://x.test/a", ADA, RESUME, None, "", spec, tmp_path)
+    assert res.stopped is None
+    assert res.resume == resume
+    assert res.success is (resume in ("attached", "no field"))
+
+
+def test_fill_prompt_asks_for_the_resume_status_line():
+    prompt = agent_fill.fill_form_prompt("https://example.com/apply", ADA, RESUME)
+    for status in ("attached", "not attached", "no field"):
+        assert f'"RESUME STATUS: {status}' in prompt
+
+
+# ---------------------------------------------------------------- the agent's report
+
+
+@pytest.mark.parametrize(
+    ("output", "lines"),
+    [
+        ("Filled:\n- Name\n\n\nLeft:\n- Gender\n", ["Filled:", "- Name", "", "Left:", "- Gender"]),
+        ("\x1b[2J\x1b[1;31mred\x1b[0m", ["red"]),
+        ("\x1b]0;a title\x07Filled", ["Filled"]),
+        ("\x1b]8;;https://evil.test\x1b\\link\x1b]8;;\x1b\\", ["link"]),
+        ("shown\rover\x08\x07\x00", ["shown", "over"]),
+        ("a\x9b2Jb\x85c", ["a2Jb", "c"]),  # the one-character (C1) forms
+        ("abc\u202edef\u200b\u2066", ["abcdef"]),  # text direction and invisible characters
+        ("caf\u00e9\u00a0\u2192\tok", ["caf\u00e9 \u2192 ok"]),
+        ("  \x1b[0m\n", []),
+    ],
+)
+def test_report_lines_are_plain_text(output, lines):
+    assert agent_fill.report_lines(output) == lines
+
+
+def test_report_lines_wrap_so_no_line_runs_on_unmarked():
+    lines = agent_fill.report_lines("- " + "word " * 60 + "x" * 200)
+    assert len(lines) > 3
+    assert max(map(len, lines)) <= agent_fill.REPORT_WIDTH
 
 
 # ---------------------------------------------------------------- resuming after a blocker

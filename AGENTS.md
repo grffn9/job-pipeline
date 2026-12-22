@@ -259,6 +259,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `.work/uploads/`, the only folder Playwright MCP then uploads from; on a sign-in or check it
   stops, and in a terminal `wait_for_person` opens the form on the agent's profile (a tab of that
   browser, or `fill.hold` for a read) for the person to clear it, then resumes the agent on Enter;
+  `cli._agent_report` shows its report only as `agent_fill.report_lines` cleans it, and only its
+  `RESUME STATUS:` line saying the resume is attached (or no field asks for one) makes a fill ready;
   `tests/test_live_agent_fill.py` is the opt-in check with the real agent on a local form.
 - Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
   the prior-interview log in the account's jobs.db; `interview_prep.py` makes and saves practice

@@ -2746,6 +2746,87 @@ def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
     assert "stopped by a CAPTCHA" in out
 
 
+@pytest.fixture
+def reporting(filling, monkeypatch):
+    """filling with job #3 ready and Claude Code faked: each run reports
+    ns.report and exits with ns.returncode."""
+    from job_pipeline import agent
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    filling.folder = packet_files("3_Acme_AIEngineer")
+    filling.report, filling.returncode = "", 0
+    monkeypatch.setattr(agent, "_exe", lambda name: name)
+    monkeypatch.setattr(cli, "_terminal", lambda: False)
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return agent.RunResult(filling.returncode, False, filling.report, "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    return filling
+
+
+def test_apply_agent_fill_prints_the_agents_report_as_plain_text(reporting, capsys):
+    reporting.report = (
+        "\x1b[2JFilled: name, email\r\n\x1b]0;title\x07Left: visa sponsorship\n"
+        "  \u2713 #9 Fake: ready\nRESUME STATUS: attached\n"
+    )
+    assert run_apply(reporting, "3", "--agent-fill") == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out and "title" not in out
+    # each line marked, so none can pass for one of job-pipeline's own
+    assert "    | Filled: name, email\n    | Left: visa sponsorship\n    |   \u2713 #9 Fake" in out
+    assert "The agent's own account, not checked against the form" in out
+    assert out.index("| Filled:") < out.index("ready for review and submit")
+
+
+def test_apply_agent_fill_says_where_a_long_report_is(reporting, capsys):
+    lines = [f"Filled field {n}\x1b[0m" for n in range(200)]
+    reporting.report = "\n".join([*lines, "RESUME STATUS: attached"])
+    assert run_apply(reporting, "3", "--agent-fill") == 0
+    out = capsys.readouterr().out
+    report = reporting.folder / ".work" / "agent_fill" / "report.txt"
+    assert str(report) in out and "Filled field 1" not in out
+    assert "not checked against the form" in out
+    text = report.read_text(encoding="utf-8")
+    assert "Filled field 199\nRESUME STATUS: attached" in text and "\x1b" not in text
+
+
+@pytest.mark.parametrize(
+    ("status", "said"),
+    [
+        ("RESUME STATUS: not attached (refused)", "couldn't attach the resume"),
+        ("Uploaded it, I think.", "didn't say whether the resume is attached"),
+    ],
+)
+def test_apply_agent_fill_does_not_call_a_form_without_its_resume_ready(
+    reporting, capsys, status, said
+):
+    reporting.report = f"Filled: name\n{status}"
+    assert run_apply(reporting, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert said in out and "3_Acme_AIEngineer_Resume.docx" in out
+    assert "ready for review" not in out
+    assert f"    | {status}" in out
+    assert reporting.browsers[0].log == ["wait", "closed"]  # still left for the person
+
+
+def test_apply_agent_fill_says_when_the_form_had_no_resume_field(reporting, capsys):
+    reporting.report = "Filled: name\nRESUME STATUS: no field"
+    assert run_apply(reporting, "3", "--agent-fill") == 0
+    assert "found no resume field" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("why", ["stopped", "failed"])
+def test_apply_agent_fill_prints_the_report_of_a_fill_that_did_not_finish(reporting, capsys, why):
+    end = "STOPPED: sign-in" if why == "stopped" else "RESUME STATUS: attached"
+    reporting.report, reporting.returncode = f"Filled: name\n{end}", int(why == "failed")
+    assert run_apply(reporting, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert "    | Filled: name" in out and "ready for review" not in out
+
+
 SIGN_IN = "a sign-in or account step"
 
 
