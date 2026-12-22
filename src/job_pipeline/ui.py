@@ -3872,11 +3872,14 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _review(self, rest: str) -> None:
-        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text and
-        PDF name, whether this server makes PDFs, the checks notes.md lists, its files);
+        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text,
+        PDF name and, for a PDF, the version of its file, whether this server makes PDFs,
+        the checks notes.md lists, its files);
         REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one zip, to submit (REVIEW_PDF_ZIP: with
-        each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF;
-        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download;
+        each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF
+        and say which version of the file it shows;
+        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download, as
+        the document is now or, with ?version=, of that version only (404 once it's gone);
         REVIEW_PATH<job id>/IMAGE<piece>/<name>: an image in that piece (_review_image)."""
         job_id, _, what = rest.partition("/")
         piece_pdf = what.removeprefix(RENDER) if what.startswith(RENDER) else ""
@@ -3915,16 +3918,22 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.NOT_FOUND, "this packet has no such document")
             if not piece["pdf"]:
                 raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
-            pdf = self._pdf(folder, piece)
             if what.startswith(RENDER):
-                self._json({"pdf": piece["pdf"]})
+                version = self._pdf(folder, piece).stem  # the version rendered, not the latest
+                self._json({"pdf": piece["pdf"], "version": version})
                 return
+            asked = parse_qs(self.path.partition("?")[2]).get("version", [""])[-1]
+            pdf = previews.cached(asked) if asked else self._pdf(folder, piece)
+            if pdf is None:
+                raise _Refused(HTTPStatus.NOT_FOUND, "this version of the document is gone")
             with pdf.open("rb") as body:
                 self._send_file(
                     body, "application/pdf",
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
+        for piece in pieces:
+            piece["version"] = previews.version(folder / piece["file"]) if piece["pdf"] else ""
         url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
