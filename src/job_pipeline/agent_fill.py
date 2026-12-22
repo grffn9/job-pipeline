@@ -2,7 +2,8 @@
 
 Runs Claude Code with a Playwright MCP server attached to a visible browser:
 - --strict-mcp-config with only the Playwright MCP server
-- Only Playwright browser tools allowed, with browser_evaluate and run-code tools denied
+- Only Playwright browser tools allowed, with browser_evaluate and run-code tools denied; a
+  run that only reads the form gets none that type, choose, upload or press keys
 - --permission-mode dontAsk
 - Reads the application form first so AI-rule checking and essay questions work
 - Fills from the packet and applicant profile only, never submits
@@ -44,6 +45,17 @@ SAFE_BROWSER_TOOLS = (
     "browser_tabs",
     "browser_wait_for",
     "browser_press_key",
+)
+
+# The ones a run that only reads a form gets: none that type, choose, upload or press keys, as
+# the page is untrusted text. Click stays, since many forms open from an Apply button.
+READ_BROWSER_TOOLS = (
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_hover",
+    "browser_tabs",
+    "browser_wait_for",
 )
 
 DENIED_BROWSER_TOOLS = (
@@ -144,15 +156,19 @@ def _mcp_tools(names: tuple[str, ...]) -> list[str]:
     return [f"mcp__{MCP_SERVER}__{name}" for name in names]
 
 
-def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path) -> list[str]:
-    """argv for Claude Code configured with Playwright MCP and strictly locked down."""
+def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path, read_only: bool = False) -> list[str]:
+    """argv for Claude Code configured with Playwright MCP and strictly locked down; read_only
+    allows just READ_BROWSER_TOOLS and denies the rest of SAFE_BROWSER_TOOLS by name."""
     if spec.name != "claude":
         raise LLMError(f"--agent-fill runs Claude Code with Playwright MCP, not '{spec.name}'")
 
     exe = agent._exe("claude")
     model_flags = ["--model", spec.model] if spec.model else []
-    disallowed_str = ",".join([*_mcp_tools(DENIED_BROWSER_TOOLS), *DENIED_TOOLS])
-    allowed_str = ",".join(_mcp_tools(SAFE_BROWSER_TOOLS))
+    allowed = READ_BROWSER_TOOLS if read_only else SAFE_BROWSER_TOOLS
+    fill_only = tuple(tool for tool in SAFE_BROWSER_TOOLS if tool not in allowed)
+    denied = [*_mcp_tools(DENIED_BROWSER_TOOLS + fill_only), *DENIED_TOOLS]
+    disallowed_str = ",".join(denied)
+    allowed_str = ",".join(_mcp_tools(allowed))
 
     return [
         exe,
@@ -384,7 +400,7 @@ def read_form(
     cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir, visible=visible)
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-    argv = agent_fill_argv(spec, cfg_file)
+    argv = agent_fill_argv(spec, cfg_file, read_only=True)
     prompt = read_form_prompt(url, resumed=resumed)
     run_log_dir = log_dir / "agent_read"
 

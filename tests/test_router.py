@@ -995,6 +995,55 @@ def test_a_provider_without_a_cap_of_its_own_keeps_the_model_lists():
     assert r.limits["claude-api"] == (MONTH,)
 
 
+OWN_GEMINI = {"GEMINI_API_KEY": "AIza-own"}
+
+
+def use(router_, tokens=(1_000_000, 100_000)):
+    """One routed classify call on router_, its Gemini API faked to report these tokens."""
+    router_.adapters = {"gemini": lambda spec, prompt, web: Reply.of("{}", *tokens)}
+    return router_.run("p", task="classify")
+
+
+def test_a_call_on_an_accounts_own_gemini_key_counts_toward_its_cap_at_the_paid_price(tmp_path):
+    ledger = tmp_path / "ai-usage.jsonl"
+    r = Router.load(own=OWN_GEMINI, own_caps={"gemini": 2}, ledger=ledger)
+    use(r)
+    # gemini-4-hydrogen's paidPrice in ai_models.yaml: $1.50 and $7.50 per million
+    assert r.ledger.spent("gemini-api", 3600) == pytest.approx(2.25)
+    with pytest.raises(llm.LLMError, match=r"spent \$2\.25 of its \$2 month budget"):
+        use(r)
+
+
+def test_the_servers_own_gemini_key_is_still_recorded_as_free(tmp_path, monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: None)
+    monkeypatch.setattr(router, "_find_gemini", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-server")
+    r = Router.load(ledger=tmp_path / "ai-usage.jsonl")
+    use(r)
+    assert r.calls == {"gemini-api-4-hydrogen": 1}
+    assert r.spent == 0 and r.ledger.spent("gemini-api", 3600) == 0
+    # until the owner's model list gives it a price
+    r.backends = [router.replace(b, price_input=1.0, price_output=5.0) for b in r.backends]
+    use(r)
+    assert r.ledger.spent("gemini-api", 3600) == pytest.approx(1.5)
+
+
+def test_the_paid_price_changes_neither_scores_nor_what_a_decision_model_is_told():
+    r = Router.load(own=OWN_GEMINI | BOTH)
+    unpaid = Router.load(own=OWN_GEMINI | BOTH)
+    unpaid.backends = [router.replace(b, paid_input=0, paid_output=0) for b in r.backends]
+    for name, task in r.tasks.items():
+        ranked, before = r.ranked(name), unpaid.ranked(name)
+        assert [(b.id, b.score(task)) for b in ranked] == [(b.id, b.score(task)) for b in before]
+        asked = r.decision_request(task, "p", ranked)
+        assert asked == unpaid.decision_request(task, "p", before)
+
+
+def test_an_own_key_call_without_a_paid_price_is_priced_from_the_table():
+    b = api("a", price=10.0, key="KEY_A")
+    assert router.replace(b, key="own").cost(Reply.of("{}", 0, 100_000)) == pytest.approx(1.0)
+
+
 def test_a_run_takes_its_caps_per_provider_from_the_environment(monkeypatch):
     monkeypatch.setenv(llm.OWN_CAPS_VAR, "anthropic=3,openrouter=none,openai=lots,nobody=4,,")
     assert llm.own_caps() == {} and Router.load().limits["claude-api"] == (MONTH,)  # not its own
