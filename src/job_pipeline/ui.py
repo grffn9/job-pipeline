@@ -2227,9 +2227,13 @@ class Handler(BaseHTTPRequestHandler):
         self._unread = 0
 
     def _read(self, size: int) -> bytes:
-        """The next size bytes of the request body."""
+        """The next size bytes of the request body. A connection that ends in order before them
+        reads as a short body, not an error: what came is part of a file or an action, so the
+        request ends there, as for any client that goes away, and nothing is saved."""
         data = self.rfile.read(size)
         self._unread = max(0, self._unread - len(data))
+        if len(data) < size:
+            raise _ClientGone(f"the body ended after {len(data)} of {size} bytes")
         return data
 
     def _route(self, route: Callable[[str], None]) -> None:
