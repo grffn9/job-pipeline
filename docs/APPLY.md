@@ -364,6 +364,12 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
 - **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
   tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`,
   `browser_file_upload`, etc.) are allowed.
+- **Reads get fewer tools**: A run that only reads the form (`read-form`, the review's **Read it
+  in a browser**, and the read before a fill or during a build) may use just `browser_navigate`,
+  `browser_snapshot`, `browser_click`, `browser_hover`, `browser_tabs` and `browser_wait_for`.
+  The tools that type, choose from a list, upload or press keys are denied. Clicking stays
+  allowed, since many forms open from an Apply button, so only the agent's instructions keep a
+  read from clicking a checkbox or a button in the form.
 - **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
   `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
