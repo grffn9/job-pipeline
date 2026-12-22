@@ -2125,6 +2125,38 @@ def serve(app: App, port: int = DEFAULT_PORT) -> UIServer:
     return UIServer((app.bind_host, port), app)
 
 
+class _ClientGone(ConnectionError):
+    """The browser went away while its request was read or answered. A type of its own, so an
+    error from the server's own work (a file, a board, an AI provider) is never taken for it."""
+
+
+class _ClientFile:
+    """The browser's end of a request, to read from or write to: every OSError there becomes
+    _ClientGone, since which one a dropped connection raises differs between systems."""
+
+    def __init__(self, file):
+        self._file = file
+
+    def __getattr__(self, name: str):
+        return getattr(self._file, name)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._try(self._file.read, size)
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._try(self._file.readline, size)
+
+    def write(self, data: bytes) -> int:
+        return self._try(self._file.write, data)
+
+    @staticmethod
+    def _try(act: Callable, arg):
+        try:
+            return act(arg)
+        except OSError as e:
+            raise _ClientGone(str(e)) from e
+
+
 class Handler(BaseHTTPRequestHandler):
     server: UIServer
     server_version = "job-pipeline-ui"
@@ -2150,6 +2182,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.app.hostname:
             return tuple(f"https://{o}" for o in self._origins())
         return tuple(f"http://{o}" for o in self._origins())
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile, self.wfile = _ClientFile(self.rfile), _ClientFile(self.wfile)
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except _ClientGone:  # closed the tab or moved on: nobody to answer, nothing to log
+            self.close_connection = True
 
     def do_GET(self) -> None:  # noqa: N802 - the base class's naming
         self._handle(self._get)
@@ -2231,6 +2273,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.CredentialError as e:
             self._json({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
+        except _ClientGone:
+            raise  # no answer can reach it: handle() ends the request
         except OSError:  # its text names the file, and so the server's folders
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
             self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
