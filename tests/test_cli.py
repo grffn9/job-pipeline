@@ -2331,7 +2331,10 @@ def filling(applying, monkeypatch):
     """applying, plus jobs #3 and #4 on Acme's Greenhouse board (gh:acme:77, gh:acme:88),
     applicant.yaml in the project, a canned form for every board, and fill.run faked: it
     records each call (runs) and each tab (fills), and returns fill_results[url], else
-    fill_result, for each tab."""
+    fill_result, for each tab. fill.shared is faked too: its browsers are in browsers, each
+    recording what was done in it (log)."""
+    from contextlib import contextmanager
+
     from job_pipeline import fill, posting
     from job_pipeline.forms import Field
 
@@ -2383,6 +2386,21 @@ def filling(applying, monkeypatch):
         return results
 
     monkeypatch.setattr(fill, "run", fake_run)
+    applying.browsers = []
+
+    @contextmanager
+    def fake_shared(*, profile_dir, channel=None, **kw):
+        log = []
+        browser = SimpleNamespace(
+            endpoint="ws://127.0.0.1:9/x", log=log, profile_dir=profile_dir,
+            show=lambda url, until: (log.append(f"show {url}"), until(None)),
+            wait=lambda: log.append("wait"),
+        )  # fmt: skip
+        applying.browsers.append(browser)
+        yield browser
+        log.append("closed")
+
+    monkeypatch.setattr(fill, "shared", fake_shared)
     return applying
 
 
@@ -2733,26 +2751,11 @@ SIGN_IN = "a sign-in or account step"
 
 @pytest.fixture
 def several(filling, monkeypatch):
-    """filling with fill.shared faked (its browsers in ns.browsers, each recording what was done
-    in it) and run_agent_fill faked: it answers from ns.stopped[url] (a list of blockers, one a
+    """filling with run_agent_fill faked: it answers from ns.stopped[url] (a list of blockers, one a
     run) and records each run as (url, jobs built by then, endpoint, resumed) in ns.agent_runs."""
-    from contextlib import contextmanager
+    from job_pipeline import agent_fill
 
-    from job_pipeline import agent_fill, fill
-
-    filling.browsers, filling.agent_runs, filling.stopped = [], [], {}
-
-    @contextmanager
-    def fake_shared(*, profile_dir, channel=None, **kw):
-        log = []
-        browser = SimpleNamespace(
-            endpoint="ws://127.0.0.1:9/x", log=log, profile_dir=profile_dir,
-            show=lambda url, until: (log.append(f"show {url}"), until(None)),
-            wait=lambda: log.append("wait"),
-        )  # fmt: skip
-        filling.browsers.append(browser)
-        yield browser
-        log.append("closed")
+    filling.agent_runs, filling.stopped = [], {}
 
     def fake_run_agent_fill(url, person, resume, letter, answers, spec, log_dir, **kw):
         built = [b.row["id"] for b in filling.built]
@@ -2764,7 +2767,6 @@ def several(filling, monkeypatch):
             raise stopped
         return agent_fill.AgentFillResult(stopped, "", success=stopped is None)
 
-    monkeypatch.setattr(fill, "shared", fake_shared)
     monkeypatch.setattr(agent_fill, "run_agent_fill", fake_run_agent_fill)
     return filling
 
@@ -2790,6 +2792,16 @@ def test_apply_agent_fill_fills_several_jobs_once_all_are_built(several, capsys,
     out = capsys.readouterr().out
     assert out.count("filled in visible browser") == 2
     assert "Close the browser when you're done" in out
+
+
+def test_apply_agent_fill_leaves_one_jobs_form_open_for_the_person(several, capsys):
+    """The agent's own browser closes when its run ends, and the filled form with it."""
+    ready(several, 3, "3_Acme_AIEngineer")
+    assert run_apply(several, "3", "--agent-fill") == 0
+    assert several.agent_runs == [("77", [], "ws://127.0.0.1:9/x", None)]
+    [browser] = several.browsers
+    assert browser.log == ["wait", "closed"]
+    assert "Close the browser when you're done" in capsys.readouterr().out
 
 
 def ready(ns, job_id, name, resume=True):
@@ -2862,16 +2874,15 @@ def test_apply_agent_fill_clears_a_blocker_in_the_browser_the_forms_share(severa
     assert rest == ["wait", "closed"]
 
 
-def test_apply_agent_fill_for_several_jobs_needs_playwright_before_it_builds(
-    several, monkeypatch, capsys
-):
+@pytest.mark.parametrize("ids", [["3"], ["3", "4"]])
+def test_apply_agent_fill_needs_playwright_before_it_builds(several, monkeypatch, capsys, ids):
     from job_pipeline import fill
 
     def missing():
         raise fill.FillError("--fill needs Playwright: run `uv sync --extra fill`")
 
     monkeypatch.setattr(fill, "check", missing)
-    assert run_apply(several, "3", "4", "--agent-fill") == 2
+    assert run_apply(several, *ids, "--agent-fill") == 2
     assert several.built == [] and several.agent_runs == []
     assert "uv sync --extra fill" in capsys.readouterr().out
 
@@ -2908,12 +2919,18 @@ def blocked(filling, monkeypatch):
     return filling
 
 
+def shows(ns):
+    """The forms opened for the person in the browser the forms share."""
+    return [line for browser in ns.browsers for line in browser.log if line.startswith("show ")]
+
+
 def test_apply_agent_fill_resumes_after_the_person_clears_a_blocker(blocked, capsys):
     assert run_apply(blocked, "3", "--agent-fill") == 0
-    # the person got the form in a browser on the agent's own profile, then the agent ran again
-    [hold] = blocked.holds
-    assert hold.url == "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
-    assert hold.profile_dir == cli.ROOT / "browser-profile"
+    # the person got the form in the agent's own browser, then the agent ran again
+    [browser] = blocked.browsers
+    url = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
+    assert browser.log == [f"show {url}", "wait", "closed"]
+    assert browser.profile_dir == cli.ROOT / "browser-profile"
     first, second = blocked.agent_runs
     assert first.get("resumed") is None and second["resumed"] == SIGN_IN
     assert second["user_data_dir"] == cli.ROOT / "browser-profile"
@@ -2925,7 +2942,18 @@ def test_apply_agent_fill_resumes_after_the_person_clears_a_blocker(blocked, cap
 def test_apply_agent_fill_stops_when_the_person_says_so(blocked, capsys):
     blocked.answers = ["q"]
     assert run_apply(blocked, "3", "--agent-fill") == 1
-    assert len(blocked.holds) == 1 and len(blocked.agent_runs) == 1
+    assert len(shows(blocked)) == 1 and len(blocked.agent_runs) == 1
+
+
+def test_apply_agent_fill_does_not_hand_over_a_browser_that_did_not_start(several, capsys):
+    from job_pipeline import agent_fill
+
+    ready(several, 3, "3_Acme_AIEngineer")
+    several.stopped["77"] = [agent_fill.NO_TOOLS]
+    assert run_apply(several, "3", "--agent-fill") == 1
+    assert shows(several) == [] and len(several.agent_runs) == 1
+    out = capsys.readouterr().out
+    assert agent_fill.NO_TOOLS in out and "filled in visible browser" not in out
 
 
 def test_apply_agent_fill_gives_up_after_handing_over_a_few_times(blocked, capsys):
@@ -2933,7 +2961,7 @@ def test_apply_agent_fill_gives_up_after_handing_over_a_few_times(blocked, capsy
 
     blocked.stops = 99
     assert run_apply(blocked, "3", "--agent-fill") == 1
-    assert len(blocked.holds) == agent_fill.MAX_HANDOVERS
+    assert len(shows(blocked)) == agent_fill.MAX_HANDOVERS
     assert len(blocked.agent_runs) == agent_fill.MAX_HANDOVERS + 1
     assert "finish the form yourself" in capsys.readouterr().out
 
@@ -2941,34 +2969,24 @@ def test_apply_agent_fill_gives_up_after_handing_over_a_few_times(blocked, capsy
 def test_apply_agent_fill_does_not_wait_outside_a_terminal(blocked, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_terminal", lambda: False)
     assert run_apply(blocked, "3", "--agent-fill") == 1
-    assert blocked.holds == [] and len(blocked.agent_runs) == 1
+    assert shows(blocked) == [] and len(blocked.agent_runs) == 1
     assert "in a terminal" in capsys.readouterr().out
-
-
-def test_apply_agent_fill_without_playwright_says_how_to_resume(blocked, monkeypatch, capsys):
-    from job_pipeline import fill
-
-    def missing():
-        raise fill.FillError("--fill needs Playwright: run `uv sync --extra fill`")
-
-    monkeypatch.setattr(fill, "check", missing)
-    assert run_apply(blocked, "3", "--agent-fill") == 1
-    assert blocked.holds == []
-    assert "uv sync --extra fill" in capsys.readouterr().out
 
 
 def test_apply_agent_fill_reports_a_browser_that_will_not_start_for_the_person(
     blocked, monkeypatch, capsys
 ):
-    from job_pipeline import fill
+    from job_pipeline import agent_fill, fill
 
     def no_browser(url, **kw):
         raise fill.FillError("couldn't start a browser (chrome: not found)")
 
     monkeypatch.setattr(fill, "hold", no_browser)
+    unread_form_packet("3_Acme_AIEngineer")
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], "", SIGN_IN))
     assert run_apply(blocked, "3", "--agent-fill") == 1
     assert "error: couldn't start a browser" in capsys.readouterr().out
-    assert len(blocked.agent_runs) == 1
+    assert blocked.agent_runs == []
 
 
 def test_apply_agent_fill_resumes_reading_the_form_after_a_blocker(blocked, monkeypatch):
