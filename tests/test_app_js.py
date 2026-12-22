@@ -667,6 +667,53 @@ def test_the_review_renders_every_documents_pdf_as_it_opens():
     assert len(renders) == 2  # picking the tab asks for nothing more
 
 
+RESUME_FRAME = "/api/review/12/resume.pdf" + PAGE_ONLY
+LETTER_FRAME = "/api/review/12/letter.pdf" + PAGE_ONLY
+
+
+def test_the_pdf_shown_is_not_loaded_again_when_another_documents_pdf_is_ready():
+    letter = "/api/review/12/pdf/letter"
+    shown = run_page(
+        pdf_views(),
+        held=[letter],  # the resume shows first, the letter's PDF comes after
+        actions=[{"click": "review", "id": 12}, {"release": letter, "n": 1}],
+    )
+    assert shown["withPdfs"]["disabled"] is False  # drawn again: every PDF is ready
+    assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"] == [RESUME_FRAME]
+
+
+def test_the_pdf_shown_is_not_loaded_again_on_approving_or_unticking_the_pdfs():
+    out = pdf_views()
+    out["/api/review/preview?job_id=12"] = [packet_preview(False), packet_preview(True)]
+    shown = run_page(
+        out, actions=[{"click": "review", "id": 12}, "approve", {"uncheck": "review-with-pdfs"}]
+    )
+    assert shown["reviewZip"]["href"] == "/api/review/12/packet.zip"
+    assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"].count(RESUME_FRAME) == 1
+
+
+def test_changing_tab_shows_that_documents_pdf_and_coming_back_the_first():
+    opened = {"click": "review", "id": 12}
+    shown = run_page(pdf_views(), actions=[opened, {"tab": "letter"}])
+    assert shown["frames"] == [LETTER_FRAME]
+    shown = run_page(pdf_views(), actions=[opened, {"tab": "letter"}, {"tab": "resume"}])
+    assert shown["frames"] == [RESUME_FRAME]
+
+
+def test_a_review_reloaded_after_an_undo_loads_the_documents_new_pdf():
+    """The frame's address is the same for every version, so the page must load it again."""
+    out = pdf_views()
+    resume, letter = out["/api/review/12"]["pieces"]
+    changed = out["/api/review/12"] | {"pieces": [resume | {"undo": True}, letter]}
+    out["/api/review/12"] = [changed, out["/api/review/12"]]
+    out["/api/review/undo"] = {"undone": "resume", "flags": []}
+    shown = run_page(out, actions=[{"click": "review", "id": 12}, "undo"], confirm=True)
+    assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"] == [RESUME_FRAME, RESUME_FRAME]
+
+
 def test_download_for_submission_includes_the_pdfs_unless_unticked():
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
     assert "/api/review/12/packet-with-pdfs.zip" in shown["links"]
