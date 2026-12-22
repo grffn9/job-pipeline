@@ -119,9 +119,9 @@ class AgentSpend:
         model list: what a paid key is billed, where the listed price is a free tier's."""
         for b in router.load_config().backends:
             if b.account == self.account and b.model == self._model(spec):
-                for rates in ((b.paid_input, b.paid_output), (b.price_input, b.price_output)):
-                    if rates[1] > 0:
-                        return rates
+                rates = b.own_rates()
+                if rates[1] > 0:
+                    return rates
         return None
 
     def check_priced(self, spec: agent.AgentSpec) -> None:
