@@ -2387,11 +2387,22 @@ def filling(applying, monkeypatch):
 
     monkeypatch.setattr(fill, "run", fake_run)
     applying.browsers = []
+    applying.submit_blocked, applying.blocked_tries, applying.still_blocked = False, 0, 0
 
     @contextmanager
     def fake_shared(*, profile_dir, channel=None, **kw):
         log = []
+
+        @contextmanager
+        def no_submit():
+            applying.submit_blocked = True
+            yield
+            applying.submit_blocked = False
+            browser.blocked = applying.blocked_tries
+
         browser = SimpleNamespace(
+            no_submit=no_submit, blocked=0, still_blocked=applying.still_blocked,
+            listen=lambda: None,
             endpoint="ws://127.0.0.1:9/x", log=log, profile_dir=profile_dir,
             show=lambda url, until: (log.append(f"show {url}"), until(None)),
             wait=lambda: log.append("wait"),
@@ -2761,6 +2772,8 @@ def several(filling, monkeypatch):
         built = [b.row["id"] for b in filling.built]
         filling.agent_runs.append((url[-2:], built, kw.get("endpoint"), kw.get("resumed")))
         assert "closed" not in filling.browsers[-1].log
+        assert filling.submit_blocked  # for every run, the ones after a blocker too
+        assert kw["idle"] is filling.browsers[-1].listen
         why = filling.stopped.get(url[-2:]) or [None]
         stopped = why.pop(0)
         if isinstance(stopped, Exception):
@@ -2854,6 +2867,52 @@ def test_apply_agent_fill_goes_on_past_a_job_it_cannot_fill(several, monkeypatch
     assert "Applied Scientist: filled in visible browser" in out
     assert "AI Engineer: filled in visible browser" not in out
     assert several.browsers[0].log == ["wait", "closed"]
+
+
+def test_apply_agent_fill_tells_the_person_of_a_submit_it_blocked(several, capsys):
+    ready(several, 3, "3_Acme_AIEngineer")
+    several.blocked_tries = 2
+    several.still_blocked = 1
+    assert run_apply(several, "3", "--agent-fill") == 0
+    out = capsys.readouterr().out
+    assert "blocked 2 tries to submit a form while the agent worked" in out
+    assert "still blocked in 1 tab: if Submit does nothing there, reload the page" in out
+
+
+def test_apply_agent_fill_says_nothing_of_blocked_submits_without_one(several, capsys):
+    ready(several, 3, "3_Acme_AIEngineer")
+    assert run_apply(several, "3", "--agent-fill") == 0
+    out = capsys.readouterr().out
+    assert "tries" not in out and "still blocked" not in out
+
+
+def test_apply_agent_fill_never_runs_the_agent_where_submitting_cannot_be_blocked(
+    several, monkeypatch, capsys
+):
+    from contextlib import contextmanager
+
+    from job_pipeline import fill
+
+    shared = fill.shared
+
+    @contextmanager
+    def unblockable(**kw):
+        with shared(**kw) as browser:
+
+            @contextmanager
+            def no_submit():
+                raise fill.FillError("couldn't block submitting in 1 of the browser's tabs")
+                yield
+
+            browser.no_submit = no_submit
+            yield browser
+
+    monkeypatch.setattr(fill, "shared", unblockable)
+    ready(several, 3, "3_Acme_AIEngineer")
+    assert run_apply(several, "3", "--agent-fill") == 1
+    assert several.agent_runs == []
+    assert several.browsers[0].log == ["wait", "closed"]  # forms filled before stay open
+    assert "couldn't block submitting" in capsys.readouterr().out
 
 
 def test_apply_agent_fill_clears_a_blocker_in_the_browser_the_forms_share(several, monkeypatch):

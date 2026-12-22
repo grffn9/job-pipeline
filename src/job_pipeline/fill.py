@@ -390,6 +390,51 @@ _GUARD = """on => {
   }
   window.__jobPipelineGuard.on = on;
 }"""
+# --agent-fill's block on submitting (Shared.no_submit), in every document of the browser from
+# before its own scripts run. A form's submit event is stopped before the page hears it, so a
+# script that sends from it doesn't either; form.submit() makes no such event, and nor does the
+# window hear one from inside a shadow root (SmartRecruiters draws its forms in them). Navigation
+# events catch any other form a page posts. A page that sends from a script of its own, with no
+# form submitted, isn't stopped: that looks no different from it saving or uploading.
+_BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
+_NO_SUBMIT = """(_, on) => {
+  const key = Symbol.for('jobPipelineNoSubmit');
+  if (window[key]) { window[key].on = on; return; }
+  const state = { on };
+  Object.defineProperty(window, key, { value: state });
+  // the page may have taken the name away
+  const tell = () => { try { window.__jobPipelineBlocked(); } catch {} };
+  const stop = e => {
+    if (!state.on) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    tell();
+  };
+  const watch = root => root.addEventListener('submit', stop, true);
+  watch(window);
+  const attach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (...args) {
+    const root = attach.apply(this, args);
+    watch(root);
+    return root;
+  };
+  // a shadow root written in the page's HTML, before anything in it can be pressed
+  for (const type of ['click', 'keydown'])
+    window.addEventListener(type, e => {
+      for (const n of e.composedPath()) if (n instanceof ShadowRoot) watch(n);
+    }, true);
+  const submit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function () {
+    if (state.on) tell();
+    else submit.call(this);
+  };
+  if (window.navigation)
+    window.navigation.addEventListener('navigate', e => {
+      if (state.on && e.formData && e.cancelable) { e.preventDefault(); tell(); }
+    });
+}"""
+_LISTEN_MS = 100
+_FRAME_MS = 5_000  # for one frame of an open page to take the block, or drop it
 _LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)
   || (e.closest('label') && e.closest('label').innerText)
   || e.value || e.getAttribute('aria-label') || '').trim()"""
@@ -780,6 +825,57 @@ class Shared:
 
     endpoint: str
     context: Any
+    blocked: int = 0  # the tries at submitting a form the last no_submit stopped
+    still_blocked: int = 0  # the tabs it couldn't be lifted in
+
+    def listen(self) -> None:
+        """Take in, for a moment, what the browser has to tell this process. Call it over and
+        over while another process works in the browser: Playwright waits to be heard, and
+        otherwise the fourth tab or so opened there never loads."""
+        try:
+            self.context.pages[0].wait_for_timeout(_LISTEN_MS)
+        except Exception:  # noqa: BLE001 - that tab was closed, or the browser
+            time.sleep(_LISTEN_MS / 1000)
+
+    def _count(self, source: Any) -> None:
+        self.blocked += 1
+
+    def _set_block(self, on: bool) -> int:
+        """Turn the block on or off in every document open now; how many tabs it couldn't be."""
+        failed = 0
+        for page in self.context.pages:
+            for frame in page.frames:
+                try:
+                    frame.locator(":root").evaluate(_NO_SUBMIT, on, timeout=_FRAME_MS)
+                except Exception:  # noqa: BLE001 - it closed, or its page hangs
+                    if not page.is_closed() and not frame.is_detached():
+                        failed += 1
+                        break
+        return failed
+
+    @contextmanager
+    def no_submit(self) -> Iterator[None]:
+        """Block submitting a form (_NO_SUBMIT) in every tab, open now or opened since, while the
+        with block runs; after it the same pages submit, without loading again. blocked counts
+        what it stopped. FillError, before the with block runs, when it can't be turned on."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        self.blocked = self.still_blocked = 0
+        try:
+            script = self.context.add_init_script(f"({_NO_SUBMIT})(null, true)")
+        except PlaywrightError as e:  # the person closed the browser
+            raise FillError(f"couldn't block submitting in the browser: {_first_line(e)}") from None
+        try:
+            if failed := self._set_block(True):
+                raise FillError(f"couldn't block submitting in {failed} of the browser's tabs")
+            yield
+        finally:
+            try:
+                script.close()
+                self.listen()  # hear of the agent's last tab and the last try
+                self.still_blocked = self._set_block(False)
+            except PlaywrightError:  # the person closed the browser
+                pass
 
     def show(self, url: str, until: Callable[[Any], None]) -> None:
         """hold, in a tab of this browser: open url for the person, call until(page), then close
@@ -829,7 +925,9 @@ def shared(
                     page.wait_for_timeout(_POLL_MS)
             if endpoint is None:
                 raise FillError("the browser didn't open a port for the browser agent")
-            yield Shared(endpoint, context)
+            browser = Shared(endpoint, context)
+            context.expose_binding(_BLOCKED, browser._count)
+            yield browser
         finally:
             try:
                 context.close()

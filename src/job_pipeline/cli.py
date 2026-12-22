@@ -1635,6 +1635,21 @@ def _agent_form(
     return form
 
 
+def _say_blocked(label: str, browser: fill.Shared) -> None:
+    """Tell the person what the browser's block on submitting stopped during the agent's run,
+    and of any tab it is still on in."""
+    if n := browser.blocked:
+        _print(
+            f"  ! {label}: the browser blocked {n} {'try' if n == 1 else 'tries'} to submit a "
+            "form while the agent worked. Check the form with care before you Submit it."
+        )
+    if n := browser.still_blocked:
+        _print(
+            f"  ! Submitting is still blocked in {n} {'tab' if n == 1 else 'tabs'}: if Submit "
+            "does nothing there, reload the page and fill it again."
+        )
+
+
 def _agent_fill_form(
     form: _AgentForm,
     person: applicant.Applicant,
@@ -1645,21 +1660,29 @@ def _agent_fill_form(
     _print(
         f"  ↗ {form.label}: filling {form.url} with browser agent (Claude Code + Playwright MCP)"
     )
+    _print(
+        "    Submitting a form is blocked in that browser, for you too, until the agent is done."
+    )
     if form.answers:
         _print(f"    Essay drafts to paste in: {form.folder / apply.ANSWERS}")
     while True:
-        res = agent_fill.run_agent_fill(
-            form.url,
-            person,
-            form.resume,
-            letter=form.letter,
-            answers=form.answers,
-            spec=spec,
-            log_dir=form.folder / ".work",
-            resumed=form.resumed,
-            **_agent_browser(),
-            endpoint=browser.endpoint,
-        )
+        try:
+            with browser.no_submit():
+                res = agent_fill.run_agent_fill(
+                    form.url,
+                    person,
+                    form.resume,
+                    letter=form.letter,
+                    answers=form.answers,
+                    spec=spec,
+                    log_dir=form.folder / ".work",
+                    resumed=form.resumed,
+                    **_agent_browser(),
+                    endpoint=browser.endpoint,
+                    idle=browser.listen,
+                )
+        finally:
+            _say_blocked(form.label, browser)
         if not res.stopped:
             break
         if not form.cleared(res.stopped, browser):
@@ -1704,7 +1727,7 @@ def _agent_fill_all(
             for form in forms:
                 try:
                     clean += _agent_fill_form(form, person, spec, browser) == 0
-                except (llm.LLMError, OSError) as e:
+                except (llm.LLMError, OSError, fill.FillError) as e:
                     _print(f"  ✗ {form.label}: {e}")
             _print(
                 ("Each form is in its own tab: check" if len(forms) > 1 else "Check")

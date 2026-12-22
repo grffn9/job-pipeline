@@ -331,7 +331,8 @@ How it works:
    without the need for sponsorship" question is Yes only when you're authorized and won't need
    sponsorship, and left when either answer is unstated), uploads the packet's resume (and cover
    letter where asked), and enters drafted essay answers.
-4. **Hands over for submission**: The agent never submits the application. The visible browser
+4. **Hands over for submission**: The agent is told never to submit, and the browser blocks
+   submitting a form while it works (see below for what that can't stop). The visible browser
    remains open until you close it, for you to verify the answers, complete any remaining fields,
    and submit. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser on
    the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
@@ -377,6 +378,20 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
 - **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume
   and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
+- **Submitting is blocked**: While the agent works, the browser itself stops every form from being
+  submitted, in all of its tabs and in frames: a click on the form's button, Enter in a field, and
+  a page script that submits the form or sends it from the form's submit handler. The block is
+  yours too, so wait until the last form is filled; it lifts as each run ends (also while you
+  clear a sign-in), and the same page then submits without loading again. Each blocked try is
+  reported (`the browser blocked 1 try to submit a form`). One may be harmless, since some sites
+  make a Yes/No or Next button a submit button: a form that needs one submitted to reach its next
+  page, or to upload a file, is left there for you. If the block can't be turned on, the agent
+  doesn't run.
+  **What it can't block, and only the agent's instructions prevent**: a page whose button sends
+  the application from a script of its own (`fetch` or XHR on a click) with no form submitted, as
+  many single-page sites do. To the browser that looks the same as the page saving a draft or
+  uploading your resume, which has to work. The runs that only read a form use a browser of
+  their own, without the block; they can click but not type, upload or press keys.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
   EEO questions (race, gender, veteran status, disability, pronouns) are never touched.

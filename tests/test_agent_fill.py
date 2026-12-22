@@ -517,6 +517,27 @@ def test_run_agent_fill_puts_the_documents_and_nothing_else_where_the_agent_can_
         assert str((packet / name).resolve()) not in prompt
 
 
+def test_run_agent_fill_keeps_the_shared_browser_heard_while_the_agent_runs(
+    on_path, documents, monkeypatch, tmp_path
+):
+    seen = {}
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None, idle=None):
+        seen.update(prompt=prompt, idle=idle)
+        return agent.RunResult(returncode=0, timed_out=False, out="Filled.", err="")
+
+    def listen():
+        pass
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    spec, url = agent.AgentSpec("claude"), "https://example.com/apply"
+    agent_fill.run_agent_fill(
+        url, ADA, RESUME, None, "", spec, tmp_path, endpoint="ws://127.0.0.1:9/x", idle=listen
+    )
+    assert seen["idle"] is listen
+    assert "This browser blocks submitting a form" in seen["prompt"]
+
+
 def test_run_agent_fill_handles_blocker(on_path, documents, monkeypatch, tmp_path):
     def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
         return agent.RunResult(

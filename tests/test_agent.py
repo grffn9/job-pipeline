@@ -703,6 +703,24 @@ def test_run_headless_timeout_kills_the_whole_process_tree(tmp_path, packet, pid
     assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
 
 
+def test_run_headless_calls_idle_until_the_agent_ends_or_times_out(tmp_path, packet):
+    calls = []
+
+    def idle():
+        calls.append(1)
+        time.sleep(0.05)
+
+    nap = script(tmp_path, "nap.py", "import time; time.sleep(1); print('done')")
+    res = agent.run_headless(nap, "Go.", packet, tmp_path / "logs", timeout=60, idle=idle)
+    assert (res.returncode, res.timed_out, res.out.strip()) == (0, False, "done")
+    assert len(calls) > 3
+    stuck = script(tmp_path, "stuck.py", "import time; time.sleep(60)")
+    start = time.monotonic()
+    res = agent.run_headless(stuck, "Go.", packet, tmp_path / "logs", timeout=1, idle=idle)
+    assert res.timed_out
+    assert time.monotonic() - start < 20
+
+
 @contextlib.contextmanager
 def send_once_up(ready: Path, send):
     """Call send() from another thread once `ready` exists (the stand-in agent is up), unless

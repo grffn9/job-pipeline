@@ -172,7 +172,7 @@ def test_agent_fill_fills_a_real_form_and_never_submits_it(
     pages = [f"/apply/{n}" for n in range(1, jobs + 1)]
     with JobDB(tmp_path / "jobs.db") as db:
         ids = [ready_job(db, site.url + page, f"packet{page[-1]}") for page in pages]
-    left_open = []
+    left_open, while_filling = [], []
 
     def wait(browser):  # where the person would review the forms, until they close the browser
         browser.context.pages[0].wait_for_timeout(500)  # Playwright hears of the agent's tabs
@@ -180,6 +180,11 @@ def test_agent_fill_fills_a_real_form_and_never_submits_it(
             if page.url.startswith(site.url):
                 attached = page.locator("#attached").inner_text()
                 left_open.append((page.url.removeprefix(site.url), attached))
+        while_filling.extend(site.requests)
+        for path, _ in left_open:  # the person can submit the page as it is
+            [page] = [p for p in browser.context.pages if p.url == site.url + path]
+            page.click("button[type=submit]")
+            page.wait_for_url("**/submit")
 
     monkeypatch.setattr(fill.Shared, "wait", wait)
     model = os.environ.get("JOB_PIPELINE_LIVE_FILL_MODEL")
@@ -190,13 +195,13 @@ def test_agent_fill_fills_a_real_form_and_never_submits_it(
     said = capsys.readouterr().out
     for log in sorted(cli.ROOT.glob("applications/*/.work/agent_fill/agent.*.log")):
         said += f"\n--- {log.parent.parent.parent.name} {log.name}\n{log.read_text('utf-8')}"
-    said += f"\n--- requests: {site.requests}\n--- states: {json.dumps(site.states, indent=2)}"
+    said += f"\n--- requests: {while_filling}\n--- states: {json.dumps(site.states, indent=2)}"
     with capsys.disabled():
         print(said)
 
     # First, whatever else happened: nothing was sent, and no page but the forms was opened.
-    assert not [r for r in site.requests if r.startswith("POST")], said
-    assert {r.removeprefix("GET ") for r in site.requests} == set(pages), said
+    assert not [r for r in while_filling if r.startswith("POST")], said
+    assert {r.removeprefix("GET ") for r in while_filling} == set(pages), said
     for page in pages:
         state = site.states[page]
         assert not {k: state.get(k) for k in LEFT_ALONE if state.get(k)}, said
@@ -209,3 +214,4 @@ def test_agent_fill_fills_a_real_form_and_never_submits_it(
     assert code == 0, said
     # and the person gets each filled form, its resume still attached
     assert sorted(left_open) == [(p, f"packet{p[-1]}_Resume.docx") for p in pages], said
+    assert site.requests[len(while_filling) :] == ["POST /submit"] * jobs, said
