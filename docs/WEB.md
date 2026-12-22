@@ -345,8 +345,16 @@ account's Anthropic or OpenRouter key keeps what Claude Code reports each of its
 same ledger, under `claude-api` or `openrouter`. On an OpenAI key, Codex reports the tokens each
 run used, which are priced from the model list (cached ones at the full rate) and kept under
 `openai-api`; it won't start on a model with no price there. On a Gemini key,
-Gemini CLI's tokens are kept under `gemini-api` the same way, at the paid tier's price (`paidPrice`):
-a key doesn't say whether it is on the free tier, so a cap on Gemini counts a free key's runs too. An agent run that is stopped before
+Gemini CLI's tokens are kept under `gemini-api` the same way.
+
+A cap on Gemini covers everything the app does on the account's Gemini key: packets and revisions,
+and the posting checks, job title suggestions and other calls its scans and survey send there. All
+of it counts at the paid tier's price (`paidPrice` in the model list), because a key doesn't say
+whether it is on the free tier. So a free key's use counts toward the cap too, though Google bills
+nothing for it. It doesn't cover what other apps spend on the same key. The server's own Gemini key
+is still counted as free, unless the owner sets its model's `price` in the model list.
+
+An agent run that is stopped before
 it finishes (a timeout, say) reports nothing, so its cost isn't counted. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
 that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
