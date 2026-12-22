@@ -394,7 +394,7 @@ def interrupted_run(tmp_path, monkeypatch, before: str = "") -> list[str]:
     logs = tmp_path / "logs"
     said = [logs / "agent.out.log", logs / "agent.err.log"]
 
-    def interrupted(proc, timeout):
+    def interrupted(proc, timeout, idle=None):
         while not all(KEY in log.read_text(encoding="utf-8") for log in said):
             assert proc.poll() is None
             time.sleep(0.02)

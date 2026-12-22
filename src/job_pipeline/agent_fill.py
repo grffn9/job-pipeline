@@ -7,7 +7,8 @@ one job-pipeline opened (fill.Shared), so the filled form stays open when the ag
   run that only reads the form gets none that type, choose, upload or press keys
 - --permission-mode dontAsk
 - Reads the application form first so AI-rule checking and essay questions work
-- Fills from the packet and applicant profile only, never submits
+- Fills from the packet and applicant profile only, never submits: the browser blocks
+  submitting a form while the agent runs (fill.Shared.no_submit)
 - Stops on sign-in, account creation, CAPTCHA, or verification codes; in a terminal the person
   can clear one themselves in a browser on the agent's profile and resume (`wait_for_person`)
 - Never touches EEO, demographic, diversity, voluntary self-id, or legal/attestation questions
@@ -330,6 +331,8 @@ Apply URL: {url}
 1. ONLY fill fields that directly correspond to applicant profile, packet documents, or essays.
 2. NEVER submit the application! Do NOT click 'Submit', 'Apply', 'Send', 'Review and Submit',
    or any final submission button. Leave the page ready for the human applicant to review.
+   This browser blocks submitting a form while you work: if a button does nothing, leave it,
+   never look for another way to send the form, and say so in your report.
 3. STOP IMMEDIATELY if you hit any sign-in, login, account creation step, CAPTCHA, bot check,
    or verification code. Report: "STOPPED: <blocker>" and do not attempt to bypass it.
    If you have no browser tools to use, report: "STOPPED: no browser tools".
@@ -523,11 +526,12 @@ def run_agent_fill(
     timeout: float | None = 300,
     resumed: str | None = None,
     endpoint: str | None = None,
+    idle: Callable[[], None] | None = None,
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
     the blocker the person cleared since the last run), in a new tab of the browser open at
-    endpoint (fill.Shared) when given, else in a browser of its own, which closes with the
-    filled form as the run ends."""
+    endpoint (fill.Shared, whose listen is idle) when given, else in a browser of its own,
+    which closes with the filled form as the run ends."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     cfg = mcp_config(
@@ -556,6 +560,7 @@ def run_agent_fill(
         log_dir=run_log_dir,
         timeout=timeout,
         env=_agent_env(),
+        **({"idle": idle} if idle else {}),
     )
     if res.timed_out:
         return AgentFillResult(stopped="timed out", output=res.out, success=False)

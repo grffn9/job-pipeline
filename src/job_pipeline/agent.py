@@ -486,6 +486,7 @@ def run_headless(
     log_dir: Path,
     timeout: float | None,
     env: Mapping[str, str] | None = None,
+    idle: Callable[[], None] | None = None,
 ) -> RunResult:
     """Run an agent in `cwd` with `prompt` on stdin, logging prompt, stdout and stderr to
     files in `log_dir`.
@@ -497,6 +498,8 @@ def run_headless(
     those files, since a run that fails shows its last line on the page. An interrupted run's
     files are cleaned too; clean_logs does it for one that was killed outright. A run asked
     for JSON (headless_argv) answers with its reply as out and what it cost (read_result).
+    idle, when given, is called over and over while the agent runs, for work this process has to
+    keep doing meanwhile; each call should take a fraction of a second.
     """
     env = child_env() if env is None else dict(env)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -521,7 +524,7 @@ def run_headless(
             )
             try:
                 with hangup_interrupts():  # also when the caller holds them already
-                    timed_out = _wait(proc, timeout)
+                    timed_out = _wait(proc, timeout, idle)
             except KeyboardInterrupt:
                 _kill_tree(proc)
                 raise
@@ -547,14 +550,20 @@ def _json_output(argv: list[str]) -> bool:
     return any(a == "--output-format" and b == "json" for a, b in zip(argv, argv[1:], strict=False))
 
 
-def _wait(proc: subprocess.Popen, timeout: float | None) -> bool:
+def _wait(
+    proc: subprocess.Popen, timeout: float | None, idle: Callable[[], None] | None = None
+) -> bool:
     """Wait for the agent to exit (no deadline if `timeout` is None); True if it timed out.
 
     Waits in short slices: on Windows one long wait is a single call Ctrl+C can't interrupt,
     so it would only land once the agent exited, and the agent's own process group ignores
-    Ctrl+C.
+    Ctrl+C. With idle, its calls take the slices' place.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
+    while idle is not None and proc.poll() is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            return True
+        idle()
     while True:
         left = WAIT_SLICE if deadline is None else min(WAIT_SLICE, deadline - time.monotonic())
         if left <= 0:
