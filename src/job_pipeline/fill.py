@@ -774,7 +774,7 @@ def _debug_endpoint(text: str) -> str | None:
 
 @dataclass
 class Shared:
-    """The one browser several --agent-fill runs fill their forms in, each in its own tab. Each
+    """The one browser --agent-fill's runs fill their forms in, each in its own tab. Each
     run's Playwright MCP attaches at endpoint and only detaches when its agent ends, so the
     filled forms stay open."""
 
