@@ -3539,7 +3539,7 @@ def test_a_failed_read_keeps_the_agents_prompt_and_output(applying, monkeypatch,
     from job_pipeline import agent, agent_fill
 
     argv = [sys.executable, "-c", "import sys; sys.stdin.read(); print('No form here.')"]
-    monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda spec, cfg: argv)
+    monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda *a, **kw: argv)
     monkeypatch.setattr(agent, "_exe", lambda name: name)
     assert run_read_form(applying, "1") == 1
     [log] = cli._runs_root().glob("*/read-form-1-*/agent_read")
