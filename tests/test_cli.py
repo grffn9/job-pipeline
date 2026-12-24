@@ -3629,14 +3629,19 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
 AI_FIELD = ("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
 
 
+def give_public_link(ns) -> None:
+    """Point job 1 at a public site: the browser agent opens no other."""
+    with JobDB(ns.db) as db, db.write():
+        db.set_fields(1, url="https://acme.example/1")
+
+
 @pytest.fixture
 def reading(applying, monkeypatch):
     """applying's setup with agent_fill.read_form faked: it records what it was given and
     returns reading.reply (fields, page text, blocker)."""
     from job_pipeline import agent_fill, forms
 
-    with JobDB(applying.db) as db, db.write():  # the browser agent only opens public links
-        db.set_fields(1, url="https://acme.example/1")
+    give_public_link(applying)
     applying.reads = []
     applying.reply = (
         [forms.Field("Resume", "file", True, "resume"), forms.Field(*AI_FIELD)],
@@ -3710,6 +3715,7 @@ def test_a_failed_read_keeps_the_agents_prompt_and_output(applying, monkeypatch,
     argv = [sys.executable, "-c", "import sys; sys.stdin.read(); print('No form here.')"]
     monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda *a, **kw: argv)
     monkeypatch.setattr(agent, "_exe", lambda name: name)
+    give_public_link(applying)
     assert run_read_form(applying, "1") == 1
     [log] = cli._runs_root().glob("*/read-form-1-*/agent_read")
     assert "reading an application form" in (log / "prompt.md").read_text(encoding="utf-8")
