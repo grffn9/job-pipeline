@@ -257,8 +257,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   read, for the review's Read it in a browser; every fill runs in a browser job-pipeline opened
   (`fill.shared`), since one the agent opens closes with its run, and in the packet's
   `.work/uploads/`, the only folder Playwright MCP then uploads from; `Shared.no_submit` blocks
-  submitting a form in that browser for each run, and `Shared.listen` must be called while
-  another process works in it (`run_headless`'s `idle`), or new tabs there hang; on a sign-in or
+  submitting a form, and pressing a button named as a final submit, in that browser for each
+  run, and `Shared.listen` must be called while another process works in it (`run_headless`'s `idle`), or new tabs there hang; on a sign-in or
   check it stops, and in a terminal `wait_for_person` opens the form on the agent's profile (a tab of that
   browser, or `fill.hold` for a read) for the person to clear it, then resumes the agent on Enter;
   `cli._agent_report` shows its report only as `agent_fill.report_lines` cleans it, and only its
