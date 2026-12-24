@@ -47,6 +47,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   when a posting gives none, an employer of the `public` kind in prefs `employer_types` is stable
   and `llm.company_stability_answer` judges any other, kept like the culture
   score for `stability.COMPANY_KEEP_DAYS`; an unknown is asked again),
+  `addresses.py` which links and IP addresses are public: `http.py` fetches only those (each
+  redirect and what each name resolves to included), entered and edited links are refused by it,
+  and a test with its own server on localhost takes the `localhost_is_public` fixture,
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
   for a job its own board just listed, whose unreadable page is then no fault; tests stub it with

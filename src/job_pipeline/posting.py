@@ -13,6 +13,7 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from . import forms
+from .addresses import is_public_url
 from .companies import is_job_board
 from .db import ENTERED_MANUAL
 from .http import get_text, html_to_text
@@ -120,11 +121,13 @@ def form(b: Board) -> list[forms.Field] | None:
 
 def apply_url(row: dict, entry: dict | None) -> str:
     """Where row's application form is (a decoded DB row): its board's hosted form page when
-    the board has one, else the job's own link; "" when there is neither."""
+    the board has one, else the job's own link; "" when there is neither, or that
+    isn't to a public site (a browser on the server may open it)."""
     b = board(row, entry)
     if b is not None and b.source.apply_page:
         return b.source.apply_page(b.params, b.job.job_id)
-    return str(row.get("url") or "")
+    url = str(row.get("url") or "")
+    return url if is_public_url(url) else ""
 
 
 def read_form(row: dict, entry: dict | None) -> list[forms.Field] | None:

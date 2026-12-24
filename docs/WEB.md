@@ -56,7 +56,8 @@ The page has three tabs:
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. **Scan checked companies** on the Companies tab runs them again.
-Use **Add job** for a posting you found yourself. The table is where you track progress, as
+Use **Add job** for a posting you found yourself; its link must be to a public site (the server
+never fetches a private or local address, nor follows a redirect to one). The table is where you track progress, as
 `job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
 reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
 it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
