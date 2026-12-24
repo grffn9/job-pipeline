@@ -395,9 +395,11 @@ _GUARD = """on => {
 # script that sends from it doesn't either; form.submit() makes no such event, and nor does the
 # window hear one from inside a shadow root (where web components draw their forms). Navigation
 # events catch any other form a page posts. A page that sends from a script of its own, with no
-# form submitted, isn't stopped: that looks no different from it saving or uploading.
+# form submitted, looks no different from one saving or uploading, so there it is the press on a
+# button that is stopped, when its name is plainly a final submit (FINAL). Every event of the
+# press is, as a page may act on any of them; docs/APPLY.md lists the names.
 _BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
-_NO_SUBMIT = """(_, on) => {
+_NO_SUBMIT = r"""(_, on) => {
   const key = Symbol.for('jobPipelineNoSubmit');
   if (window[key]) { window[key].on = on; return; }
   const state = { on };
@@ -410,7 +412,47 @@ _NO_SUBMIT = """(_, on) => {
     e.stopImmediatePropagation();
     tell();
   };
-  const watch = root => root.addEventListener('submit', stop, true);
+  const FINAL = new RegExp('^(submit( now)?'
+    + '|(submit|send)( (my|your|the|this))?( job)? application( now)?)$');
+  const BUTTON = 'button, [role~=button i], input:is([type=submit], [type=button], [type=image])';
+  const shown = n => {  // the text n shows, a component's own and what is slotted into it
+    if (n.nodeType === 3) return n.data;
+    if (n.nodeType !== 1 || n.matches('script, style, svg, [aria-hidden=true i]')) return '';
+    const { display, visibility } = getComputedStyle(n);
+    if (display === 'none' || visibility === 'hidden') return '';
+    if (n.matches('img')) return ` ${n.alt} `;
+    const slotted = n.matches('slot') ? n.assignedNodes({ flatten: true }) : [];
+    const inside = slotted.length ? slotted : [...(n.shadowRoot || n).childNodes];
+    const text = inside.map(shown).join('');
+    return display === 'inline' && !n.matches('br') || display === 'contents' ? text : ` ${text} `;
+  };
+  const names = b => {
+    const ids = (b.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const labels = ids.map(id => b.getRootNode().getElementById?.(id)?.textContent || '');
+    const input = b.matches('input');
+    const own = !input ? shown(b)
+      : b.type === 'image' ? b.alt || 'Submit'
+      : b.hasAttribute('value') ? b.value : b.type === 'submit' ? 'Submit' : '';
+    const all = [labels.join(' '), b.getAttribute('aria-label') || '', own];
+    return all.some(name => name.trim()) ? all : [b.title];
+  };
+  const final = b => names(b).some(
+    name => FINAL.test(name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()));
+  const press = e => {
+    if (!state.on || (e.type.startsWith('key') && e.key !== 'Enter' && e.key !== ' ')) return;
+    if (!e.composedPath().some(n => n.nodeType === 1 && n.matches(BUTTON) && final(n))) return;
+    e.stopImmediatePropagation();
+    // these two do what the button does, and each press has one of them
+    if (e.type !== 'click' && e.type !== 'keydown') return;
+    e.preventDefault();
+    if (!e.repeat) tell();
+  };
+  const PRESSES = ['pointerdown', 'mousedown', 'touchstart', 'pointerup', 'mouseup', 'touchend',
+    'click', 'dblclick', 'keydown', 'keypress', 'keyup'];
+  const watch = root => {
+    root.addEventListener('submit', stop, true);
+    for (const type of PRESSES) root.addEventListener(type, press, true);
+  };
   watch(window);
   const attach = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (...args) {

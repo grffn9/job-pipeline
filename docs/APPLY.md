@@ -388,17 +388,23 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
   and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
 - **Submitting is blocked**: While the agent works, the browser itself stops every form from being
   submitted, in all of its tabs and in frames: a click on the form's button, Enter in a field, and
-  a page script that submits the form or sends it from the form's submit handler. The block is
+  a page script that submits the form or sends it from the form's submit handler. Pressing a
+  button whose name is plainly a final submit (by click, Enter or Space) does nothing either, even
+  where the page would send the application from a script of its own. Those names are "Submit",
+  "Submit application" and "Send application", also with "now" after them; "my", "your", "the",
+  "this" or "job" may come before "application", and capitals, punctuation and icons don't matter.
+  Any other button, such as Apply, Next, Save and continue, Attach or Yes, works. The block is
   yours too, so wait until the last form is filled; it lifts as each run ends (also while you
   clear a sign-in), and the same page then submits without loading again. Each blocked try is
   reported (`the browser blocked 1 try to submit a form`). One may be harmless, since some sites
   make a Yes/No or Next button a submit button: a form that needs one submitted to reach its next
   page, or to upload a file, is left there for you. If the block can't be turned on, the agent
   doesn't run.
-  **What it can't block, and only the agent's instructions prevent**: a page whose button sends
-  the application from a script of its own (`fetch` or XHR on a click) with no form submitted, as
-  single-page sites can. To the browser that looks the same as the page saving a draft or
-  uploading your resume, which has to work. The runs that only read a form use a browser of
+  **What it can't block, and only the agent's instructions prevent**: a page that sends the
+  application from a script of its own (`fetch` or XHR), with no form submitted, in any other way:
+  from a button with another name ("Finish", "Apply", or one not in English), or from something
+  that isn't a button to the browser, such as a link. That looks the same as the page saving a
+  draft or uploading your resume, which has to work. The runs that only read a form use a browser of
   their own, without the block; they can click but not type, upload or press keys.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or

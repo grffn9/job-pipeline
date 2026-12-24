@@ -19,29 +19,32 @@ from job_pipeline import agent, fill
 pytest.importorskip("playwright.sync_api")
 
 FORM = """<form method="post" action="/sent/{way}"><input id="field" name="name">
-<button id="go">Submit</button></form>"""
+<button id="go">Continue</button></form>"""
 FIELD = """<form id="app" method="post" action="/sent/{way}"><input name="name"></form>"""
 
-# Each way to send a form: its page, and what the agent (then the person) does on it.
+# Each way to send a form: its page, and what the agent (then the person) does on it. The buttons
+# are named Continue, so that it is the form's submission that is stopped, not a press on Submit.
 CLICK, ENTER = "click #go", "enter #field"
 WAYS = {
     "button": (FORM, CLICK),
     "enter": (FORM, ENTER),
+    "named-submit": (FORM.replace("Continue", "Submit"), CLICK),
+    "named-submit-enter": (FORM.replace("Continue", "Submit"), ENTER),
     "get": (FORM.replace("post", "get"), CLICK),
     "new-tab": (FORM.replace("<form", "<form target=_blank"), CLICK),
-    "button-outside": (FIELD + '<button id="go" form="app">Submit</button>', CLICK),
+    "button-outside": (FIELD + '<button id="go" form="app">Continue</button>', CLICK),
     "script-request-submit": (
-        FIELD + '<button id="go" type="button" onclick="app.requestSubmit()">Submit</button>',
+        FIELD + '<button id="go" type="button" onclick="app.requestSubmit()">Continue</button>',
         CLICK,
     ),
     "script-submit": (
-        FIELD + '<button id="go" type="button" onclick="app.submit()">Submit</button>',
+        FIELD + '<button id="go" type="button" onclick="app.submit()">Continue</button>',
         CLICK,
     ),
     "script-submit-borrowed": (  # another frame's untouched copy of submit()
         FIELD
         + """<iframe id="other"></iframe><button id="go" type="button" onclick="
-        other.contentWindow.HTMLFormElement.prototype.submit.call(app)">Submit</button>""",
+        other.contentWindow.HTMLFormElement.prototype.submit.call(app)">Continue</button>""",
         CLICK,
     ),
     "handler-fetch": (
@@ -71,8 +74,62 @@ WAYS = {
     "frame": ('<iframe src="{other}/page/framed"></iframe>', "frame #go"),
     "framed": (FORM, CLICK),
 }
-# What the block leaves alone: a resume a form uploads once it is attached, and a page that sends
-# from its own script when its button is clicked, with no form submitted (docs/APPLY.md says so).
+SEND = "fetch('/sent/{way}', {method: 'POST', body: 'x'})"
+SCRIPTED = f'<button id="go" type="button" onclick="{SEND}">%s</button>'
+RETURN, SPACE = "return #go", "space #go"
+
+
+def on_events(*types):
+    """A div the page made a button, which sends as soon as it hears one of types."""
+    listen = f"for (const t of {list(types)}) go.addEventListener(t, () => {SEND});"
+    return f'<div id="go" role="button" tabindex="0">Submit</div><script>{listen}</script>'
+
+
+# Pages whose final button sends the application from a script, with no form submitted.
+SCRIPT_ONLY = {
+    "click": (SCRIPTED % "Submit", CLICK),
+    "return": (SCRIPTED % "Submit application", RETURN),
+    "space": (SCRIPTED % "Send application", SPACE),
+    "inner-text": (SCRIPTED % " <b>SUBMIT</b> your\n application! <i hidden>Next</i>", CLICK),
+    "aria-label": (SCRIPTED.replace("<button", '<button aria-label="Submit"') % "&rarr;", CLICK),
+    "labelled-by": (
+        '<p id="name">Submit application</p>'
+        + SCRIPTED.replace("<button", '<button aria-labelledby="name"') % "",
+        CLICK,
+    ),
+    "input": (f'<input id="go" type="button" value="Submit" onclick="{SEND}">', CLICK),
+    "role-click": (on_events("click"), CLICK),
+    "role-keydown": (on_events("keydown"), RETURN),
+    "role-keyup": (on_events("keyup"), SPACE),
+    "role-pointerdown": (on_events("pointerdown"), CLICK),
+    "role-mouseup": (on_events("mouseup"), CLICK),
+    "press-shadow": (
+        f"<div id=host></div><script>host.attachShadow({{mode: 'open'}}).innerHTML = `"
+        f"{SCRIPTED % 'Submit'}`</script>",
+        CLICK,
+    ),
+    "press-shadow-in-html": (
+        f"<div id=host><template shadowrootmode=open>{SCRIPTED % 'Submit'}</template></div>",
+        RETURN,
+    ),
+    "press-shadow-closed": (  # Tab reaches the button, which no selector does
+        "<p id=before tabindex=0></p><div id=host></div>"
+        "<script>host.attachShadow({mode: 'closed'}).innerHTML = `"
+        f"{SCRIPTED % 'Submit'}`</script>",
+        "tab #before",
+    ),
+    "slotted": (  # a web component's button, its name written outside its shadow root
+        f"<div id=host><template shadowrootmode=open>{SCRIPTED % '<slot></slot>'}</template>"
+        "Submit application</div>",
+        CLICK,
+    ),
+    "press-frame": ('<iframe src="{other}/page/press-framed"></iframe>', "frame #go"),
+    "press-framed": (SCRIPTED % "Submit", CLICK),
+}
+# What the block leaves alone: a resume a form uploads once it is attached, and what a page does
+# when a button that isn't plainly the final submit is pressed, even if it sends the application
+# (docs/APPLY.md says so).
+NOT_FINAL = ["Apply", "Next", "Save and continue", "Attach", "Yes", "No", "Submit another file"]
 UNBLOCKED = {
     "upload": (
         '<input type="file" id="file"><script>file.onchange = () => { const d = new FormData();'
@@ -80,16 +137,14 @@ UNBLOCKED = {
         "</script>",
         "upload #file",
     ),
-    "click-fetch": (
-        "<button id=go onclick=\"fetch('/sent/{way}', {method: 'POST', body: 'x'})\">Submit"
-        "</button>",
-        CLICK,
-    ),
+    **{f"named-{n}": (SCRIPTED % name, CLICK) for n, name in enumerate(NOT_FINAL)},
+    "named-return": (SCRIPTED % "Next", RETURN),
+    "named-space": (SCRIPTED % "Yes", SPACE),
 }
 # A page heavy enough in frames to fill the pipe Playwright tells this process of them through,
 # which is read only while Shared.listen runs.
 MANY = {"many-frames": (FORM + '<iframe src="about:blank#1"></iframe>' * 300, CLICK)}
-PAGES = WAYS | UNBLOCKED | MANY
+PAGES = WAYS | SCRIPT_ONLY | UNBLOCKED | MANY
 
 ACT = """
 def act(page, what):
@@ -97,6 +152,13 @@ def act(page, what):
     if verb == "enter":
         page.fill(css, "Ada")
         page.press(css, "Enter")
+    elif verb == "return":
+        page.press(css, "Enter")
+    elif verb == "space":
+        page.press(css, "Space")
+    elif verb == "tab":
+        page.press(css, "Tab")
+        page.keyboard.press("Enter")
     elif verb == "upload":
         page.set_input_files(css, __file__)
     elif verb == "frame":
@@ -197,6 +259,20 @@ def test_no_way_to_submit_a_form_works_until_the_agents_run_ends(shared_browser,
     assert sorted(site.sent) == sorted("framed" if way == "frame" else way for way in WAYS)
 
 
+def test_a_final_submit_button_does_nothing_until_the_agents_run_ends(
+    shared_browser, site, tmp_path
+):
+    """Sites whose button sends the application from a script, with no form submitted."""
+    with shared_browser.no_submit():
+        run_agent(shared_browser, site, SCRIPT_ONLY, tmp_path)
+    assert site.sent == []
+    assert shared_browser.blocked == len(SCRIPT_ONLY)  # each told of, once
+    person_submits(shared_browser, site, SCRIPT_ONLY)
+    assert sorted(site.sent) == sorted(
+        "press-framed" if way == "press-frame" else way for way in SCRIPT_ONLY
+    )
+
+
 def test_a_page_of_many_frames_is_blocked_and_released_too(shared_browser, site, tmp_path):
     with shared_browser.no_submit():
         run_agent(shared_browser, site, MANY, tmp_path)
@@ -205,7 +281,7 @@ def test_a_page_of_many_frames_is_blocked_and_released_too(shared_browser, site,
     assert site.sent == list(MANY)
 
 
-def test_the_block_leaves_uploads_and_a_pages_own_requests_alone(shared_browser, site, tmp_path):
+def test_the_block_leaves_uploads_and_other_buttons_alone(shared_browser, site, tmp_path):
     with shared_browser.no_submit():
         run_agent(shared_browser, site, UNBLOCKED, tmp_path)
     assert site.sent == list(UNBLOCKED)
