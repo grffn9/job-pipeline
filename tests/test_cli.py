@@ -3635,6 +3635,8 @@ def reading(applying, monkeypatch):
     returns reading.reply (fields, page text, blocker)."""
     from job_pipeline import agent_fill, forms
 
+    with JobDB(applying.db) as db, db.write():  # the browser agent only opens public links
+        db.set_fields(1, url="https://acme.example/1")
     applying.reads = []
     applying.reply = (
         [forms.Field("Resume", "file", True, "resume"), forms.Field(*AI_FIELD)],
