@@ -132,7 +132,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   runs and downloads them as one zip, with the PDFs only once every one is ready.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
-  notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
+  notes and last scan outcome in the survey folder's companies.json, and `CompanyBook.with_boards` is the one merge of
+  sources.yaml with the account's own boards (`cli._sources` for commands and the runs the ui
+  starts), which are never written to the shared file; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
   the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
   reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
