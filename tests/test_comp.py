@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from job_pipeline.comp import Pay, choose, from_ashby, from_greenhouse, from_lever, parse_pay
@@ -115,12 +117,36 @@ def test_parse_pay_needs_a_pay_keyword_nearby():
 @pytest.mark.parametrize(
     "text",
     [
-        "The pay for this role is $5 - $10 per hour.",  # below $15/hr
+        "The pay for this role is $5 - $10 per hour.",  # starts below $20k/yr
         "The salary is $12,000 per year.",  # below $20k/yr
     ],
 )
 def test_parse_pay_drops_implausibly_low_amounts(text):
     assert parse_pay(text) == []
+
+
+def test_text_and_a_board_field_agree_on_hourly_pay_below_15_dollars():
+    field = {"min": 13.5, "max": 18, "currency": "USD", "interval": "per-hour-wage"}
+    [from_field] = from_lever(field)
+    [from_text] = parse_pay("Pay range: $13.50 - $18.00 per hour")
+    assert replace(from_text, basis="structured") == from_field
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "$12 per hour shift differential.",
+        "$10/hour weekend and holiday differential.",
+        "$12.50/hr night premium.",
+    ],
+)
+def test_parse_pay_ignores_hourly_shift_differentials(extra):
+    assert ranges(f"Pay: $25 - $30 per hour. {extra}") == [(25, 30, "USD", "hour")]
+
+
+def test_parse_pay_keeps_base_pay_that_comes_with_a_differential():
+    text = "Shift differential available. Pay: $25 - $30 per hour plus night differential."
+    assert ranges(text) == [(25, 30, "USD", "hour")]
 
 
 @pytest.mark.parametrize(

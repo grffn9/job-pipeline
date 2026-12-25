@@ -56,6 +56,29 @@ def test_pay_is_read_from_the_way_people_write_it():
 
 
 @pytest.mark.parametrize(
+    "text, low, high",
+    [
+        ("$14/hour", 14, 14),
+        ("$7.25 per hour", 7.25, 7.25),
+        ("$0.50/hour", 0.5, 0.5),
+        ("$2.13 - $5/hr", 2.13, 5),
+        ("$1,200/hour", 1200, 1200),
+    ],
+)
+def test_any_positive_hourly_pay_can_be_typed(text, low, high):
+    pay = read("pay", text)
+    assert (pay["min"], pay["max"], pay["interval"]) == (low, high, "hour")
+
+
+@pytest.mark.parametrize(
+    "text", ["$0/hour", "$20 - $15/hour", "$12,000/year", f"${'9' * 400}/hour"]
+)
+def test_typed_pay_that_is_not_a_usable_amount_is_refused(text):
+    with pytest.raises(EditError, match="pay range"):
+        read("pay", text)
+
+
+@pytest.mark.parametrize(
     "key, text, stored",
     [("benefits", "3", 3), ("growth", " 2 ", 2), ("mission", "5", 5), ("balance", "+2", 2),
      ("balance", "-1", -1), ("essays", "4", 4), ("benefits", "", 0), ("mission", "", 0)],
