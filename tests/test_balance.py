@@ -73,3 +73,55 @@ def test_score_is_the_positive_signals_minus_the_negative_ones():
 
 def test_score_accepts_a_missing_description():
     assert balance.score(None) == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Travel Required: None",
+        "Travel required: 0%",
+        "Travel Required: No\nClearance: Secret",
+        "Is travel required? No.",
+        "0% travel",
+        "Travel up to 0%",
+        "No required travel",
+        "No extensive travel.",
+        "This role does not require frequent travel.",
+        "no weekend work",
+        "No weekend work required.",
+        "Weekend work is not required.",
+        "Weekend work required: None",
+        "No nights and weekends",
+        "No evening or weekend work.",
+        "No travel or weekend work required.",
+        "You'll never work weekends.",
+    ],
+)
+def test_negated_travel_and_weekend_wording_does_not_count_against(text):
+    assert balance.found(text) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "text, signals",
+    [
+        ("50% travel required", ["travel"]),
+        ("Weekend work required.", ["pace"]),
+        ("Not only weekdays but weekend work.", ["pace"]),
+        ("You'll work not only weekdays but nights and weekends.", ["pace"]),
+        ("Not only nights and weekends but extensive travel.", ["travel", "pace"]),
+        ("No remote work; 50% travel.", ["travel"]),
+        ("No remote work, weekend work required.", ["pace"]),
+        ("No weekend work, 50% travel.", ["travel"]),
+        ("No travel, weekend work required.", ["pace"]),
+        ("Remote: No\nTravel required: 50%", ["travel"]),
+        ("Travel required: no more than 25%.", ["travel"]),
+        ("Travel required: no remote work.", ["travel"]),
+        ("Travel required: 0% - 25%", ["travel"]),
+        ("Travel 0% to 25%", ["travel"]),
+        ("10% travel", ["travel"]),
+        ("Travel required: 100%", ["travel"]),
+        ("Travel required. No relocation.", ["travel"]),
+    ],
+)
+def test_a_negation_of_something_else_leaves_the_signal_counted(text, signals):
+    assert balance.found(text) == ([], signals)
