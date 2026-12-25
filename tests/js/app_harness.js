@@ -167,6 +167,14 @@ class Node {
     this.children = [];
     this.append(...kids);
   }
+  remove() {
+    this.parent?.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
+  insertBefore(kid, before) {
+    this.append(kid);
+    if (before) this.children.splice(this.children.indexOf(before), 0, this.children.pop());
+  }
   contains(other) {
     for (let n = other; n; n = n.parent) if (n === this) return true;
     return false;

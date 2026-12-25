@@ -1,0 +1,85 @@
+"""A person's background as plain text for an AI prompt, from their setup survey's answers.
+
+Only what says who they are professionally: education, skills, experiences and what they added
+under "Anything else". What they want in a job (companies, priorities) and how to reach them are
+left out, so a long company list never crowds out their work history.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+
+from . import onboarding
+
+LIMIT = 8_000
+SKILLS_LIMIT = 1_000  # characters of the skills line: each experience can list many
+
+
+def read(folder: Path, limit: int = LIMIT) -> str:
+    """The background in one account's survey folder; "" when it has none, or none readable."""
+    try:
+        return from_answers(onboarding.Onboarding(folder).answers(), limit)
+    except (onboarding.OnboardingError, OSError):
+        return ""
+
+
+def from_answers(answers: Mapping[str, object], limit: int = LIMIT) -> str:
+    """The background in a survey's answers, at most limit characters: the short facts, then the
+    experiences in the person's order, long ones cut to equal shares of the room left, then
+    their extra notes if any room remains."""
+    parts = [p for p in (_education(answers), _skills(answers)) if p]
+    entries = [e for e in map(_experience, _list(answers.get("experiences"))) if e]
+    if entries:
+        used = sum(len(p) + 2 for p in parts) + len("Experiences:")
+        room = limit - used - 2 * len(entries)
+        parts.append("\n\n".join(["Experiences:", *shared(entries, room)]))
+    if extra := _text(answers.get("extra")):
+        parts.append(f"Also: {extra}")
+    return "\n\n".join(parts)[:limit].strip()
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _list(value: object) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _education(answers: Mapping[str, object]) -> str:
+    given = answers.get("education")
+    given = given if isinstance(given, Mapping) else {}
+    lines = [
+        f"{field['label']}: {text}"
+        for field in onboarding.step("education")["inputs"]
+        if field["key"] != "skills" and (text := _text(given.get(field["key"])))
+    ]
+    return "\n".join(["Education and training:", *lines]) if lines else ""
+
+
+def _skills(answers: Mapping[str, object]) -> str:
+    skills = ", ".join(onboarding.skills_answered(dict(answers)))
+    return f"Skills: {skills[:SKILLS_LIMIT]}" if skills else ""
+
+
+def _experience(item: object) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    title, about = _text(item.get("title")), _text(item.get("description"))
+    skills = ", ".join(s for s in map(_text, _list(item.get("skills"))) if s)
+    lines = [title, f"Skills used: {skills[:SKILLS_LIMIT]}" if skills else "", about]
+    return "\n".join(line for line in lines if line)
+
+
+def shared(texts: list[str], room: int) -> list[str]:
+    """texts cut to fit room characters together: a short one stays whole, and what it doesn't
+    need goes to the longer ones."""
+    share = 0
+    for left, size in zip(range(len(texts), 0, -1), sorted(map(len, texts)), strict=True):
+        share = max(room, 0) // left
+        if size > share:
+            break
+        room -= size
+        share = size
+    return [t[:share].rstrip() for t in texts]

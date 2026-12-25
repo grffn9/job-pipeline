@@ -9,6 +9,7 @@ one job-pipeline opened (fill.Shared), so the filled form stays open when the ag
 - Reads the application form first so AI-rule checking and essay questions work
 - Fills from the packet and applicant profile only, never submits: the browser blocks
   submitting a form while the agent runs (fill.Shared.no_submit)
+- Opens public sites only: every request its browser makes goes through browser_proxy
 - Stops on sign-in, account creation, CAPTCHA, or verification codes; in a terminal the person
   can clear one themselves in a browser on the agent's profile and resume (`wait_for_person`)
 - Never touches EEO, demographic, diversity, voluntary self-id, or legal/attestation questions
@@ -21,13 +22,14 @@ import os
 import re
 import shutil
 import textwrap
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import agent, forms
+from . import agent, browser_proxy, forms
 from .agent import AgentSpec
 from .applicant import Applicant
 from .claude_login import ANSI
@@ -102,6 +104,14 @@ OTHER_BLOCKER = "a step for you to complete"
 # What it names when Playwright MCP wasn't there: nothing on the page for the person to clear.
 NO_TOOLS = "the browser tools not starting (run it again)"
 _NO_TOOLS_RE = re.compile(r"\bbrowser tools?\b", re.IGNORECASE)
+# What it names when browser_proxy refused the page: the agent would be refused it again.
+NOT_PUBLIC = (
+    "a page that isn't at a public address, which its browser doesn't open (open the job's link "
+    "yourself to check it)"
+)
+_NOT_PUBLIC_RE = re.compile(r"\bnot at a public address\b", re.IGNORECASE)
+# The blockers a person can't clear for the agent to go on.
+NOT_CLEARABLE = (NO_TOOLS, NOT_PUBLIC)
 
 # The line the fill prompt has the agent say what became of the resume on, and its answers. Only
 # exactly ATTACHED or NO_RESUME_FIELD counts as said: anything else is UNKNOWN, so never ready.
@@ -149,10 +159,13 @@ def mcp_config(
     environ: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
     endpoint: str | None = None,
+    config: Path | None = None,
 ) -> dict[str, Any]:
     """MCP configuration dict defining the Playwright MCP server (mcp_server), with
     BROWSER_SANDBOX_VAR's choice of Chromium's sandbox. With endpoint it attaches to the
-    browser already open there (fill.Shared) and starts none, so no other option applies."""
+    browser already open there (fill.Shared) and starts none, so no other option applies.
+    config is the settings file that sends a browser it starts through browser_proxy
+    (_own_browser)."""
     command, args = mcp_server(which)
     if endpoint:
         args += ["--cdp-endpoint", endpoint]
@@ -163,6 +176,8 @@ def mcp_config(
         args.extend(["--browser", str(browser_channel)])
     if user_data_dir:
         args.extend(["--user-data-dir", str(user_data_dir)])
+    if config:
+        args.extend(["--config", str(config)])
     env = os.environ if environ is None else environ
     sandbox = (env.get(BROWSER_SANDBOX_VAR) or "").strip().lower()
     if sandbox in ("on", "off"):
@@ -176,6 +191,22 @@ def mcp_config(
             }
         }
     }
+
+
+@contextmanager
+def _own_browser(log_dir: Path) -> Iterator[Path]:
+    """mcp_config's config for a browser the agent starts itself, which reaches public addresses
+    only, while the block runs. A file, since npx on Windows is a batch file, which would take
+    the < and > in browser_proxy.BYPASS for its own."""
+    config = (log_dir / "playwright_config.json").resolve()
+    with browser_proxy.running() as proxy:
+        launch = {
+            "proxy": {"server": proxy, "bypass": browser_proxy.BYPASS},
+            "args": list(browser_proxy.BROWSER_ARGS),
+        }
+        cfg = {"browser": {"launchOptions": launch}}
+        config.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        yield config
 
 
 def _mcp_tools(names: tuple[str, ...]) -> list[str]:
@@ -232,6 +263,13 @@ def _resumed_note(blocker: str | None) -> str:
     )
 
 
+# Both prompts' rule for a page browser_proxy refused, which a browser shows as one of these.
+_PUBLIC_ONLY = """This browser opens public sites only. If the form's page, a page it redirects
+   to or the frame holding the form says it is "not at a public address", or fails to load
+   with ERR_TUNNEL_CONNECTION_FAILED, stop and report exactly:
+   "STOPPED: not at a public address". Anything else on the page that doesn't load is harmless."""
+
+
 # A run in a browser whose other tabs hold the forms filled before this one (fill.Shared).
 _SHARED_NOTE = """
 This browser has other tabs open, holding the applicant's other application forms. Before
@@ -251,6 +289,7 @@ def read_form_prompt(url: str, resumed: str | None = None) -> str:
 3. If you encounter any sign-in, login, account creation requirement, CAPTCHA, bot challenge,
    or verification code, stop immediately and report:
    "STOPPED: encountered <blocker description>"
+   {_PUBLIC_ONLY}
 4. Otherwise, extract all input fields, labels, questions, help text, whether each is required,
    choice options, and any rules mentioned on the page (especially regarding AI usage policies
    or instructions).
@@ -336,6 +375,7 @@ Apply URL: {url}
 3. STOP IMMEDIATELY if you hit any sign-in, login, account creation step, CAPTCHA, bot check,
    or verification code. Report: "STOPPED: <blocker>" and do not attempt to bypass it.
    If you have no browser tools to use, report: "STOPPED: no browser tools".
+   {_PUBLIC_ONLY}
 4. NEVER touch, fill, or answer any voluntary self-identification, demographic, diversity,
    or EEO questions (gender, race, ethnicity, veteran status, disability status, pronouns).
 5. NEVER answer any legal, attestation, acknowledgment, consent, or certification questions
@@ -361,7 +401,8 @@ field that is still empty. End it with one of these lines, exactly as written, f
 
 def _blocker(output: str) -> str | None:
     """What the agent stopped on, from the first "STOPPED:" line of its output (None without
-    one): a CAPTCHA, a sign-in, a code or NO_TOOLS when that line names one, else OTHER_BLOCKER.
+    one): a CAPTCHA, a sign-in, a code, NO_TOOLS or NOT_PUBLIC when that line names one, else
+    OTHER_BLOCKER.
     Words like "login" anywhere else in the output are the agent's report, not a stop."""
     stopped = _STOPPED_RE.search(output)
     if not stopped:
@@ -369,6 +410,8 @@ def _blocker(output: str) -> str | None:
     what = stopped["what"]
     if _NO_TOOLS_RE.search(what):
         return NO_TOOLS
+    if _NOT_PUBLIC_RE.search(what):
+        return NOT_PUBLIC
     if _CAPTCHA_ALERT_RE.search(what):
         return "a CAPTCHA (a bot check for you to complete)"
     if _SIGN_IN_ALERT_RE.search(what):
@@ -479,21 +522,21 @@ def read_form(
     blocker the person cleared since the last run."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
-    cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir, visible=visible)
-    cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-
     argv = agent_fill_argv(spec, cfg_file, read_only=True)
     prompt = read_form_prompt(url, resumed=resumed)
     run_log_dir = log_dir / "agent_read"
 
-    res = agent.run_headless(
-        argv,
-        prompt,
-        cwd=log_dir,
-        log_dir=run_log_dir,
-        timeout=timeout,
-        env=_agent_env(),
-    )
+    with _own_browser(log_dir) as config:
+        cfg = mcp_config(browser_channel, user_data_dir, visible=visible, config=config)
+        cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        res = agent.run_headless(
+            argv,
+            prompt,
+            cwd=log_dir,
+            log_dir=run_log_dir,
+            timeout=timeout,
+            env=_agent_env(),
+        )
     if res.timed_out:
         return [], "", "timed out while reading the application form"
 
@@ -534,11 +577,6 @@ def run_agent_fill(
     which closes with the filled form as the run ends."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
-    cfg = mcp_config(
-        browser_channel=browser_channel, user_data_dir=user_data_dir, endpoint=endpoint
-    )
-    cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-
     argv = agent_fill_argv(spec, cfg_file)
     uploads = log_dir / "uploads"
     resume, letter = _uploads(uploads, resume, letter)
@@ -553,15 +591,18 @@ def run_agent_fill(
     )
     run_log_dir = log_dir / "agent_fill"
 
-    res = agent.run_headless(
-        argv,
-        prompt,
-        cwd=uploads,
-        log_dir=run_log_dir,
-        timeout=timeout,
-        env=_agent_env(),
-        **({"idle": idle} if idle else {}),
-    )
+    with nullcontext() if endpoint else _own_browser(log_dir) as config:
+        cfg = mcp_config(browser_channel, user_data_dir, endpoint=endpoint, config=config)
+        cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        res = agent.run_headless(
+            argv,
+            prompt,
+            cwd=uploads,
+            log_dir=run_log_dir,
+            timeout=timeout,
+            env=_agent_env(),
+            **({"idle": idle} if idle else {}),
+        )
     if res.timed_out:
         return AgentFillResult(stopped="timed out", output=res.out, success=False)
 

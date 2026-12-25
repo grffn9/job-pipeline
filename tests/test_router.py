@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import pytest
 
-from job_pipeline import ai_adapters, ai_usage, llm, router
+from job_pipeline import ai_adapters, ai_usage, file_lock, llm, router
 from job_pipeline.ai_adapters import Answers, LimitError, MissingError, Reply
 from job_pipeline.router import BackendSpec, Router, Task
 
@@ -756,6 +756,29 @@ def test_decision_models_count_their_spend_and_rest_on_limits(keys):
     assert ledger.paused("or") and calls == ["jev", "jev"]
     r.run("p", task="classify")
     assert calls == ["jev", "jev"]  # resting: not asked again
+
+
+def test_an_answer_is_returned_when_its_spend_cant_be_recorded(keys, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    ledger = ai_usage.Ledger(tmp_path / "ai-usage.jsonl")
+    script = Script(paid=Reply.of('{"ok": 1}', 0, 100_000))
+    r = limited([api("paid", 9, price=20.0, account="claude")], script, ledger)
+    with file_lock.locked(ledger.path):  # another process keeps the ledger
+        assert r.run("p", task="classify") == '{"ok": 1}'
+    assert len(script.calls) == 1  # paid for once
+    assert "couldn't record what paid spent" in caplog.text
+    assert r.spent == pytest.approx(2.0)  # the run's own total still has it
+
+
+def test_the_next_model_answers_when_a_limit_cant_be_recorded(keys, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    ledger = ai_usage.Ledger(tmp_path / "ai-usage.jsonl")
+    script = Script(a=LimitError("429 slow down"))
+    r = limited([api("a", 9, account="x"), api("b", 8, account="y")], script, ledger)
+    with file_lock.locked(ledger.path):
+        assert r.run("p", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["a", "b"]
+    assert "couldn't record a's limit" in caplog.text
 
 
 def test_a_bad_budget_is_refused(tmp_path):

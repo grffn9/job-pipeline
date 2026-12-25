@@ -1,7 +1,7 @@
 """Python bridge to the Node.js `model-backends` package.
 
-All secrets and prompts are passed over stdin JSON (never argv), and `model-backends`'s
-UsageLedger never stores prompt text.
+All secrets and prompts are passed over stdin JSON (never argv). `model-backends` keeps no usage
+ledger here: spend and pauses are the router's (ai_usage.py).
 """
 
 from __future__ import annotations
@@ -303,7 +303,6 @@ def run(
     effort: str = "",
     max_output_tokens: int = 0,
     user: dict | None = None,
-    ledger_path: Path | None = None,
     timeout: float = 600.0,
     env: Mapping[str, str] | None = None,
 ) -> dict:
@@ -318,7 +317,6 @@ def run(
         prompt=prompt,
         effort=effort or None,
         maxOutputTokens=max_output_tokens or None,
-        ledgerPath=str(ledger_path) if ledger_path is not None else None,
         timeoutMs=int(timeout * 1000),
     )
 

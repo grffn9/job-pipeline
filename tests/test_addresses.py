@@ -181,6 +181,13 @@ def test_the_next_address_is_tried_when_one_does_not_answer(net):
     assert net.dialled == ["93.184.215.15", PUBLIC]
 
 
+def test_an_ipv4_address_is_tried_before_an_ipv6_one(net):
+    """They are tried in turn, so a network whose IPv6 goes nowhere doesn't hold up each page."""
+    net.names["jobs.example.com"] = ["2606:4700::1111", PUBLIC]
+    assert posting.page_text("http://jobs.example.com/1") == "ML Engineer"
+    assert net.dialled == [PUBLIC]
+
+
 @pytest.mark.parametrize("url", NOT_PUBLIC)
 def test_a_saved_link_that_is_not_public_is_never_fetched(net, url):
     assert posting.page_text(url) == ""

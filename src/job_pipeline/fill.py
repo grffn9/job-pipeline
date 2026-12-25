@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import forms
+from . import browser_proxy, forms
 from .applicant import Applicant
 from .location import spell_out_state
 
@@ -408,18 +408,46 @@ _SNAPSHOT = """() => {
     codes: all('input[autocomplete="one-time-code"]').length,
   };
 }"""
+# document.open(), and a write to a page that has loaded, take every listener off the document's
+# window but keep the window. This has them call relisten(document) to put those back, before
+# anything is written.
+_ON_REWRITE = """relisten => {
+  const { open, write } = Document.prototype;
+  Document.prototype.open = function (...args) {
+    const opened = open.apply(this, args);
+    relisten(this);
+    return opened;
+  };
+  for (const name of ['write', 'writeln']) {
+    const native = Document.prototype[name];
+    Document.prototype[name] = function (...args) {
+      // writing nothing opens a loaded document, so relisten is done before the page's scripts run
+      write.call(this);
+      relisten(this);
+      return native.apply(this, args);
+    };
+  }
+}"""
 # While job-pipeline fills, block every form submission (a yes/no button of type submit, an Enter
-# in a text box): the person submits, once they have the browser.
-_GUARD = """on => {
+# in a text box), on a page that rewrites itself too: the person submits, once they have the
+# browser.
+_GUARD = (
+    """on => {
   if (!window.__jobPipelineGuard) {
-    const guard = { on: true };
-    window.__jobPipelineGuard = guard;
-    window.addEventListener('submit', e => {
+    const stop = e => {
       if (guard.on) { e.preventDefault(); e.stopImmediatePropagation(); }
-    }, true);
+    };
+    const guard = { on: true, listen: () => window.addEventListener('submit', stop, true) };
+    window.__jobPipelineGuard = guard;
+    guard.listen();
+    // the document may be a frame's, whose window has no guard
+    ("""
+    + _ON_REWRITE
+    + """)(doc => { try { doc.defaultView.__jobPipelineGuard.listen(); } catch {} });
   }
   window.__jobPipelineGuard.on = on;
 }"""
+)
 # --agent-fill's block on submitting (Shared.no_submit), in every document of the browser from
 # before its own scripts run. A form's submit event is stopped before the page hears it, so a
 # script that sends from it doesn't either; form.submit() makes no such event, and nor does the
@@ -427,11 +455,11 @@ _GUARD = """on => {
 # events catch any other form a page posts. A page that sends from a script of its own, with no
 # form submitted, looks no different from one saving or uploading, so there it is the press on a
 # button that is stopped, when its name is plainly a final submit (FINAL). Every event of the
-# press is, as a page may act on any of them; docs/APPLY.md lists the names. document.open(), and a
-# write to a page that has loaded, take every listener off the document's window but keep the
-# window, so they put these back; the rest of the block outlives them.
+# press is, as a page may act on any of them; docs/APPLY.md lists the names. A page that rewrites
+# itself gets its window's listeners back (_ON_REWRITE); the rest of the block outlives that.
 _BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
-_NO_SUBMIT = r"""(_, on) => {
+_NO_SUBMIT = (
+    r"""(_, on) => {
   const key = Symbol.for('jobPipelineNoSubmit');
   if (window[key]) { window[key].on = on; return; }
   const state = { on };
@@ -495,22 +523,9 @@ _NO_SUBMIT = r"""(_, on) => {
   };
   state.listen();
   // the document may be a frame's, whose window has a block of its own
-  const relisten = doc => { try { doc.defaultView[key].listen(); } catch {} };
-  const { open, write } = Document.prototype;
-  Document.prototype.open = function (...args) {
-    const opened = open.apply(this, args);
-    relisten(this);
-    return opened;
-  };
-  for (const name of ['write', 'writeln']) {
-    const native = Document.prototype[name];
-    Document.prototype[name] = function (...args) {
-      // writing nothing opens a loaded document, so the block is back before the page's scripts run
-      write.call(this);
-      relisten(this);
-      return native.apply(this, args);
-    };
-  }
+  ("""
+    + _ON_REWRITE
+    + r""")(doc => { try { doc.defaultView[key].listen(); } catch {} });
   const attach = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (...args) {
     const root = attach.apply(this, args);
@@ -527,6 +542,7 @@ _NO_SUBMIT = r"""(_, on) => {
       if (state.on && e.formData && e.cancelable) { e.preventDefault(); tell(); }
     });
 }"""
+)
 _LISTEN_MS = 100
 _FRAME_MS = 5_000  # for one frame of an open page to take the block, or drop it
 _LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)
@@ -758,11 +774,16 @@ def _settle(page: Any) -> None:
 
 
 def _launch(
-    p: Any, profile: Path, channel: str | None, headless: bool, args: Sequence[str] = ()
+    p: Any,
+    profile: Path,
+    channel: str | None,
+    headless: bool,
+    args: Sequence[str] = (),
+    proxy: str | None = None,
 ) -> Any:
     """A persistent browser context in profile: channel if given (chrome, msedge, chromium),
     else the first of Chrome, Edge and Playwright's own Chromium that starts. args are extra
-    browser switches."""
+    browser switches, and proxy the browser_proxy every request goes through."""
     names = [channel.lower()] if channel else list(_DEFAULT_CHANNELS)
     unknown = [n for n in names if n not in _CHANNELS]
     if unknown:
@@ -780,6 +801,7 @@ def _launch(
                 no_viewport=not headless,
                 accept_downloads=False,
                 args=list(args),
+                proxy={"server": proxy, "bypass": browser_proxy.BYPASS} if proxy else None,
             )
         except Exception as e:  # noqa: BLE001 - try the next browser
             problems.append(f"{name}: {_first_line(e)}")
@@ -998,14 +1020,16 @@ def shared(
     *, profile_dir: Path, channel: str | None = None, headless: bool = False
 ) -> Iterator[Shared]:
     """A browser on profile_dir that other processes on this computer can attach to while the
-    block runs; it closes after. FillError when no browser can start."""
+    block runs; it closes after. It opens public sites only (browser_proxy), for the person too.
+    FillError when no browser can start."""
     check()
     from playwright.sync_api import sync_playwright
 
     port_file = profile_dir / _PORT_FILE
     port_file.unlink(missing_ok=True)  # an earlier browser's
-    with sync_playwright() as p:
-        context = _launch(p, profile_dir, channel, headless, ["--remote-debugging-port=0"])
+    args = ["--remote-debugging-port=0", *browser_proxy.BROWSER_ARGS]
+    with browser_proxy.running() as proxy, sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless, args, proxy)
         try:
             page = context.pages[0] if context.pages else context.new_page()
             deadline = time.monotonic() + _PORT_MS / 1000

@@ -80,7 +80,8 @@ form in a headless Chromium. Compose turns it on (`JOB_PIPELINE_BROWSER_AGENT=on
 server's start log says so: `Browser form reads: on`. Set `JOB_PIPELINE_BROWSER_AGENT=off` in
 `.env` to stop the review offering it. Each read runs on the account's own browser profile,
 `/data/profiles/<account>/browser-profile/`, never a shared one, so one account's cookies or
-sign-ins never reach another's reads.
+sign-ins never reach another's reads. That browser opens public sites only: never the server
+itself, the compose network or the host's network (see "Agent lockdown" in [APPLY.md](APPLY.md)).
 
 The image installs `@playwright/mcp` at the version `agent_fill.PLAYWRIGHT_MCP_VERSION` names
 (the Dockerfile's `PLAYWRIGHT_MCP_VERSION`, which `tests/test_deploy.py` keeps equal to it), and

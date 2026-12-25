@@ -73,7 +73,8 @@ def is_public_ip(text: str) -> bool:
 
 
 def resolve(host: str, port: int) -> list[str]:
-    """The IP addresses host resolves to. NotPublicError if any of them isn't public, OSError
+    """The IP addresses host resolves to, IPv4 ones first: connect tries them in turn, and a
+    network's IPv6 may go nowhere. NotPublicError if any of them isn't public, OSError
     if it has none."""
     found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ips = list(dict.fromkeys(str(info[4][0]) for info in found))
@@ -81,7 +82,7 @@ def resolve(host: str, port: int) -> list[str]:
         raise OSError(f"{host} has no address")
     if not all(is_public_ip(ip) for ip in ips):
         raise NotPublicError(f"{host} isn't at a public address")
-    return ips
+    return sorted(ips, key=lambda ip: ":" in ip)
 
 
 def connect(address: tuple[str, int], *args, **kwargs) -> socket.socket:

@@ -84,7 +84,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
   `file_lock.locked` holds a file's lock across processes (`.<name>.lock` beside it), from the
   read to the write, for sources.yaml and companies.md (`boards.Finder` and the start-up merge)
-  and for companies.json (`CompanyBook._changing`, since a scan process writes it too).
+  and for companies.json (`CompanyBook._changing`, since a scan process writes it too), and
+  around each append to the AI usage ledger and its pruning (`ai_usage.Ledger._append`).
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
   scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time
@@ -259,7 +260,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
+  SmartRecruiters, Eightfold, llm), fill-only; every browser it works in (`fill.shared`,
+  `agent_fill._own_browser`) reaches public addresses only, through `browser_proxy.running` with
+  `addresses.py`'s checks (tests that serve it a page use `local_site_is_public`); `read-form` (`cmd_read_form`) runs only its form
   read, for the review's Read it in a browser; every fill runs in a browser job-pipeline opened
   (`fill.shared`), since one the agent opens closes with its run, and in the packet's
   `.work/uploads/`, the only folder Playwright MCP then uploads from; `Shared.no_submit` blocks
@@ -281,7 +284,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   handlers take the AI caller and an `ai_configured` check from the caller (`ui.py` passes
   `Workspace.own_ai_caller()` and `own_key`: the account's own AI only, never the server's) and
   answer 409 `ai_setup_required` without AI. The page's Interview Prep tab is `loadInterviews` in `app.js`.
-- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
+  The prompt gets the packet's saved posting, else the one `Workspace.read_posting` reads again
+  (tests that ask for prep through the ui stub `posting.read`), and the person's background, whose
+  survey part is `survey_background.py` (education, skills, experiences; never companies or
+  priorities): use it for any AI prompt that needs who the person is.
+- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Without an `upload_id` its prompts get `_read_background`: `survey_background`, the uploaded resume's and `resume/` text, then contact details, each under its own limit. Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
 - `README.md` is the overview; the reference guides are in `docs/` (one page per topic).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 

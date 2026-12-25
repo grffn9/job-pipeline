@@ -12,6 +12,7 @@ import pytest
 from test_packet_api import GENERATED_REPLY, FakeAI, _assert_no_paths, _setup_user
 
 from job_pipeline import ai_adapters, ai_usage, apply, packet_api, router
+from job_pipeline.onboarding import Onboarding
 from job_pipeline.router import BackendSpec, Router
 
 SENTINEL = "ZEBRA-SENTINEL-4471"
@@ -712,3 +713,16 @@ def test_a_tailor_run_keeps_the_answers_the_packet_already_has(tmp_path):
 def test_the_endpoints_list_the_new_routes():
     for path in ("upload", "tailor", "questions"):
         assert ("POST", f"/api/review/{path}") in packet_api.ENDPOINTS
+
+
+def test_generating_from_the_profile_reads_the_surveys_uploaded_pdf(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    Onboarding(folder / "onboarding").save_file(
+        "resume", "mine.pdf", pdf_bytes("Threw pots at Kiln House.")
+    )
+    ai = FakeAI()
+    status, _ = packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=ai, ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.OK
+    assert "Threw pots at Kiln House." in ai.calls[0]["prompt"]

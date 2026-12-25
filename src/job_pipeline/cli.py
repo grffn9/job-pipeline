@@ -1552,7 +1552,7 @@ class _AgentForm:
         opened for it) and wants it run again."""
         _print(f"  - {self.label}: stopped by {blocker}")
         if (
-            blocker.startswith("timed out") or blocker == agent_fill.NO_TOOLS
+            blocker.startswith("timed out") or blocker in agent_fill.NOT_CLEARABLE
         ):  # not something the person can clear
             return False
         if not _clear_blocker(self.row["id"], self.url, blocker, self.handed, browser):

@@ -3,11 +3,12 @@ import sqlite3
 
 import pytest
 
-from job_pipeline import accounts, interview_prep
+from job_pipeline import accounts, apply, interview_prep
 from job_pipeline.interview_prep import InterviewPrep, InterviewPrepError, NoAIConfigured
 from job_pipeline.interviews import InterviewStore, JobNotFound
 from job_pipeline.llm import LLMError
 from job_pipeline.models import Job
+from job_pipeline.onboarding import Onboarding
 
 REPLY = json.dumps(
     {
@@ -220,3 +221,125 @@ def test_unreadable_saved_prep_is_left_alone_and_a_job_still_saves(tmp_path):
         store.db.add([Job("Acme", "Potter", "https://example.com/a")], "2026-12-01")
         assert store.db.remove_company("Acme") == (1, 0)
     assert (tmp_path / interview_prep.STORE_FILE).read_text(encoding="utf-8") == "{not json"
+
+
+# --- what the prep is grounded in ---
+
+
+def _prompt(prep, job_id, **kw):
+    prep.backend = FakeLLM()
+    prep.refresh(job_id, **kw)
+    return prep.backend.calls[0]["prompt"]
+
+
+def _tracked(folder):
+    with InterviewStore(folder) as store:
+        store.db.add([Job("Acme", "Potter", "https://example.com/1")], "2026-12-01")
+        return store.db.list()[0]["id"]
+
+
+def _set(folder, job_id, **fields):
+    with InterviewStore(folder) as store, store.db.write():
+        store.db.set_fields(job_id, **fields)
+
+
+def _description(folder, name, text):
+    packet = folder / "applications" / name
+    packet.mkdir(parents=True)
+    (packet / "job_description.md").write_text(text, encoding="utf-8")
+    return packet
+
+
+def test_prep_without_a_packet_uses_the_survey_of_that_account_only(tmp_path):
+    for name in ("alice", "bob"):
+        Onboarding(tmp_path / name / "onboarding").answer(
+            "experiences", [{"title": f"{name}'s studio", "description": f"Work by {name}"}]
+        )
+    Onboarding(tmp_path / "alice" / "onboarding").answer(
+        "education", {"college": "Example Trade School", "skills": "glazing"}
+    )
+    job_id = _tracked(tmp_path / "alice")
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path / "alice"), job_id)
+    for text in ("Work by alice", "Example Trade School", "glazing"):
+        assert text in prompt
+    assert "bob" not in prompt
+
+
+def test_the_packets_saved_posting_is_sent_once_and_not_read_again(tmp_path):
+    job_id = _tracked(tmp_path)
+    _description(tmp_path, f"{job_id}_Acme_Potter", "Seeking a kiln lead")
+    prompt = _prompt(
+        InterviewPrep.in_folder(tmp_path), job_id, read_posting=lambda row: pytest.fail("read")
+    )
+    assert prompt.count("Seeking a kiln lead") == 1
+    assert "Posting text:\nSeeking a kiln lead" in prompt
+
+
+@pytest.mark.parametrize("below", ["", "Pasted: lead our studio"])
+def test_an_unread_packet_posting_is_read_again_unless_pasted_below_the_stub(tmp_path, below):
+    job_id = _tracked(tmp_path)
+    stub = f"# Potter at Acme\n\n{apply.STUB_MARKER}, then run it again. -->\n{below}"
+    _description(tmp_path, f"{job_id}_Acme_Potter", stub)
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path), job_id, read_posting=lambda row: "Fresh")
+    assert f"Posting text:\n{below or 'Fresh'}" in prompt
+    assert apply.STUB_MARKER not in prompt
+
+
+def test_a_job_without_a_packet_has_its_posting_read(tmp_path):
+    job_id = _tracked(tmp_path)
+    prompt = _prompt(
+        InterviewPrep.in_folder(tmp_path), job_id, read_posting=lambda row: f"Read {row['url']}"
+    )
+    assert "Posting text:\nRead https://example.com/1" in prompt
+
+
+def test_a_posting_that_cant_be_read_still_gives_prep(tmp_path):
+    def fails(row):
+        raise OSError("no network")
+
+    job_id = _tracked(tmp_path)
+    prep = InterviewPrep.in_folder(tmp_path)
+    assert "Posting text:" not in _prompt(prep, job_id, read_posting=fails)
+    assert prep.get(job_id)["questions"]
+
+
+@pytest.mark.parametrize("status", ["ready", "interviewing"])
+def test_a_job_whose_title_and_company_were_corrected_keeps_its_packet(tmp_path, status):
+    job_id = _tracked(tmp_path)
+    name = f"{job_id}_Acme_Potter"
+    packet = _description(tmp_path, name, "Seeking a kiln lead")
+    (packet / "answers.md").write_text("I love reduction firing", encoding="utf-8")
+    _set(tmp_path, job_id, status=status, packet=name, title="Senior Ceramicist", company="Acme Co")
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path), job_id)
+    assert "Seeking a kiln lead" in prompt and "reduction firing" in prompt
+
+
+def test_only_the_packets_own_documents_are_background(tmp_path):
+    job_id = _tracked(tmp_path)
+    packet = _description(tmp_path, f"{job_id}_Acme_Potter", "Seeking a kiln lead")
+    (packet / "answers.md").write_text("Current answer", encoding="utf-8")
+    for folder in (".work", "old-1"):
+        (packet / folder).mkdir()
+        (packet / folder / "prompt.md").write_text(f"Left in {folder}", encoding="utf-8")
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path), job_id)
+    assert "Current answer" in prompt and "Left in" not in prompt
+
+
+def test_nothing_outside_the_accounts_folder_is_read(tmp_path):
+    folder, other = tmp_path / "alice", tmp_path / "bob"
+    job_id = _tracked(folder)
+    (folder / "applications").mkdir()
+    _description(other, "1_Bob", "Bob's posting")
+    (other / "applications" / "1_Bob" / "answers.md").write_text("Bob's answer", encoding="utf-8")
+    prep = InterviewPrep.in_folder(folder)
+    _set(folder, job_id, packet="../../bob/applications/1_Bob")
+    assert "Bob's" not in _prompt(prep, job_id)
+
+    packet = folder / "applications" / f"{job_id}_Acme_Potter"
+    packet.mkdir()
+    try:
+        for name in ("job_description.md", "answers.md"):
+            (packet / name).symlink_to(other / "applications" / "1_Bob" / name)
+    except OSError:
+        pytest.skip("this account can't make symbolic links")
+    assert "Bob's" not in _prompt(prep, job_id)

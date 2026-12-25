@@ -74,10 +74,10 @@ one of them can take the task; the other providers stay fallbacks.
 Set `router.decisionBackends: []` in your own model list to route on scores alone.
 
 **Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
-that account is paused until the reset time it gives, or for an hour, and the task moves to
-another account. A limit hit while searching the web pauses only that account's web searches,
-since search can have its own quota (the Gemini API's free tier, for one); its plain calls keep
-running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
+that account is paused until the reset time it gives (not at all when that has already passed),
+or for an hour when it gives none, and the task moves to another account. A limit hit while
+searching the web pauses only that account's web searches, since search can have its own
+quota (the Gemini API's free tier, for one); its plain calls keep running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
 caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
 web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
 skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine

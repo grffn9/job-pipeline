@@ -3,6 +3,7 @@
 import dataclasses
 import json
 from datetime import timedelta
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,47 @@ def test_mcp_config_includes_browser_and_user_data_dir(tmp_path):
     assert args[args.index("--browser") + 1] == "chrome"
     assert "--user-data-dir" in args
     assert args[args.index("--user-data-dir") + 1] == str(user_data)
+
+
+@pytest.mark.parametrize("run", ["read", "fill"])
+def test_a_browser_the_agent_starts_goes_through_the_public_only_proxy(
+    on_path, documents, monkeypatch, tmp_path, run
+):
+    """While the agent runs, the proxy its browser was given refuses this computer."""
+    seen = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        mcp = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text("utf-8"))
+        args = mcp["mcpServers"]["playwright"]["args"]
+        config = json.loads(Path(args[args.index("--config") + 1]).read_text("utf-8"))
+        launch = config["browser"]["launchOptions"]
+        conn = HTTPConnection(launch["proxy"]["server"].removeprefix("http://"), timeout=10)
+        conn.request("GET", "http://127.0.0.1/")
+        status = conn.getresponse().status
+        conn.close()
+        seen.append((launch["proxy"]["bypass"], launch["args"], status))
+        return agent.RunResult(0, False, "[]", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    if run == "read":
+        agent_fill.read_form(url, spec, tmp_path / "logs")
+    else:
+        agent_fill.run_agent_fill(url, ADA, RESUME, None, "", spec, Path("logs"))
+    switch = "--webrtc-ip-handling-policy=disable_non_proxied_udp"
+    assert seen == [("<-loopback>", [switch], 403)]
+
+
+def test_a_page_at_an_address_that_is_not_public_is_a_blocker_of_its_own(tmp_path):
+    url = "https://example.com/apply"
+    line = "STOPPED: not at a public address"
+    for prompt in (
+        agent_fill.read_form_prompt(url),
+        agent_fill.fill_form_prompt(url, ADA, RESUME),
+    ):
+        assert f'"{line}"' in prompt and "ERR_TUNNEL_CONNECTION_FAILED" in prompt
+    assert agent_fill.parse_form_response(line)[2] == agent_fill.NOT_PUBLIC
+    assert "isn't at a public address" in agent_fill.NOT_PUBLIC
 
 
 # ---------------------------------------------------------------- agent_fill_argv
