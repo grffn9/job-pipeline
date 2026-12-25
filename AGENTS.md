@@ -273,7 +273,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `RESUME STATUS:` line saying the resume is attached (or no field asks for one) makes a fill ready;
   `tests/test_live_agent_fill.py` is the opt-in check with the real agent on a local form.
 - Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
-  the prior-interview log in the account's jobs.db; `interview_prep.py` makes and saves practice
+  the prior-interview log in the account's jobs.db (any of them makes a job `db.started`; deleting
+  a job's row deletes its interviews and its saved prep, `prep_file.py`, and `JobDB.insert` drops
+  any left under a reused id); `interview_prep.py` makes and saves practice
   questions and advice (`interview_prep.json`); `interview_api.py` is the section's request
   handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
   payloads in its docstring and `ENDPOINTS`, which `ui.py` routes (`Handler._interviews`, over
@@ -281,6 +283,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   handlers take the AI caller and an `ai_configured` check from the caller (`ui.py` passes
   `Workspace.own_ai_caller()` and `own_key`: the account's own AI only, never the server's) and
   answer 409 `ai_setup_required` without AI. The page's Interview Prep tab is `loadInterviews` in `app.js`.
+  The prompt gets the packet's saved posting, else the one `Workspace.read_posting` reads again
+  (tests that ask for prep through the ui stub `posting.read`), and the person's background, whose
+  survey part is `survey_background.py` (education, skills, experiences; never companies or
+  priorities): use it for any AI prompt that needs who the person is.
 - Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
 - `README.md` is the overview; the reference guides are in `docs/` (one page per topic).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.

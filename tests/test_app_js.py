@@ -2974,6 +2974,16 @@ def test_removing_a_job_you_started_on_says_its_record_goes_too():
     assert "You've marked it applied" in asked
 
 
+def test_removing_a_new_job_with_interviews_says_its_record_goes_too():
+    shown = run_page(
+        remove_views([job(12, started=True)], []),
+        actions=[{"click": "remove-job", "id": 12}],
+        confirm=True,
+    )
+    (asked,) = shown["confirms"]
+    assert "You've started on it" in asked and "marked it new" not in asked
+
+
 def test_a_failed_removal_shows_why_and_keeps_the_row():
     out = views([job(12)])
     shown = run_page(

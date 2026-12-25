@@ -83,6 +83,7 @@ from .db import (
     NoDatabase,
     norm,
     removed_message,
+    started,
 )
 from .interview_prep import NO_AI as INTERVIEW_NO_AI
 from .interview_prep import NoAIConfigured
@@ -181,6 +182,7 @@ def columns_for(titles: Sequence[str] = ()) -> list[dict]:
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
     "locations", "countries", "workplace", "mission_causes", "stage",
+    "_interviewed",
 )  # fmt: skip
 
 
@@ -194,7 +196,7 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     title_fit_sort, 1 for the most wanted, None for none), the employer's kind of company in
     short (size, "" when unknown, and size_sort, its place in prefs.company_types from 1, a kind
     left out after those, None for unknown), why the prefs filter it out ("" when they keep it),
-    and whether it can be applied or opened."""
+    whether it can be applied or opened, and whether the person has started on it."""
     ranked = rank.rank_rows(rows, prefs)
     out = []
     for n, row in enumerate(ranked, start=1):
@@ -224,6 +226,7 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "size_sort": int(rank.size_fit(row, prefs)) + 1 if summary["size"] else None,
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
+            "started": started(row),
             "can_open": packet_folder(row, applications) is not None,
         }
         out.append(rec)
@@ -1959,6 +1962,13 @@ class Workspace:
         }
         return self.book.with_boards(base) if self.book is not None else base
 
+    def read_posting(self, row: dict) -> str:
+        """A stored job's posting text read again from its board, else its own page; "" when
+        neither gives enough to be the posting rather than a stub or an error page."""
+        entry = posting.lookup(self.effective_sources(), row.get("company") or "")
+        text = posting.read(row, entry, form=False).text.strip()
+        return text if len(text) >= apply.MIN_POSTING else ""
+
     def prerender(self, ids: list[int]) -> None:
         """Render the PDF of each .docx in these jobs' packets now, so the review's first open
         shows the pages straight away. A document that can't be rendered is only logged: the
@@ -2845,7 +2855,10 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         folder = ws.account_folder()
         if path in INTERVIEW_PREP_POSTS:
-            status, body = handler(folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key)
+            status, body = handler(
+                folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
+                read_posting=ws.read_posting,
+            )  # fmt: skip
         else:
             status, body = handler(folder, payload)
         self._json(body, status)

@@ -1,6 +1,9 @@
+import sqlite3
+
 import pytest
 
 from job_pipeline import accounts
+from job_pipeline.db import started
 from job_pipeline.interviews import (
     STAGES,
     InterviewError,
@@ -221,3 +224,106 @@ def test_per_user_isolation_without_cross_user_leakage(tmp_path):
         assert alice_logs[0]["notes"] == "Alice confidential note"
         assert len(bob_logs) == 1
         assert bob_logs[0]["notes"] == "Bob confidential note"
+
+
+# --- jobs with interviews are started, and a job's interviews are only ever its own ---
+
+TRACKED = {
+    "stage": lambda s, i: s.set_stage(i, "interviewing"),
+    "upcoming": lambda s, i: s.create_upcoming(i, "2026-12-20", round="Panel"),
+    "logged": lambda s, i: s.log_prior(i, "2026-12-10", outcome="passed"),
+    "interview": lambda s, i: s.db.update(i, interview="2026-12-20"),
+    "notes": lambda s, i: s.db.update(i, notes="Ask Sam about the team"),
+}
+
+
+@pytest.mark.parametrize("track", TRACKED.values(), ids=TRACKED)
+def test_a_tracked_job_is_started_and_survives_removing_its_company(tmp_path, track):
+    with InterviewStore(tmp_path) as store:
+        kept = _add_job(store)
+        untouched = _add_job(store, "Data Entry Clerk", "Beta")
+        store.db.update(untouched, company="Acme")
+        track(store, kept)
+        before = (store.db.get(kept), store.list_upcoming(kept), store.list_prior(kept))
+        assert started(before[0]) and not started(store.db.get(untouched))
+        assert [started(r) for r in store.db.list() if r["id"] == kept] == [True]
+        assert store.db.remove_company("Acme") == (1, 1)
+        assert (store.db.get(kept), store.list_upcoming(kept), store.list_prior(kept)) == before
+        with pytest.raises(JobNotFound):
+            store.db.get(untouched)
+
+
+@pytest.mark.parametrize("track", TRACKED.values(), ids=TRACKED)
+def test_a_rescan_replaces_nothing_on_a_tracked_job(tmp_path, track):
+    url = "https://example.com/a"
+    first = Job("Acme", "ML Engineer", url, mission=2, mission_causes="old")
+    again = Job("Acme", "ML Engineer", url, mission=5, mission_causes="new", form_read=True)
+    again.materials = ["Portfolio"]
+    with InterviewStore(tmp_path) as store:
+        store.db.add([first], "2026-12-01")
+        (row,) = store.db.list()
+        track(store, row["id"])
+        store.db.add([again], "2026-12-02")
+        after = store.db.get(row["id"])
+    assert (after["mission"], after["materials"], after["form_read"]) == (2, "Resume", False)
+
+
+def _raw(folder, *statements):
+    """Run SQL as an older job-pipeline or a database browser would: foreign keys off."""
+    conn = sqlite3.connect(folder / "jobs.db")
+    for sql in statements:
+        conn.execute(sql)
+    conn.commit()
+    conn.close()
+
+
+def test_deleting_a_job_row_deletes_its_interviews_and_no_others(tmp_path):
+    with InterviewStore(tmp_path) as store:
+        ids = [_add_job(store, company=c) for c in ("Beta", "Acme")]
+        for i in ids:
+            store.create_upcoming(i, "2026-12-20")
+            store.log_prior(i, "2026-12-10")
+        with store.db.write():
+            store.db.conn.execute("DELETE FROM jobs WHERE id = ?", (ids[1],))
+        assert [r["job_id"] for r in store.list_upcoming()] == [ids[0]]
+        assert [r["job_id"] for r in store.list_prior()] == [ids[0]]
+
+
+def test_a_new_job_never_inherits_the_interviews_of_one_deleted_elsewhere(tmp_path):
+    with InterviewStore(tmp_path) as store:
+        live, gone = _add_job(store, company="Beta"), _add_job(store)
+        for i in (live, gone):
+            store.create_upcoming(i, "2026-12-20")
+            store.log_prior(i, "2026-12-10")
+    _raw(tmp_path, f"DELETE FROM jobs WHERE id = {gone}")
+    with InterviewStore(tmp_path) as store:
+        new = _add_job(store, company="Gamma")
+        assert new == gone  # SQLite hands the id out again
+        assert store.list_upcoming(new) == [] == store.list_prior(new)
+        assert len(store.list_upcoming(live)) == len(store.list_prior(live)) == 1
+
+
+def test_upgrading_deletes_only_interviews_whose_job_is_gone(tmp_path):
+    with InterviewStore(tmp_path) as store:
+        ids = [_add_job(store, company=c) for c in ("Beta", "Delta", "Acme", "Gamma")]
+        for i in ids:
+            store.create_upcoming(i, "2026-12-20", notes=f"up {i}")
+            store.log_prior(i, "2026-12-10", notes=f"log {i}")
+        live, removed, gone, last = ids
+        store.db.remove(removed, "2026-12-11")  # its row stays, so its interviews do too
+        jobs = store.db.list() + store.db.list(removed=True)
+        up = [r for r in store.list_upcoming() if r["job_id"] != gone]
+        logs = [r for r in store.list_prior() if r["job_id"] != gone]
+    _raw(tmp_path, f"DELETE FROM jobs WHERE id = {gone}", "UPDATE schema_version SET version = 17")
+    with InterviewStore(tmp_path) as store:
+        assert len(store.list_upcoming()) == 4  # reading changes nothing
+        store.set_stage(live, "applied")
+        assert store.list_upcoming() == up and store.list_prior() == logs
+        assert {r["job_id"] for r in up} == {live, removed, last}
+        now = store.db.list() + store.db.list(removed=True)
+        want = [j | {"stage": "applied"} if j["id"] == live else j for j in jobs if j["id"] != gone]
+        assert now == want
+    (copy,) = tmp_path.glob("*-v17.db")  # the state before the clean-up is kept
+    conn = sqlite3.connect(copy)
+    assert conn.execute("SELECT COUNT(*) FROM upcoming_interviews").fetchone() == (4,)
+    conn.close()

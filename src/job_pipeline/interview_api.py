@@ -11,7 +11,8 @@ cut out (``redact.paths``); the full error is logged.
 The prep handlers are given the AI to ask (``ai``, called like ``llm.Backend.run``:
 ``ai(prompt, web=False, task=...) -> str``) and a check of whether the account has AI at all
 (``ai_configured() -> bool``), so this module never decides who may use which AI. Without AI they
-answer ``SETUP_REQUIRED`` and ask nothing.
+answer ``SETUP_REQUIRED`` and ask nothing. ``read_posting(job row) -> str`` reads the posting of
+a job whose packet has no copy of it; without one, or when it fails, prep is made without it.
 
 ``ENDPOINTS`` maps each path the page calls (``ui_files/app.js``, its Interview Prep section) to
 its handler; ``ui.py`` routes them. The paths and payloads:
@@ -60,6 +61,7 @@ from .interview_prep import (
     NO_AI,
     InterviewPrep,
     InterviewPrepError,
+    ReadPosting,
 )
 from .interviews import (
     STAGES,
@@ -326,7 +328,7 @@ def _prep(
     ai: AiCaller | None,
     ai_configured: Callable[[], bool],
     refresh: bool,
-    posting_text: str,
+    read_posting: ReadPosting | None,
     prompts_dir: Path | None,
 ) -> Result:
     def work() -> Result:
@@ -337,7 +339,7 @@ def _prep(
             return _setup_required()
         prep = InterviewPrep.in_folder(folder, _Backend(ai), prompts_dir=prompts_dir)
         make = prep.refresh if refresh else prep.generate
-        return HTTPStatus.OK, {"prep": make(job_id, target, posting_text=posting_text)}
+        return HTTPStatus.OK, {"prep": make(job_id, target, read_posting=read_posting)}
 
     return _handle(work)
 
@@ -348,7 +350,7 @@ def generate_prep(
     *,
     ai: AiCaller | None,
     ai_configured: Callable[[], bool],
-    posting_text: str = "",
+    read_posting: ReadPosting | None = None,
     prompts_dir: Path | None = None,
 ) -> Result:
     """``POST /api/interviews/prep``: a job's saved practice questions and advice, or new ones
@@ -359,7 +361,7 @@ def generate_prep(
         ai=ai,
         ai_configured=ai_configured,
         refresh=False,
-        posting_text=posting_text,
+        read_posting=read_posting,
         prompts_dir=prompts_dir,
     )
 
@@ -370,7 +372,7 @@ def refresh_prep(
     *,
     ai: AiCaller | None,
     ai_configured: Callable[[], bool],
-    posting_text: str = "",
+    read_posting: ReadPosting | None = None,
     prompts_dir: Path | None = None,
 ) -> Result:
     """``POST /api/interviews/prep/refresh``: ask the AI again and replace the saved prep.
@@ -381,12 +383,13 @@ def refresh_prep(
         ai=ai,
         ai_configured=ai_configured,
         refresh=True,
-        posting_text=posting_text,
+        read_posting=read_posting,
         prompts_dir=prompts_dir,
     )
 
 
-# (method, path) -> handler. The prep handlers also need ai= and ai_configured= from the caller.
+# (method, path) -> handler. The prep handlers also need ai= and ai_configured= from the caller,
+# and take read_posting=.
 ENDPOINTS: dict[tuple[str, str], Callable[..., Result]] = {
     ("GET", "/api/interviews"): list_interviews,
     ("POST", "/api/interviews/stage"): set_stage,
