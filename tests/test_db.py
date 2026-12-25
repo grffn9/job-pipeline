@@ -1,5 +1,8 @@
 import json
+import locale
 import sqlite3
+from contextlib import suppress
+from datetime import date
 
 import pytest
 
@@ -16,6 +19,7 @@ from job_pipeline.db import (
     JobDB,
     JobNotFound,
     NoDatabase,
+    parse_date,
 )
 from job_pipeline.models import STATUSES, Job, category_priority
 from job_pipeline.prefs import Prefs
@@ -2141,3 +2145,29 @@ def test_a_v18_database_gains_the_posting_folder_column_at_its_first_write(tmp_p
         assert db.get(1)["posting_folder"] == "1_Acme_MLEngineer"
     assert version(path) == [(SCHEMA_VERSION,)]
     assert list(tmp_path.glob("jobs-*-v18.db"))
+
+
+MONTH_NAMES = (
+    "January February March April May June July August September October November December"
+).split()
+
+
+def test_parse_date_reads_every_english_month_full_or_shortened():
+    for number, name in enumerate(MONTH_NAMES, 1):
+        for month in (name, name[:3], f"{name[:3]}.", name.upper()):
+            assert parse_date(f"{month} 2nd, 2026") == date(2026, number, 2), month
+
+
+def test_parse_date_reads_english_months_whatever_the_machine_s_locale():
+    before = locale.setlocale(locale.LC_TIME)
+    try:
+        for name in ("de_DE.UTF-8", "de_DE", "German_Germany"):
+            with suppress(locale.Error):
+                locale.setlocale(locale.LC_TIME, name)
+                break
+        else:
+            pytest.skip("no German locale installed")
+        assert parse_date("March 3, 2027") == date(2027, 3, 3)
+        assert parse_date("Oct. 1st, 2026") == date(2026, 10, 1)
+    finally:
+        locale.setlocale(locale.LC_TIME, before)

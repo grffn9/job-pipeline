@@ -217,6 +217,30 @@ def norm(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
 
 
+# strptime's %B and %b follow the machine's locale, so English months are read here instead.
+_MONTHS = (
+    "january february march april may june july august september october november december"
+).split()
+_MONTH_NUMBERS = {
+    **{name: n for n, name in enumerate(_MONTHS, 1)},
+    **{name[:3]: n for n, name in enumerate(_MONTHS, 1)},
+    "sept": 9,
+}
+_WRITTEN_DATE = re.compile(r"([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\s+(\d{4})", re.I)
+
+
+def _written_date(text: str) -> date | None:
+    """A date like "Sept. 30th 2026" (commas already removed); None if it isn't one."""
+    m = _WRITTEN_DATE.fullmatch(text)
+    month = _MONTH_NUMBERS.get(m[1].lower()) if m else None
+    if month is None:
+        return None
+    try:
+        return date(int(m[3]), month, int(m[2]))
+    except ValueError:  # no such day, like September 31
+        return None
+
+
 def parse_date(text) -> date | None:
     """A date from a datetime/date or common text forms; None if it isn't one."""
     if isinstance(text, datetime):
@@ -224,12 +248,12 @@ def parse_date(text) -> date | None:
     if isinstance(text, date):
         return text
     text = str(text or "").strip().replace(",", "")
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%B %d %Y", "%b %d %Y", "%b. %d %Y"):
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
-    return None
+    return _written_date(text)
 
 
 def _iso(value) -> str | None:
