@@ -4576,3 +4576,74 @@ def test_a_change_answered_after_another_review_opens_leaves_its_text_alone(fail
         assert shown["review"]["error"] == ""
         # said on the page instead, naming the job it was for
         assert ("#12" in shown["banner"] and "busy" in shown["banner"]) is failed
+
+
+# --- a packet's revision or approval still out: a second press sends nothing ---
+
+REVISE, APPROVE = "/api/review/revise", "/api/review/approve"
+
+
+def _packet_buttons_off(shown: dict) -> list[bool]:
+    return [shown["packetRevise"]["disabled"], shown["reviewApprove"]["disabled"]]
+
+
+@pytest.mark.parametrize(
+    "path, press", [(REVISE, {"packetRevise": "Shorter"}), (APPROVE, "approve")]
+)
+def test_a_packet_request_still_out_blocks_a_second_revise_or_approve(path, press):
+    page = review_views(approved=False)
+    steps = [OPEN_REVIEW, press, {"packetRevise": "Shorter"}, "approve"]
+    shown = run_page(page, held=[path], actions=steps)
+    assert requested(shown, REVISE) + requested(shown, APPROVE) == 1
+    assert _packet_buttons_off(shown) == [True, True]
+    shown = run_page(page, held=[path], actions=[*steps, release(path, 1)])
+    assert _packet_buttons_off(shown) == [False, False]
+
+
+@pytest.mark.parametrize("failure", [{"status": 500, "body": {"error": "busy"}}, SETUP_409])
+def test_a_failed_packet_revision_keeps_the_notes_and_can_be_sent_again(failure):
+    steps = [OPEN_REVIEW, {"packetRevise": "Shorter"}]
+    page = review_views(approved=False)
+    shown = run_page(page, statuses={REVISE: failure}, actions=steps)
+    assert shown["review"]["notes"] == "Shorter"
+    assert _packet_buttons_off(shown) == [False, False]
+    assert ("busy" in shown["packetRevise"]["error"]) is (failure is not SETUP_409)
+    shown = run_page(page, statuses={REVISE: failure}, actions=[*steps, steps[1]])
+    assert requested(shown, REVISE) == 2
+
+
+def test_a_failed_approval_can_be_tried_again():
+    shown = run_page(
+        review_views(approved=False),
+        failing={APPROVE: "busy"},
+        actions=[OPEN_REVIEW, "approve"],
+    )
+    assert "busy" in shown["banner"]
+    assert _packet_buttons_off(shown) == [False, False]
+
+
+def test_a_packet_revision_still_out_blocks_only_its_own_jobs_review():
+    away = [OPEN_REVIEW, {"packetRevise": "Shorter"}, {"click": "review", "id": 13}]
+    shown = run_page(_two_reviews(), held=[REVISE], actions=away)
+    assert _packet_buttons_off(shown) == [False, False]
+
+
+def test_a_review_opened_again_waits_for_its_packets_revision_then_shows_it():
+    page = _two_reviews()
+    page["/api/review/preview?job_id=12"] = packet_preview(False)
+    page["/api/review/12"] = [REVIEW, REVIEW, REVIEW | {"title": "Revised"}]
+    back = [
+        OPEN_REVIEW,
+        {"packetRevise": "Shorter"},
+        {"press": "review-done"},
+        OPEN_REVIEW,
+        {"packetRevise": "Shorter"},
+        "approve",
+    ]
+    shown = run_page(page, held=[REVISE], actions=back)
+    assert requested(shown, REVISE) == 1 and requested(shown, APPROVE) == 0
+    assert _packet_buttons_off(shown) == [True, True]
+    shown = run_page(page, held=[REVISE], actions=[*back, release(REVISE, 1)])
+    assert shown["review"]["title"].endswith("Revised")  # approving covers what is shown
+    assert shown["review"]["notes"] == ""
+    assert _packet_buttons_off(shown) == [False, False]
