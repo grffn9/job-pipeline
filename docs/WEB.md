@@ -476,6 +476,7 @@ order:
    .rtf, .md or .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and
    tone. Skip it to use a standard layout; your resumes are then written from your experiences
    alone, and Apply asks you to add experiences in Profile if there are none.
+   With no experiences saved, Interview Prep reads your background from it (.docx, .pdf, .md or .txt).
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
    use a standard style. The Profile page links to each style file you uploaded as a download.
 10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
