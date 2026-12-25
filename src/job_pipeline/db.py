@@ -23,7 +23,7 @@ from .models import Job, category_priority
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 19  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
+SCHEMA_VERSION = 20  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
 STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
@@ -127,6 +127,10 @@ V17_COLUMNS = {"stage": "TEXT NOT NULL DEFAULT ''"}
 # posting, saved before any packet was built ("" = none). Its name came from the title and
 # company, so this finds it once they change. Unlike packet, it doesn't mark the job started.
 V19_COLUMNS = {"posting_folder": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 20: where the stability signal came from (stability.POSTING or
+# EMPLOYER; "" = no signal, or stored before this was kept), which decides whether a rescan whose
+# posting says nothing may clear it (_rescored).
+V20_COLUMNS = {"stability_from": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -145,6 +149,7 @@ ADDED_COLUMNS = {  # in the order added
     **V16_COLUMNS,
     **V17_COLUMNS,
     **V19_COLUMNS,
+    **V20_COLUMNS,
 }
 INTERVIEWS = ("upcoming_interviews", "interview_logs")  # what INTERVIEW_TABLES creates
 INTERVIEW_TABLES = (
@@ -308,6 +313,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["mission_causes"] = str(rec.get("mission_causes") or "")
     rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
+    rec["stability_from"] = str(rec.get("stability_from") or "")
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
     rec["posting_folder"] = rec.get("posting_folder") or ""
@@ -382,9 +388,29 @@ def _own_extras(job: Job) -> list[str]:
     return [x for x in job.extra_locations if x not in folded]
 
 
+def _rescored(cur: dict, job: Job) -> dict:
+    """The balance and stability changes for a row whose own posting a scan has just read in
+    full: the scores follow what the text now says, even when that is nothing (0), so a signal an
+    older rule misread goes. A stability signal the employer gave stays when only the posting
+    says nothing. One stored before its origin was kept may be the employer's, so it stays too,
+    unless the employer was judged again and is now an unknown."""
+    changes: dict = {}
+    if int(job.balance) != cur["balance"]:
+        changes["balance"] = int(job.balance)
+    signal, origin = stability.read(job.stability), cur["stability_from"]
+    if signal:
+        new = {"stability": signal, "stability_from": job.stability_from}
+    elif origin == stability.POSTING or (not origin and job.stability_from == stability.EMPLOYER):
+        new = {"stability": stability.NO_SIGNAL, "stability_from": ""}
+    else:
+        return changes
+    return changes | {k: v for k, v in new.items() if v != cur[k]}
+
+
 def _merge(cur: dict, job: Job) -> dict:
     """Changes that fold a posting into its existing row: new variants and locations, and the
-    scanned fields the row has no value for. Hand-entered and identifying fields never change."""
+    scanned fields the row has no value for, or whose scores its text no longer supports
+    (_rescored). Hand-entered and identifying fields never change."""
     changes: dict = {}
     variants = [dict(v) for v in cur["variants"]]  # copies: cur stays the "before" state
     by_url = {v.get("url"): v for v in variants if v.get("url")}
@@ -421,7 +447,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "culture": culture.read(job.culture),
         "growth": max(int(job.growth), 0),
         "mission": max(int(job.mission), 0),
-        "balance": int(job.balance),  # 0 = no signal, so a stored lean is never replaced
+        "balance": int(job.balance),
         "stability": stability.read(job.stability),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
@@ -439,7 +465,11 @@ def _merge(cur: dict, job: Job) -> dict:
         and not started(cur)
     ):
         changes |= {"mission": int(job.mission), "mission_causes": job.mission_causes}
+    if "stability" in changes:
+        changes["stability_from"] = job.stability_from
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
+    if job.text_read and own_posting and not started(cur):
+        changes |= _rescored(cur, job)
     if job.form_read and own_posting and not cur.get("form_read") and not started(cur):
         # The form is what the board actually asks for: it replaces materials this scanner
         # guessed from the description, never ones typed in. Only the row's own posting
@@ -451,10 +481,13 @@ def _merge(cur: dict, job: Job) -> dict:
         if cur.get("entered") == ENTERED_SCAN:
             changes["materials"] = ", ".join(job.materials or ["Resume"])
     # A field the person corrected stays as they left it, even blank: they know better. The
-    # causes a corrected mission score was rated against stay with it.
+    # causes a corrected mission score was rated against, and where a corrected stability signal
+    # came from, stay with it.
     edited = set(cur.get("edited") or ())
     if "mission" in edited:
         edited.add("mission_causes")
+    if "stability" in edited:
+        edited.add("stability_from")
     return {k: v for k, v in changes.items() if k not in edited}
 
 
@@ -829,6 +862,7 @@ class JobDB:
             mission_causes=job.mission_causes if job.mission > 0 else "",
             balance=int(job.balance),
             stability=stability.read(job.stability),
+            stability_from=job.stability_from if stability.read(job.stability) else "",
             variants=[_variant(v) for v in job.variants],
         )
 

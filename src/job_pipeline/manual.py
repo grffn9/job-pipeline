@@ -109,6 +109,7 @@ def _with_rules(job: Job, text: str) -> Job:
     job.growth = growth.score(text)
     job.balance = balance.score(text)
     job.stability = stability.score(job.title, text, job.company)
+    job.stability_from = stability.POSTING if job.stability else ""
     return job
 
 

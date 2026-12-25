@@ -1608,9 +1608,7 @@ def test_an_unreadable_company_book_still_lets_the_ai_judge(monkeypatch, tmp_pat
     assert (tmp_path / "companies.json").read_text(encoding="utf-8") == "not json"
 
 
-def test_rescan_fills_stored_rows_with_no_job_security_and_never_replaces_one(
-    tmp_path, monkeypatch
-):
+def test_rescan_fills_or_corrects_stored_job_security_from_the_employer(tmp_path, monkeypatch):
     from job_pipeline.db import JobDB
 
     monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:]))
@@ -1622,7 +1620,56 @@ def test_rescan_fills_stored_rows_with_no_job_security_and_never_replaces_one(
         db.add(stored, "2026-11-01")
         backend = TaskBackend({"classify": ALL_MATCH[:2], "stability": {"stability": "stable"}})
         db.add(scan.scan_company(ACME, backend).matches, "2026-11-27")
-        assert {r["title"]: r["stability"] for r in db.list()} == {"FDE": 1, "AI Researcher": -1}
+        assert {r["title"]: r["stability"] for r in db.list()} == {"FDE": 1, "AI Researcher": 1}
+
+
+NEGATED = "No weekend work. There are no contract positions."
+
+
+def rescan_row(tmp_path, monkeypatch, job, backend=None, **source):
+    """The stored row after its scores were wrong (-1 each) and a rescan found job again."""
+    from job_pipeline.db import JobDB
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        wrong = {"balance": -1, "stability": -1, "stability_from": "posting"}
+        db.add([Job("Acme", job["title"], "https://x/0", **wrong)], "2026-11-01")
+        monkeypatch.setattr(scan, "registry", fake_source([job], **source))
+        res = scan.scan_company(ACME, backend)
+        assert res.error == "" and len(res.matches) == 1
+        db.add(res.matches, "2026-11-27")
+        (row,) = db.list()
+        return row["balance"], row["stability"]
+
+
+def test_a_rescan_clears_scores_the_postings_text_no_longer_supports(tmp_path, monkeypatch):
+    job = posting("AI Engineer", "Boston, MA", NEGATED)
+    assert rescan_row(tmp_path, monkeypatch, job) == (0, 0)
+
+
+def test_a_rescan_uses_the_employers_judgement_in_place_of_a_cleared_signal(tmp_path, monkeypatch):
+    job = posting("AI Engineer", "Boston, MA", NEGATED)
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    assert rescan_row(tmp_path, monkeypatch, job, backend) == (0, 1)
+
+
+def test_a_rescan_that_cant_read_the_posting_leaves_its_scores(tmp_path, monkeypatch):
+    def describe(job, params):
+        raise FetchError("HTTP 503")
+
+    job = posting("AI Engineer", "Boston, MA", "")
+    assert rescan_row(tmp_path, monkeypatch, job, describe=describe) == (-1, -1)
+
+
+def test_a_rescan_that_read_only_a_summary_leaves_its_scores(tmp_path, monkeypatch):
+    job = posting("AI Engineer", "Boston, MA", "Build agents.", summary_only=True)
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    assert rescan_row(tmp_path, monkeypatch, job, backend) == (-1, -1)
+
+
+def test_a_job_found_by_browsing_was_read_only_as_a_summary():
+    found = [{"title": "AI Engineer", "url": "https://acme.test/1", "summary": "Build agents."}]
+    (job,) = llm.scan_site("Acme", "https://acme.test", TaskBackend({"scan_site": found}))
+    assert job.summary_only
 
 
 # --- links that don't open their posting ---

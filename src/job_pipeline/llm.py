@@ -1027,6 +1027,7 @@ def scan_site(
                 url=str(it["url"]).strip(),
                 location=str(it.get("location") or ""),
                 description=summary,
+                summary_only=True,
                 source="llm",
                 job_id=f"llm:{it['url']}",
                 deadline=deadline if re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline) else "",
