@@ -38,6 +38,11 @@ class FetchError(RuntimeError):
         super().__init__(message)
         self.status = status
 
+    @property
+    def gone(self) -> bool:
+        """Whether the site said there is nothing at the address, not merely failed to answer."""
+        return self.status in (404, 410)
+
 
 @dataclass(frozen=True)
 class Page:

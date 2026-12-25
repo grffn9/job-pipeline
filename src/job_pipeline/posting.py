@@ -36,7 +36,7 @@ class Posting:
 
 class Listings:
     """Board listings already read, so a batch of links downloads each board once. A board
-    that failed stays empty for the batch instead of being retried for every link.
+    that failed isn't retried for every link: find() raises its error again.
 
     It is for boards with neither read_one nor describe, whose postings can only be read from
     their listing. Today that is Amazon (sources/amazon.py): a batch of its links (`add --file`)
@@ -44,17 +44,22 @@ class Listings:
     board is asked for one posting at a time and never gets here."""
 
     def __init__(self) -> None:
-        self._read: dict[tuple, dict[str, Job]] = {}
+        self._read: dict[tuple, dict[str, Job] | Exception] = {}
 
     def find(self, src: Source, params: dict, queries: list[str], job_id: str) -> Job | None:
         key = (src.name, tuple(sorted((k, str(v)) for k, v in params.items())), tuple(queries))
         if key not in self._read:
             try:
                 listed = src.fetch(params, queries)
-            except Exception:  # noqa: BLE001 - a board that failed falls back to the page
-                listed = []
-            self._read[key] = {j.key(): j for j in reversed(listed)}  # the first of any repeat
-        return self._read[key].get(job_id)
+            except Exception as e:  # noqa: BLE001 - kept for the rest of the batch
+                self._read[key] = e
+            else:
+                # Reversed: the first of any repeat is kept.
+                self._read[key] = {j.key(): j for j in reversed(listed)}
+        read = self._read[key]
+        if isinstance(read, Exception):
+            raise read
+        return read.get(job_id)
 
 
 def lookup(sources: dict[str, dict], company: str) -> dict | None:
@@ -141,10 +146,11 @@ def read_form(row: dict, entry: dict | None) -> list[forms.Field] | None:
     return _one(b, True)[0] if b.source.read_one else None
 
 
-def still_listed(row: dict, entry: dict | None, listings: Listings | None = None) -> bool:
+def still_listed(row: dict, entry: dict | None, listings: Listings | None = None) -> bool | None:
     """Whether row's board (a decoded DB row, found as read() finds it) still has its posting:
     read_one or describe ask for just that one, other boards are searched in their listing
-    (reused from listings when given). False when it has no board, or the board can't say."""
+    (reused from listings when given). False when it has no board, or the board no longer has it;
+    None when the board couldn't be asked (it failed, or its reply made no sense)."""
     b = board(row, entry)
     if b is None:
         return False
@@ -156,8 +162,8 @@ def still_listed(row: dict, entry: dict | None, listings: Listings | None = None
             return bool((src.describe(job, b.params) or "").strip())
         queries = [job.title] if src.searchable else []
         return (listings or Listings()).find(src, b.params, queries, job.job_id) is not None
-    except Exception:  # noqa: BLE001 - a board that changed or failed can't vouch for it
-        return False
+    except Exception:  # noqa: BLE001 - a board that changed or failed can't say
+        return None
 
 
 def _board_text(

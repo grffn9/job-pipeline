@@ -5,8 +5,10 @@ fetch(params, queries) returns every posting the board lists (small boards) or t
 keyword searches (large boards), filling workplace, countries and pays when the list endpoint
 states them. describe() returns a posting's description when the list endpoint leaves it out,
 and may also fill the Job's location fields (workplace, countries, location, extra_locations)
-from the same detail response. materials() returns the application's required documents when
-the ATS exposes its form; otherwise None and the description is used instead. details() runs on
+from the same detail response. It returns "" for a posting the board no longer has (HTTP 404
+or 410, FetchError.gone) and raises FetchError when the board couldn't be asked.
+materials() returns the application's required documents when the ATS exposes its form;
+otherwise None and the description is used instead. details() runs on
 matches only and may fill materials, pays and a fuller description in place (one extra request
 per match at most). A details() that reads the application form also sets Job.form_read and
 Job.essays (see forms.summarize); the form's materials then replace any guess from the
@@ -16,8 +18,8 @@ asks. A source's details() reads the same form, so the two never disagree. read_
 params, form) reads one posting by its id at apply time, for boards whose fetch() lists every
 posting with its text (so a scan needs no describe()) but which can also serve a single one:
 it returns the board's record of the posting (title, location, description; None when the
-board no longer has it) and, when form is True, its application form as form() would; scans
-never call it. link() reads a
+board no longer has it, FetchError as describe() raises it) and, when form is True, its
+application form as form() would; scans never call it. link() reads a
 posting's own link (host, decoded path parts, query) into the params and job id fetch() would
 give it, or None when the link isn't one of this board's postings. site_link() does the same
 for a link on the company's own site, from its query and the company's sources.yaml entry.

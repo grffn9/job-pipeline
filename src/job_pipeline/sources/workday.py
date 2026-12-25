@@ -83,7 +83,9 @@ def describe(job: Job, params: dict) -> str:
     path = job.job_id.split(":", 2)[2]
     try:
         info = get_json(f"{_base(params)}{path}").get("jobPostingInfo", {})
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     if info.get("location"):
         job.location = info["location"]

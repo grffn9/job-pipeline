@@ -336,7 +336,7 @@ def test_greenhouse_reads_one_posting_without_its_form_when_not_asked(monkeypatc
 
 
 def test_greenhouse_one_posting_that_is_gone_is_none(monkeypatch):
-    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(FetchError("HTTP 404")))
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(FetchError("HTTP 404", 404)))
     assert greenhouse.read_one(gh_job(), {"board": "anthropic"}, True) == (None, None)
 
 
@@ -460,7 +460,7 @@ def test_lever_reads_one_posting_and_its_form_from_the_apply_page(monkeypatch):
     assert pages.calls == [("https://jobs.lever.co/palantir/p1/apply", None)]
 
 
-@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), {"ok": False}, []])
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404", 404), {"ok": False}, []])
 def test_lever_one_posting_that_is_gone_is_none(monkeypatch, reply):
     monkeypatch.setattr(lever, "get_json", FakeHTTP(reply))
     assert lever.read_one(lever_job(), {"site": "palantir"}, False) == (None, None)
@@ -574,9 +574,10 @@ def test_workday_country_descriptor_beyond_common_names(monkeypatch):
 
 
 def test_workday_describe_failure_leaves_job_alone(monkeypatch):
-    monkeypatch.setattr(workday, "get_json", FakeHTTP(FetchError("HTTP 500")))
+    monkeypatch.setattr(workday, "get_json", FakeHTTP(FetchError("HTTP 500", 500)))
     job = wd_job()
-    assert workday.describe(job, WD_PARAMS) == ""
+    with pytest.raises(FetchError):
+        workday.describe(job, WD_PARAMS)
     assert (job.location, job.countries) == ("3 Locations", [])
 
 
@@ -1078,10 +1079,13 @@ def test_ashby_refuses_a_job_link_with_no_place_for_the_id(monkeypatch, link):
         ashby.fetch({"org": "acme", "job_link": link}, [])
 
 
-def test_ashby_one_posting_fallback_finds_nothing_when_the_listing_fails_too(monkeypatch):
-    monkeypatch.setattr(ashby, "post_json", FakeHTTP(FetchError("HTTP 500")))
-    monkeypatch.setattr(ashby, "get_json", FakeHTTP(FetchError("HTTP 500")))
-    assert ashby.read_one(ashby_listed(), {"org": "openai"}, True) == (None, None)
+@pytest.mark.parametrize("listing", [FetchError("HTTP 500", 500), {"jobs": []}])
+def test_ashby_one_posting_isnt_called_gone_when_the_query_fails(monkeypatch, listing):
+    """The listing leaves out unlisted postings, so it can't say that one is gone."""
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(FetchError("HTTP 500", 500)))
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP(listing))
+    with pytest.raises(FetchError):
+        ashby.read_one(ashby_listed(), {"org": "openai"}, True)
 
 
 # ---------------------------------------------------------------- lever application form

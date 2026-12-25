@@ -6,7 +6,7 @@ import pytest
 from job_pipeline import http, link_check, llm, match, rank, scan
 from job_pipeline.comp import Pay
 from job_pipeline.company_book import CompanyBook
-from job_pipeline.http import html_to_text
+from job_pipeline.http import FetchError, html_to_text
 from job_pipeline.models import Company, Job
 from job_pipeline.prefs import Prefs, parse_prefs
 from job_pipeline.sources import Source
@@ -753,6 +753,25 @@ def describe_some(places):
         return "Build ML systems."
 
     return describe
+
+
+def test_a_posting_that_cant_be_described_doesnt_stop_the_scan(monkeypatch):
+    def describe(job, params):
+        if job.url == "https://x/0":
+            raise FetchError("HTTP 503", 503)
+        return "Build ML systems."
+
+    postings = [
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting("AI Engineer", "Austin, TX"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, describe=describe))
+    res = scan.scan_company(ACME, None)
+    assert res.error == ""
+    assert {j.title: j.description for j in res.matches} == {
+        "Machine Learning Engineer": "",
+        "AI Engineer": "Build ML systems.",
+    }
 
 
 def test_the_best_located_posting_is_described_and_kept(monkeypatch):

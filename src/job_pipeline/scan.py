@@ -22,6 +22,7 @@ from . import (
     rank,
     stability,
 )
+from .http import FetchError
 from .match import excluded_level, prefilter, rule_category, rule_deadline, rule_materials
 from .models import Company, Job
 from .prefs import Prefs
@@ -197,6 +198,15 @@ def _groups(jobs: list[Job], prefs: Prefs) -> list[tuple[Job, list[Job]]]:
     return out
 
 
+def _text(src: Source, job: Job, params: dict) -> str:
+    """The posting's description from describe(), "" when the board couldn't be asked: one
+    posting that can't be read doesn't stop the company's scan."""
+    try:
+        return src.describe(job, params)
+    except FetchError:
+        return ""
+
+
 def _describe(
     buckets: list[list[Job]], src: Source, params: dict, prefs: Prefs, res: Result
 ) -> tuple[list[list[Job]], set[int]]:
@@ -222,7 +232,7 @@ def _describe(
         if not need:
             break
         with ThreadPoolExecutor(4) as pool:
-            texts = list(pool.map(lambda j: src.describe(j, params), need))
+            texts = list(pool.map(lambda j: _text(src, j, params), need))
         for j, text in zip(need, texts, strict=True):
             j.description = text
             described.add(id(j))
@@ -418,7 +428,7 @@ def _promote(
             continue
         alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
         if src is not None and src.describe and not alt.description:
-            alt.description = src.describe(alt, params)  # only the best one was described
+            alt.description = _text(src, alt, params)  # only the best one was described
         _fill([alt], src, params, backend, prefs.mission, company_stability)
         if prefs.drop_active_clearance and alt.clearance == "active":
             res.filtered.append((alt, ACTIVE_CLEARANCE))

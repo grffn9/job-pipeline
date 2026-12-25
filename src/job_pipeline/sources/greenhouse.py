@@ -96,7 +96,9 @@ def read_one(
     ones). (None, None) when the board no longer has it."""
     try:
         data = _posting(job, params)
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return None, None
     if not isinstance(data, dict) or not data.get("id"):
         return None, None
