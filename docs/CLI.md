@@ -166,6 +166,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so the job is rated again after they change; one ending `-no-posting` was rated from the company and title alone, and a rescan rates it from the posting |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
+| `stability_from` | where that signal came from: `posting` or `employer` (empty = no signal, or stored before this was kept) |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
@@ -175,7 +176,8 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 
 A database from an older job-pipeline is upgraded the first time a command writes to it: it
 gains the columns added since, blank or 0 until a scan or `apply` fills them (`scan --rescan`
-fills the scores of older rows). The old file is copied first to `runs/<date>/backup/` as
+fills the scores of older rows, and corrects `balance` and `stability` as
+[PREFERENCES.md](PREFERENCES.md) describes). The old file is copied first to `runs/<date>/backup/` as
 `jobs-<hash>-v<N>.db`: the database's name, a short hash of its path, and the version it had.
 Rescanning a job whose form wasn't read before fills
 `form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added, unless

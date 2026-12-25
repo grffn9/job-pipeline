@@ -696,7 +696,7 @@ def test_oracle_workplace_from_workplace_type(monkeypatch, text, code, workplace
 
 def ohcm_job():
     return Job("JPMC", "AI", "u", description="Short.", source="oracle_hcm",
-               job_id="ohcm:CX_1001:210784638")  # fmt: skip
+               job_id="ohcm:CX_1001:210784638", summary_only=True)  # fmt: skip
 
 
 def test_oracle_details_replaces_short_description_with_full_one(monkeypatch):
@@ -717,6 +717,7 @@ def test_oracle_details_replaces_short_description_with_full_one(monkeypatch):
     assert "recruitingCEJobRequisitionDetails" in fake.calls[0][0]
     assert "$150,000 - $190,000" in job.description
     assert "TS/SCI" in job.description
+    assert not job.summary_only
     assert oracle_hcm.SOURCE.details is oracle_hcm.details
 
 
@@ -724,7 +725,14 @@ def test_oracle_details_failure_keeps_short_description(monkeypatch):
     monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP(FetchError("HTTP 404")))
     job = ohcm_job()
     oracle_hcm.details(job, OHCM)
-    assert job.description == "Short."
+    assert job.description == "Short." and job.summary_only
+
+
+def test_oracles_list_gives_only_a_summary(monkeypatch):
+    raw = {"Id": 1, "Title": "AI Engineer", "ShortDescriptionStr": "Short."}
+    monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP({"items": [{"requisitionList": [raw]}]}))
+    [job] = oracle_hcm.fetch(OHCM, ["ai"])
+    assert job.summary_only
 
 
 # ---------------------------------------------------------------- workable
