@@ -6546,6 +6546,35 @@ def test_a_scan_of_a_company_removed_meanwhile_saves_no_jobs(
     assert ws.book.entries() == {}
 
 
+def test_the_setup_pull_skips_a_queued_company_removed_or_unticked(
+    finance_board, served, monkeypatch
+):
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    names = ["Fidelity", "Broken", "Globex"]
+    survey_of(FRIEND, titles=["Financial Analyst"], experience="entry",
+              companies=[company(n) for n in names])  # fmt: skip
+    ws = served.servers[0].app.workspace_for(FRIEND)
+    scanning, release, scanned = threading.Event(), threading.Event(), []
+    real = cli.scan_company
+
+    def held(board, *args, **kwargs):
+        scanned.append(board.name)
+        scanning.set()
+        release.wait(10)
+        return real(board, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "scan_company", held)
+    ws.pull.start(names)
+    assert scanning.wait(10)
+    ws.book.remove("Broken")
+    ws.book.toggle("Globex", False)
+    release.set()
+    assert ws.pull.wait_idle(10)
+    assert scanned == ["Fidelity"]
+    messages = [c["message"] for c in ws.pull.snapshot()["companies"]]
+    assert messages == ["1 job", "no longer checked", "no longer checked"]
+
+
 def test_ui_pull_also_matches_the_drafted_variants_of_the_survey_titles(finance_board, served):
     assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
     app = served.servers[0].app

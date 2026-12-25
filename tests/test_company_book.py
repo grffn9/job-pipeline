@@ -72,6 +72,26 @@ def test_removing_a_company_waits_for_what_is_being_saved_for_it(tmp_path):
         assert listed
 
 
+def test_removing_a_company_waits_for_what_another_process_is_saving(tmp_path, monkeypatch):
+    # A scan run is its own process, so its book shares only the file's lock with the server's.
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    server, scan = CompanyBook(tmp_path), CompanyBook(tmp_path)
+    server.survey.answer("companies", [{"name": "Acme"}, {"name": "Zeta"}])
+    with scan.saving("Acme") as listed:
+        assert listed
+        with pytest.raises(TimeoutError):
+            server.forget("Acme")
+    server.forget("Acme")
+
+
+def test_only_a_ticked_company_is_wanted_once_there_is_a_list(tmp_path):
+    book = CompanyBook(tmp_path)
+    assert book.wanted("Acme")
+    book.survey.answer("companies", [{"name": "Acme", "selected": True},
+                                     {"name": "Zeta", "selected": False}])  # fmt: skip
+    assert [n for n in ("ACME", "Zeta", "Globex") if book.wanted(n)] == ["ACME"]
+
+
 def test_forgetting_a_company_drops_its_notes_and_scan(tmp_path):
     book = CompanyBook(tmp_path)
     book.save_notes("Acme", "x")

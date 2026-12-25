@@ -584,6 +584,63 @@ def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, 
         assert [r["company"] for r in db.list()] == ["Zeta"]
 
 
+def removed_mid_scan(monkeypatch, book, name):
+    """Take name off the book's company list as soon as its scan has its matches."""
+    fake = cli.scan_company
+
+    def scan(company, *args, **kwargs):
+        result = fake(company, *args, **kwargs)
+        if company.name == name:
+            assert result.matches and book.remove(name)
+        return result
+
+    monkeypatch.setattr(cli, "scan_company", scan)
+
+
+def test_scan_survey_companies_saves_nothing_for_a_company_removed_meanwhile(
+    project, monkeypatch, capsys
+):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    removed_mid_scan(monkeypatch, CompanyBook(survey), "Zeta")
+    db_path, summary = project / "pat.db", project / "scan.summary.json"
+    args = ("scan", "--db", str(db_path), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary))  # fmt: skip
+    assert run(project, *args) == 0  # not an error
+    with JobDB(db_path) as db:
+        assert [r["company"] for r in db.list()] == ["Acme"]
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert [c["name"] for c in saved["companies"]] == ["Acme"]
+    out = capsys.readouterr().out
+    assert "Zeta: no longer on the list, nothing saved" in out
+    assert "1 matches, 1 new jobs" in out and "https://zeta/1" not in out
+
+
+def test_a_checklist_scan_saves_companies_that_are_not_on_the_surveys_list(project, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    removed_mid_scan(monkeypatch, CompanyBook(survey), "Zeta")
+    db_path = project / "pat.db"
+    assert run(project, "scan", "--db", str(db_path), "--survey", str(survey)) == 0
+    with JobDB(db_path) as db:
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}
+
+
+def test_a_survey_scan_that_cannot_check_the_list_saves_nothing_and_goes_on(project, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    real = CompanyBook.saving
+
+    def stuck_for_acme(self, name):
+        if name == "Acme":
+            raise TimeoutError("another job-pipeline process is still changing companies.json")
+        return real(self, name)
+
+    monkeypatch.setattr(CompanyBook, "saving", stuck_for_acme)
+    db_path = project / "pat.db"
+    args = ("scan", "--db", str(db_path), "--survey", str(survey), "--survey-companies")
+    assert run(project, *args) == 1
+    with JobDB(db_path) as db:
+        assert [r["company"] for r in db.list()] == ["Zeta"]
+
+
 def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypatch):
     with (project / "sources.yaml").open("a", encoding="utf-8") as f:
         f.write("Initech:\n  source: none\n")
