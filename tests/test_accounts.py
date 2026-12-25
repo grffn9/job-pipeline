@@ -1069,7 +1069,7 @@ def test_concurrent_uses_of_an_expiring_copilot_token_refresh_it_once(
     expiring_copilot(tmp_path, 60)
     start = Barrier(4)
 
-    def use(_):  # each request makes its own Credential, as the ui does
+    def use(_):  # a Credential each: no lock of the object's own can keep them apart
         cred = copilot_credential(tmp_path, accounts.GitHubApp("Iv1.clientid", "the-secret"))
         start.wait()
         return cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"]
