@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import gzip
 import threading
-import urllib.request
 from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -55,7 +54,7 @@ class Site:
 
 
 @pytest.fixture
-def site(monkeypatch):
+def site(monkeypatch, localhost_is_public):
     class Handler(BaseHTTPRequestHandler):
         def _reply(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
@@ -87,9 +86,7 @@ def site(monkeypatch):
         target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
     thread.start()
-    # Skip any proxy on the developer's machine, and don't wait out retry backoff.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    monkeypatch.setattr(urllib.request, "urlopen", opener.open)
+    # Don't wait out retry backoff.
     monkeypatch.setattr("job_pipeline.http.time.sleep", lambda _: None)
     yield server.site
     server.shutdown()
