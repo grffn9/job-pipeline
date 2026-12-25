@@ -8350,18 +8350,78 @@ def test_showing_columns_from_a_menu_returns_the_focus_to_its_column(site, brows
     assert header_keys(page) == every
 
 
-def test_the_cell_menus_action_returns_the_focus_to_the_table(site, browser):
-    page = jobs_page(site, browser)
+def correct_pay(page, site) -> str:
+    """Correct a job's pay in the table, leaving that cell selected; the cell's selector."""
     cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-pay"
     page.dblclick(cell)
     page.fill(f"{cell} input", "$150,000/year")
     page.keyboard.press("Enter")
     page.wait_for_selector(f"{cell}.corrected")
+    return cell
+
+
+def test_the_cell_menus_action_returns_the_focus_to_the_table(site, browser):
+    page = jobs_page(site, browser)
+    cell = correct_pay(page, site)
     page.focus("#grid-wrap")
     key_menu_item(page, "#cell-menu", "Let scans update this again")
     assert holds_focus(page, "#grid-wrap")  # at once, not only when the server has answered
     page.wait_for_selector(f"{cell}:not(.corrected)")
     assert holds_focus(page, "#grid-wrap")
+
+
+def holds_selection(page, cell: str) -> bool:
+    return page.locator(f"{cell}.sel").count() == 1
+
+
+def press_cell_reset(page) -> None:
+    """Press the formula bar's reset button from the keyboard."""
+    page.wait_for_selector("#cell-reset:not([hidden])")
+    scroll_to(page, "#cell-reset")
+    page.focus("#cell-reset")
+    page.keyboard.press("Enter")
+
+
+def test_the_formula_bars_reset_returns_the_focus_to_the_table(site, browser):
+    page = jobs_page(site, browser)
+    cell = correct_pay(page, site)
+    press_cell_reset(page)
+    page.wait_for_selector(f"{cell}:not(.corrected)")
+    assert page.is_hidden("#cell-reset")
+    assert holds_focus(page, "#grid-wrap")
+    assert holds_selection(page, cell)
+    page.keyboard.press("ArrowLeft")  # the arrow keys go on from that cell
+    assert page.locator("#grid td.sel").count() == 1
+    assert not holds_selection(page, cell)
+
+
+def test_a_formula_bar_reset_that_fails_keeps_the_focus_on_its_button(site, browser):
+    page = jobs_page(site, browser)
+    cell = correct_pay(page, site)
+    page.route(
+        "**/api/jobs/unmark", lambda r: r.fulfill(status=500, json={"error": "database locked"})
+    )
+    press_cell_reset(page)
+    page.wait_for_selector("#banner:not([hidden])")
+    assert page.is_visible("#cell-reset")
+    assert holds_focus(page, "#cell-reset")
+    assert page.locator(f"{cell}.corrected.sel").count() == 1
+
+
+def test_a_formula_bar_reset_never_takes_the_focus_from_where_the_person_went(site, browser):
+    page = jobs_page(site, browser)
+    cell = correct_pay(page, site)
+    held = []
+    page.route("**/api/jobs/unmark", lambda route: held.append(route))
+    press_cell_reset(page)
+    page.focus("#search")  # before the server has answered
+    deadline = time.monotonic() + 30
+    while not held and time.monotonic() < deadline:
+        page.wait_for_timeout(20)  # lets Playwright hand over the request
+    held.pop().continue_()
+    page.wait_for_selector(f"{cell}:not(.corrected)")
+    assert page.is_hidden("#cell-reset")
+    assert holds_focus(page, "#search")
 
 
 def test_a_table_reload_keeps_the_focus_in_a_dropdown_editor(site, browser):

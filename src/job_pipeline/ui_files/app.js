@@ -1844,18 +1844,27 @@ function showCell() {
   const cell = state.cell;
   const job = cell && state.jobs.find((j) => j.id === cell.id);
   const col = cell && state.columns.find((c) => c.key === cell.key);
-  const reset = $("#cell-reset");
   if (!job || !col) {
     $("#cell-ref").textContent = "—";
     $("#cell-value").textContent = "Click a cell to see all of it here.";
     $("#cell-value").classList.add("muted");
-    if (reset) reset.hidden = true;
+    showCellReset(false);
     return;
   }
   $("#cell-ref").textContent = `#${job.id} ${col.label}`;
   $("#cell-value").textContent = display(job, col.key, true);
   $("#cell-value").classList.remove("muted");
-  if (reset) reset.hidden = editedFields(job, col.key).length === 0;
+  showCellReset(editedFields(job, col.key).length > 0);
+}
+
+// Show or hide the formula bar's reset button. Hiding it while it has the focus (it was just
+// pressed) puts the keyboard on the table, where the arrow keys go on from the selected cell.
+function showCellReset(show) {
+  const reset = $("#cell-reset");
+  if (!reset) return;
+  const focused = document.activeElement === reset;
+  reset.hidden = !show;
+  if (!show && focused) $("#grid-wrap").focus({ preventScroll: true });
 }
 
 function moveCell(dRow, dCol) {
