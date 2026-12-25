@@ -528,10 +528,11 @@ account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
 
-Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
-for a company it doesn't list and an account that may use AI (the server's login or its own
-key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system
-(or, when the owner's plans can't search, by a model that names a board it knows).
+Before a company is scanned in that pull, its job board is looked up: among the account's
+own boards and in `sources.yaml`, or, for a company in neither and an account that may use AI
+(the server's login or its own key), by a browsing AI (`find_board`) that finds the careers
+site's applicant tracking system (or, when the owner's plans can't search, by a model that names
+a board it knows).
 A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
 postings; a careers site the AI reads instead needs a public link) and only then appended to
 `sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under
