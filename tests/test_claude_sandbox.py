@@ -44,7 +44,7 @@ class Model(ThreadingHTTPServer):
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Turn)
-        self.commands, self.results = [], []
+        self.commands, self.results, self.keys = [], [], set()
 
 
 class Turn(BaseHTTPRequestHandler):
@@ -77,6 +77,7 @@ class Turn(BaseHTTPRequestHandler):
         block, delta = {"type": "text", "text": ""}, {"type": "text_delta", "text": "Done."}
         stop = "end_turn"
         if any(t["name"] == "Bash" for t in body.get("tools", ())):  # the agent's own turn
+            self.server.keys.add(self.headers["Authorization"])
             self.server.results = [json.dumps(r["content"]) for r in results]
             if n < len(commands):
                 asked = json.dumps({"command": commands[n], "description": "x"})
@@ -135,7 +136,9 @@ def run(monkeypatch):
         assert res.returncode == 0 and len(model.results) == len(commands), (res, model.results)
         return model.results
 
-    yield SimpleNamespace(go=go, home=home, packet=packet, profiles=profiles)
+    yield SimpleNamespace(
+        go=go, base=base, model=model, home=home, packet=packet, profiles=profiles
+    )
     model.shutdown()
     model.server_close()
     shutil.rmtree(base, ignore_errors=True)
@@ -191,3 +194,40 @@ def test_uv_still_fetches_a_package_and_reads_it_back_from_its_cache(run):
     )
     assert "GOT six" in fetched and "GOT six" in cached
     assert any((run.home / ".cache" / "job-pipeline" / "agent-uv").rglob("six.py"))
+
+
+@pytest.mark.parametrize("where", ["home", "elsewhere", "account"])
+def test_its_shell_cannot_read_claudes_own_folder_which_claude_still_signs_in_from(
+    run, monkeypatch, where
+):
+    """A lived-in one: a sign-in to a Claude plan (made up), settings and another project's session,
+    in ~/.claude or where CLAUDE_CONFIG_DIR says, as for a ui account's plan, in its own files."""
+    folder, state = run.home / ".claude", run.home / ".claude.json"
+    if where != "home":
+        folder = (run.base if where == "elsewhere" else run.profiles / "mine") / "plan"
+        state = folder / ".claude.json"
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN")
+    plan = {"accessToken": "made-up-plan", "refreshToken": "made-up", "expiresAt": 4102444800000,
+            "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"}  # fmt: skip
+    files = {
+        folder / ".credentials.json": json.dumps({"claudeAiOauth": plan, "note": "CANARY"}),
+        folder / "settings.json": json.dumps({"env": {"NOTE": "CANARY"}}),
+        folder / "projects" / "-other" / "session.jsonl": json.dumps({"note": "CANARY"}) + "\n",
+        state: json.dumps({"hasCompletedOnboarding": True, "note": "CANARY"}),
+    }
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (run.home / ".bashrc").write_text("alias ll='ls -l'\n", encoding="utf-8")
+    (run.packet / "use.py").write_text("import six; print('GOT', six.__name__)", "utf-8")
+    script = "uv run --no-project python read.py"
+    read, listed, used = run.go(
+        f"{script} read.py {' '.join(map(str, files))}",
+        f"{script} {folder} {folder / 'projects'}",
+        "uv run --no-project --with six python use.py",
+    )
+    assert run.model.keys == {"Bearer made-up-plan"}  # Claude Code itself read its sign-in
+    assert "import pathlib" in read and "CANARY" not in read and "made-up" not in read
+    assert "session" not in listed and "-other" not in listed and "settings" not in listed
+    assert "GOT six" in used
