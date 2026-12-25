@@ -414,6 +414,20 @@ def test_title_suggestions_come_from_the_built_in_lists_or_the_ai_for_custom_fie
 
 DOCX = b"PK\x03\x04" + b"\x00" * 60  # a .docx is a zip file
 PDF = b"%PDF-1.7\n" + b"\x00" * 60
+# How a real file of each kind an upload takes begins.
+REAL_FILES = {
+    ".docx": DOCX,
+    ".pdf": PDF,
+    ".doc": bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 60,
+    ".odt": b"PK\x03\x04" + b"\x00" * 26 + b"mimetypeapplication/vnd.oasis.opendocument.text",
+    ".rtf": rb"{\rtf1\ansi\deff0 {\fonttbl {\f0 Arial;}} Ada Lovelace\par}",
+    ".md": b"# Ada Lovelace\n",
+    ".txt": "Ada Lovelace, résumé\n".encode(),
+    ".pptx": b"PK\x03\x04" + b"\x00" * 60,
+    ".png": bytes.fromhex("89504e470d0a1a0a0000000d49484452"),
+    ".jpg": bytes.fromhex("ffd8ffe000104a46494600"),
+    ".jpeg": bytes.fromhex("ffd8ffe1001845786966"),
+}
 PRIORITY_ORDER = [o["value"] for o in onboarding.step("priorities")["options"]]
 ANSWERS = {  # a valid answer to every step that isn't an upload
     "personal": BASICS,
@@ -966,6 +980,7 @@ def test_the_view_says_what_a_company_list_would_be_drawn_from_now(tmp_path):
         ("cv.docx", b"%PDF-1.7 not a zip", "isn't a .docx"),
         ("cv.pdf", DOCX, "isn't a .pdf"),
         ("cv.md", b"\xff\xfe\x00bad", "isn't a .md"),
+        ("cv.rtf", DOCX, "isn't a .rtf"),
     ],
 )
 def test_an_upload_that_is_not_a_document_is_refused(tmp_path, name, data, problem):
@@ -973,6 +988,15 @@ def test_an_upload_that_is_not_a_document_is_refused(tmp_path, name, data, probl
     with pytest.raises(SurveyError, match=problem):
         store.save_file("resume", name, data)
     assert "resume" not in store.view()["answers"]
+
+
+@pytest.mark.parametrize("step_id", ["resume", "cover_letter"])
+@pytest.mark.parametrize("ext", onboarding.DOCUMENTS)
+def test_a_real_file_of_every_document_type_is_accepted(tmp_path, ext, step_id):
+    store = Onboarding(tmp_path)
+    view = store.save_file(step_id, f"mine{ext}", REAL_FILES[ext])
+    assert view["answers"][step_id]["file"] == f"{step_id}{ext}"
+    assert (tmp_path / f"{step_id}{ext}").read_bytes() == REAL_FILES[ext]
 
 
 def test_an_upload_too_big_or_for_a_question_that_takes_none_is_refused(tmp_path):
@@ -1529,6 +1553,13 @@ def test_a_file_attached_to_an_experience_is_saved_under_its_own_name(tmp_path):
     assert "experiences" not in store.view()["answers"]  # attached, not yet saved
     view = store.answer("experiences", [INTERN | {"files": [attached]}])
     assert view["answers"]["experiences"][0]["files"] == [attached]
+
+
+@pytest.mark.parametrize("ext", onboarding.ATTACHMENTS)
+def test_a_real_file_of_every_attachment_type_is_accepted(tmp_path, ext):
+    attached = Onboarding(tmp_path).save_attachment(f"mine{ext}", REAL_FILES[ext])
+    assert attached["file"].endswith(ext)
+    assert (tmp_path / attached["file"]).read_bytes() == REAL_FILES[ext]
 
 
 def test_an_attachment_is_checked_like_any_upload(tmp_path):
