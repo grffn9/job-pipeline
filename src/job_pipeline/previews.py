@@ -159,7 +159,7 @@ def _packet_digest(packet: Path | str) -> str | None:
 
 
 def _layout_text(layout: Mapping) -> str:
-    """Extract plain text from a docx_page.read() layout."""
+    """Extract plain text from a docx_page.read() layout, its paths as the document has them."""
 
     def paragraph_text(block: Mapping) -> str:
         parts: list[str] = []
@@ -189,7 +189,7 @@ def _layout_text(layout: Mapping) -> str:
                 line = " | ".join(c for c in cells if c)
                 if line:
                     lines.append(line)
-    return _safe_text("\n".join(lines), multiline=True)
+    return _plain_text("\n".join(lines), multiline=True)
 
 
 def answer_sections(lines: Iterable[str]) -> list[dict]:
