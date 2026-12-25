@@ -353,9 +353,33 @@ def _state_after_town(comps: list[str], i: int, cities: list[str]) -> bool:
     ("Boston, New York"). cities are the ones found before it."""
     if _key(comps[i]) not in _STATE_NAMES or len(cities) != 1 or comps[i - 1] != cities[0]:
         return False
+    others = comps[: i - 1] + comps[i + 1 :]
+    if _key(cities[0]) in _FOREIGN_CITIES and others and all(_is_us(c) for c in others):
+        return True  # "Rome, New York, USA": only the US is named, so not the foreign city
     return not any(_well_known_city(c) for c in cities + comps[i + 1 :]) and not any(
         _is_us_state(c) for c in comps[i + 1 :]
     )
+
+
+def _state_before_town(comps: list[str], i: int) -> bool:
+    """Whether comps[i], a name that is both a well-known city and a state ("New York"), is the
+    state of the one town right after it, with only the US before it ("US, New York, Albany").
+    A street address or anything the tables know ("US, New York, Boston") isn't such a town."""
+    if _key(comps[i]) not in _STATE_NAMES or i == 0 or not all(_is_us(c) for c in comps[:i]):
+        return False
+    after = [c for c in comps[i + 1 :] if not _is_us(c)]
+    if len(after) != 1 or after[0] != comps[i + 1]:
+        return False
+    town = after[0]
+    return not (
+        _known_whole(town)
+        or (town.isupper() and len(town) <= 3)
+        or any(ch.isdigit() for ch in town)
+    )
+
+
+def _is_us(comp: str) -> bool:
+    return _COUNTRY_NAMES.get(_key(comp)) == "US"
 
 
 def _well_known_city(comp: str) -> bool:
@@ -375,7 +399,9 @@ def _resolve(comps: list[str]) -> tuple[str, str, str]:
             cities.append(comp)
         elif k in _COUNTRY_NAMES and not comp.isupper():
             countries.append(_COUNTRY_NAMES[k])
-        elif _well_known_city(comp) and not _state_after_town(comps, i, cities):
+        elif _well_known_city(comp) and not (
+            _state_after_town(comps, i, cities) or _state_before_town(comps, i)
+        ):
             cities.append(comp)
         elif comp in _US_STATES:
             states.append((comp, False, i))

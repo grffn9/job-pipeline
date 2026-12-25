@@ -817,6 +817,46 @@ def test_parse_new_york_in_a_list_of_places_is_not_a_state(text, expected):
     assert where(text) == [expected]
 
 
+# Boards that write the state first: "US, New York, <town>".
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("US, New York, Albany", ("Albany", "NY", "US")),
+        ("US-New York-Albany", ("Albany", "NY", "US")),
+        ("United States - New York - Albany", ("Albany", "NY", "US")),
+        ("US, New York, Port Washington", ("Port Washington", "NY", "US")),
+        # Not a town after it, or another place's city or state: it is the city.
+        ("US, New York, New York", ("New York", "NY", "US")),
+        ("US-New York-New York", ("New York", "NY", "US")),
+        ("US, New York", ("New York", "NY", "US")),
+        ("US, New York, NY", ("New York", "NY", "US")),
+        ("US, New York, HQ", ("New York", "NY", "US")),
+        ("US, New York, 100 Main Street", ("New York", "NY", "US")),
+        ("US, New York, Boston", ("New York", "NY", "US")),
+        ("US, New York, London", ("New York", "NY", "US")),
+        ("US, New York, Hoboken, Stamford", ("New York", "NY", "US")),
+        ("New York, Albany", ("New York", "NY", "US")),
+    ],
+)
+def test_parse_new_york_between_the_country_and_a_town_is_its_state(text, expected):
+    assert where(text) == [expected]
+
+
+# With the US given, a foreign city's name before "New York" is a New York town's.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Rome, New York, United States", ("Rome", "NY", "US")),
+        ("Geneva, New York, USA", ("Geneva", "NY", "US")),
+        ("US, Rome, New York", ("Rome", "NY", "US")),
+        ("Rome, New York", ("Rome", "", "IT")),
+        ("Boston, New York, USA", ("Boston", "MA", "US")),
+    ],
+)
+def test_parse_new_york_town_named_like_a_foreign_city(text, expected):
+    assert where(text) == [expected]
+
+
 def test_parse_new_york_state_is_shared_by_alternatives():
     assert where("Albany or Buffalo, New York") == [
         ("Albany", "NY", "US"),
