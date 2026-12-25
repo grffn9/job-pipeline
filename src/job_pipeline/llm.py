@@ -565,23 +565,55 @@ class Chain:
         )
 
 
+# Brackets in prose: a citation, a note or a Markdown link's text, holding at most one more level
+# of brackets and never a brace, so a broken list of objects isn't taken for one.
+_PROSE_BRACKETS = r"\[(?:[^\[\]{}]|\[[^\[\]{}]*\])*\]"
+_PROSE_RE = re.compile(_PROSE_BRACKETS + r"(?:\([^\s)]*\))?")
+_LINK_RE = re.compile(_PROSE_BRACKETS + r"\([^\s)]+\)")
+_JSON_START_RE = re.compile(r"[\[{]")
+
+
+def _only_numbers(value) -> bool:
+    """Whether value reads as a citation: [1], [1, 2] or [[1]]. No prompt asks for such a list."""
+    if isinstance(value, list):
+        return bool(value) and all(_only_numbers(v) for v in value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def extract_json(text: str):
-    """Pull the first JSON object or array out of model output (tolerates prose and fences)."""
+    """Pull the first JSON object or array out of model output (tolerates prose, citations,
+    Markdown links and fences). JSON that is cut off or malformed raises, rather than giving the
+    part of it that parses."""
     # the fence's opening only: the first ``` after it may be inside one of the JSON's strings,
-    # as may the first of all in a reply that is bare JSON
+    # as may the first of all
     fenced = re.search(r"```(?:json)?\s*(?=[\[{])", text)
-    if fenced and not text.lstrip().startswith(("{", "[")):
-        text = text[fenced.end() :]
-    starts = [i for i in (text.find("{"), text.find("[")) if i != -1]
-    if not starts:
-        raise LLMError(f"No JSON in model output: {text[:200]!r}")
-    start = min(starts)
+    fence = fenced.end() if fenced else -1
+    lead = len(text) - len(text.lstrip())
     decoder = json.JSONDecoder()
-    try:
-        obj, _ = decoder.raw_decode(text[start:])
-    except json.JSONDecodeError as e:
-        raise LLMError(f"Bad JSON from model: {e}") from e
-    return obj
+    pos = 0
+    while found := _JSON_START_RE.search(text, pos):
+        start = found.start()
+        if link := _LINK_RE.match(text, start):
+            pos = link.end()
+            continue
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as e:
+            if prose := _PROSE_RE.match(text, start):
+                pos = prose.end()
+            elif start < fence and start != lead:  # braces in the prose before a fenced answer
+                pos = fence
+            else:
+                raise LLMError(f"Bad JSON from model: {e}") from e
+            continue
+        whole = start == fence or (start == lead and not text[end:].strip())
+        if _only_numbers(value) and not whole:
+            pos = end
+        elif end <= fence and start != lead:  # an aside before the fenced answer
+            pos = fence
+        else:
+            return value
+    raise LLMError(f"No JSON in model output: {text[:200]!r}")
 
 
 def _pick(chunk: list[Job], answer) -> Job | None:

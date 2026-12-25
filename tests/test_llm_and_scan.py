@@ -35,6 +35,60 @@ def test_extract_json_tolerates_prose_and_fences():
         llm.extract_json("no json here")
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "From the careers site [1], these are open: %s",
+        "[1] Acme's careers page lists: %s",
+        "Per the board [[2]](https://acme.example/jobs) [1, 3]: %s",
+        "From [Acme careers](https://acme.example/jobs), these are open: %s",
+        "[Acme careers](https://acme.example/jobs) lists: %s",
+        "From [2026](https://acme.example/a[1]) and [](https://acme.example): %s",
+        "[Note: see [1] and [the board]] %s",
+        "From [Acme](https://acme.example) [1]:\n```json\n%s\n```",
+        "[Acme](https://acme.example) lists:\n```json\n%s\n```\nSource: [1]",
+        "%s\n\nSources: [1] [Acme](https://acme.example)",
+        "```json\n%s\n```\n[1]: https://acme.example",
+    ],
+)
+@pytest.mark.parametrize(
+    "answer",
+    [[{"title": "AI Engineer", "note": "see [1] or [a](b)"}], {"a": [1]}, ["AI Engineer"], []],
+)
+def test_extract_json_skips_citations_and_links(reply, answer):
+    assert llm.extract_json(reply % json.dumps(answer)) == answer
+
+
+def test_extract_json_reads_a_fence_inside_a_string_after_prose():
+    code = {"answer": 'Run:\n```json\n{"a": 1}\n```'}
+    assert llm.extract_json("Per Acme [1]: " + json.dumps(code)) == code
+
+
+@pytest.mark.parametrize(
+    "reply", ["[1]", " [1, 2]\n", "```json\n[1, 2]\n```", "Sure:\n```\n[1]\n```"]
+)
+def test_extract_json_keeps_a_list_of_numbers_that_is_the_whole_answer(reply):
+    assert llm.extract_json(reply) in ([1], [1, 2])
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "No openings were found [1].",
+        "See [Acme careers](https://acme.example/jobs).",
+        # cut off or malformed: a part of the answer must not pass for all of it
+        '[{"id": 0}, {"id": 1',
+        'Here [1]: [{"id": 0}, {"id": 1',
+        'Here: [{"id": 0, "tags": ["a"]}, {id: 1}]',
+        'Here: {"jobs": [{"id": 0}], "more',
+    ],
+)
+def test_extract_json_raises_without_a_whole_answer(reply):
+    with pytest.raises(llm.LLMError):
+        llm.extract_json(reply)
+
+
 def test_classify_keeps_matching_early_career_roles():
     jobs = [
         Job("A", "Forward Deployed Engineer", "u1"),
