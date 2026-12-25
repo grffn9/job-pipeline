@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import io
 import logging
 import os
 import re
@@ -50,7 +49,16 @@ from xml.sax.saxutils import escape
 
 import yaml
 
-from . import apply, from_survey, onboarding, pages, prompts, redact, survey_background
+from . import (
+    apply,
+    from_survey,
+    onboarding,
+    pages,
+    prompts,
+    redact,
+    resume_text,
+    survey_background,
+)
 from .db import DBError, JobDB, JobNotFound, NoDatabase
 from .llm import AI_SETUP_REQUIRED, NO_AI, AISetupRequired, LLMError, extract_json
 from .previews import ApprovalRequired, Previews, answer_sections
@@ -116,7 +124,6 @@ _POSTING_CHARS = 12_000
 _UPLOAD_CHARS = 30_000
 _QUESTION_CHARS = 600
 _MAX_QUESTIONS = 20
-_MAX_PDF_PAGES = 30
 # The statuses a packet may be built over; any other means the person has moved past it.
 _BUILDABLE = ("new", "ready", "skipped")
 TASK = "read_posting"  # the router's untrusted, tool-free task: text is only read, never acted on
@@ -124,7 +131,7 @@ UPLOAD_DIR = "uploads"
 UPLOAD_EXTENSIONS = (".docx", ".pdf", ".txt")
 UPLOAD_LIMIT = onboarding.UPLOAD_LIMIT
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHARS = resume_text.CONTROL_CHARS
 
 
 class PacketError(RuntimeError):
@@ -455,33 +462,15 @@ def _facts(answers: Mapping[str, object], profile: Mapping[str, object]) -> str:
 def _resume_texts(folder: Path) -> str:
     """The text of the survey's uploaded resume and of the files in resume/, sharing one limit;
     a file that can't be read is left out."""
-    files: list[tuple[str, Path]] = []
-    try:
-        if uploaded := onboarding.Onboarding(folder / "onboarding").uploaded("resume"):
-            files.append((_shown_name(uploaded[1]), uploaded[0]))
-    except (onboarding.OnboardingError, OSError):
-        pass
+    texts = [resume_text.uploaded(folder / "onboarding")]
     resume_dir = folder / "resume"
     if resume_dir.is_dir():
-        files += [
-            (path.name, path)
+        texts += [
+            resume_text.labelled(path.name, path)
             for path in sorted(resume_dir.rglob("*"))
             if path.is_file() and path.suffix.lower() in (".docx", ".md", ".txt")
         ]
-    texts: list[str] = []
-    for name, path in files:
-        ext = path.suffix.lower()
-        try:
-            if ext in (".md", ".txt"):
-                text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
-            elif ext in (".docx", ".pdf"):
-                text = _upload_text(ext, path.read_bytes(), name)
-            else:  # .doc, .odt and .rtf: no reader for them here
-                continue
-        except (OSError, _BadRequest):
-            continue
-        if text:
-            texts.append(f"{name}:\n{text}")
+    texts = [t for t in texts if t]
     room = _BACKGROUND_CHARS - 2 * len(texts)
     return "\n\n".join(t for t in survey_background.shared(texts, room) if t)
 
@@ -789,12 +778,6 @@ def _upload_dir(folder: Path) -> Path:
     return folder / UPLOAD_DIR
 
 
-def _shown_name(name: object) -> str:
-    """An uploaded file's name as shown back: its last part only, without control characters."""
-    last = PurePosixPath(str(name or "").replace("\\", "/")).name
-    return _CONTROL_CHARS.sub("", last).strip()[:120]
-
-
 def _upload_bytes(payload: Mapping) -> bytes:
     data = payload.get("data")
     if data is None:
@@ -816,37 +799,11 @@ def _too_big() -> str:
 
 
 def _upload_text(ext: str, data: bytes, shown: str) -> str:
-    """The text of an uploaded resume, read without any tool. A file that isn't what its type
-    says, or has no readable text, is a _BadRequest naming only the file's shown name."""
+    """The text of an uploaded resume; one that can't be read is a _BadRequest."""
     try:
-        if ext == ".txt":
-            if b"\x00" in data:
-                raise ValueError("binary")
-            text = data.decode("utf-8-sig")
-        elif ext == ".docx":
-            if not data.startswith(b"PK\x03\x04"):
-                raise ValueError("not a zip")
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                if z.getinfo("word/document.xml").file_size > 20 * 1024 * 1024:
-                    raise ValueError("too large")
-            text = apply.docx_text(io.BytesIO(data))  # type: ignore[arg-type]
-        else:
-            if not data.startswith(b"%PDF"):
-                raise ValueError("not a PDF")
-            from pypdf import PdfReader
-
-            reader = PdfReader(io.BytesIO(data))
-            if reader.is_encrypted:
-                raise ValueError("encrypted")
-            if len(reader.pages) > _MAX_PDF_PAGES:
-                raise ValueError("too many pages")
-            text = "\n".join((page.extract_text() or "") for page in reader.pages)
-    except Exception:
-        raise _BadRequest(f"'{shown}' isn't a readable {ext} file") from None
-    text = _CONTROL_CHARS.sub("", text).strip()
-    if not text:
-        raise _BadRequest(f"'{shown}' has no text we can read")
-    return text
+        return resume_text.from_bytes(ext, data, shown)
+    except resume_text.Unreadable as e:
+        raise _BadRequest(str(e)) from None
 
 
 def _prune_uploads(root: Path, keep: int = 10) -> None:
@@ -867,7 +824,7 @@ def upload_resume(folder: Path | str, payload: object) -> Result:
     def work() -> Result:
         root = Path(folder)
         body = _payload(payload)
-        shown = _shown_name(body.get("name"))
+        shown = resume_text.shown_name(body.get("name"))
         ext = PurePosixPath(shown).suffix.lower()
         if ext not in UPLOAD_EXTENSIONS:
             raise _Refusal(
