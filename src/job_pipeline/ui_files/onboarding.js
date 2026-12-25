@@ -34,7 +34,7 @@
     index: 0, // the screen shown: a step's index, or steps.length for the profile page
     editing: null, // the step whose answer is open for editing on the profile page
     labelId: "survey-q", // the id of the heading that names the shown question
-    screen: null, // the shown question's {body, value(), valid(), save()?}
+    screen: null, // the shown question's {body, value(), valid(), save()?, refused()?}
     busy: false,
     pull: null,
     pullBox: null,
@@ -117,6 +117,7 @@
   // node's children become kids, leaving out the null ones (replaceChildren would print "null").
   const fill = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined));
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const oneLine = (text) => text.replace(/\s+/g, " ").trim();
   const hostOf = (url) => {
     try {
       return new URL(url).host;
@@ -231,7 +232,12 @@
     let showAll = false;
     let drafting = false; // asking an AI for titles in fields with no built-in list
     let draftError = "";
+    let typed = ""; // what the box holds, not added yet: saved with the picks
     const has = (x) => chosen.some((c) => same(c, x));
+    const withTyped = () => {
+      const value = oneLine(typed);
+      return value && !has(value) ? [...chosen, value] : chosen;
+    };
     const box = el("div", { class: "multi" });
     // An ordered step (the job titles) keeps its picks in the person's order, most wanted first.
     const orderBox = el("div", { class: "pick-order" });
@@ -293,11 +299,10 @@
       refreshNext();
     }
 
-    function add(input) {
-      const value = input.value.replace(/\s+/g, " ").trim();
-      if (!value) return;
-      if (!has(value)) chosen.push(value);
-      input.value = "";
+    function add() {
+      if (!oneLine(typed)) return;
+      chosen = withTyped();
+      typed = "";
       draw();
       $("#survey-custom").focus();
     }
@@ -331,16 +336,21 @@
               type: "text",
               id: "survey-custom",
               maxlength: 100,
+              value: typed,
               placeholder: step.id === "titles" ? "Add a job title" : "Add your own",
               "aria-label": step.id === "titles" ? "Add a job title" : "Add your own",
+              oninput: (e) => {
+                typed = e.target.value;
+                refreshNext();
+              },
               onkeydown: (e) => {
                 if (e.key === "Enter") {
                   e.preventDefault(); // Enter adds it; Next moves on
-                  add(e.target);
+                  add();
                 }
               },
             }),
-            el("button", { type: "button", text: "Add", onclick: () => add($("#survey-custom")) }),
+            el("button", { type: "button", text: "Add", onclick: add }),
           )
         : null;
       const status = drafting
@@ -364,7 +374,7 @@
 
     if (undrafted().length) setTimeout(draftTitles, 0); // a field the person added: ask the AI
     else draw();
-    return { body: box, value: () => chosen, valid: () => chosen.length >= (step.min || 0) };
+    return { body: box, value: withTyped, valid: () => withTyped().length >= (step.min || 0) };
   }
 
   function singleScreen(step, answer) {
@@ -422,6 +432,13 @@
       return Object.keys(now).some((k) => JSON.stringify(was[k]) !== JSON.stringify(now[k]));
     };
     const picked = () => list.filter((c) => c.selected).length;
+    let typed = ""; // what the Add a company box holds, not added yet: saved with the list
+    const withTyped = () => {
+      const name = oneLine(typed);
+      if (!name) return list;
+      if (!list.some((c) => same(c.name, name))) return [...list, { name, why: "", selected: true, custom: true }];
+      return list.map((c) => (same(c.name, name) ? { ...c, selected: true } : c));
+    };
 
     const suggest = () => follow(api("/api/onboarding/companies", { count: asked }));
 
@@ -461,13 +478,10 @@
       }
     }
 
-    function add(input) {
-      const name = input.value.replace(/\s+/g, " ").trim();
-      if (!name) return;
-      const old = list.find((c) => same(c.name, name));
-      if (old) old.selected = true;
-      else list.push({ name, why: "", selected: true, custom: true });
-      input.value = "";
+    function add() {
+      if (!oneLine(typed)) return;
+      list = withTyped();
+      typed = "";
       draw();
       refreshNext();
       $("#survey-company").focus();
@@ -642,16 +656,21 @@
             type: "text",
             id: "survey-company",
             maxlength: 100,
+            value: typed,
             placeholder: "Add a company",
             "aria-label": "Add a company",
+            oninput: (e) => {
+              typed = e.target.value;
+              refreshNext();
+            },
             onkeydown: (e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                add(e.target);
+                add();
               }
             },
           }),
-          el("button", { type: "button", text: "Add", onclick: () => add($("#survey-company")) }),
+          el("button", { type: "button", text: "Add", onclick: add }),
         ),
       );
     }
@@ -665,8 +684,8 @@
       .catch(() => {});
     return {
       body: box,
-      value: () => list,
-      valid: () => !loading && picked() > 0,
+      value: withTyped,
+      valid: () => !loading && withTyped().some((c) => c.selected),
     };
   }
 
@@ -752,7 +771,7 @@
   // show it), starting with one, with more added below. A file is uploaded when it is picked
   // (attachments) and joins the answer when the experiences are saved.
   function experiencesScreen(step, answer) {
-    const blank = () => ({ title: "", description: "", links: [], files: [], skills: [], skillsDraft: "" });
+    const blank = () => ({ title: "", description: "", links: [], files: [], skills: [], skillsDraft: "", linkDraft: "" });
     const copy = (x) => ({
       title: typeof x.title === "string" ? x.title : "",
       description: typeof x.description === "string" ? x.description : "",
@@ -762,15 +781,21 @@
       // estimating"): only text typed into the skills box is split at its commas.
       skills: Array.isArray(x.skills) ? x.skills.filter((s) => typeof s === "string" && s.trim()) : [],
       skillsDraft: "",
+      linkDraft: "",
     });
     // A card left empty is not an experience: work history is optional.
     const blankItem = (x) =>
-      !x.title.trim() && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim();
+      !x.title.trim() && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim() && !x.linkDraft.trim();
     const skillsIn = (text) => text.split(",").map((t) => t.trim()).filter(Boolean);
     const withSkills = (have, text) => {
       const out = [...have];
       for (const t of skillsIn(text)) if (!out.some((s) => same(s, t))) out.push(t);
       return out;
+    };
+    const badLink = (x) => Boolean(x.linkDraft.trim()) && !WEB_URL.test(x.linkDraft.trim());
+    const withLink = (x) => {
+      const text = x.linkDraft.trim();
+      return text && !x.links.some((l) => same(l, text)) ? [...x.links, text] : x.links;
     };
     const items = Array.isArray(answer) ? answer.filter((x) => x && typeof x === "object").map(copy) : [];
     if (!items.length) items.push(blank());
@@ -817,7 +842,7 @@
         },
       });
       about.value = item.description;
-      const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
+      const problem = el("span", { class: "field-error", hidden: !item.linkError, text: "Start the link with https://" });
       const link = el("input", {
         type: "url",
         id: id("link"),
@@ -825,8 +850,11 @@
         placeholder: step.link_placeholder || "https://your-work-or-portfolio.com",
         "aria-label": `A link for experience ${n}`,
         disabled: item.links.length >= linksLimit,
-        oninput: () => {
+        oninput: (e) => {
+          item.linkDraft = e.target.value;
+          item.linkError = false;
           problem.hidden = true;
+          refreshNext();
         },
         onkeydown: (e) => {
           if (e.key === "Enter") {
@@ -835,14 +863,16 @@
           }
         },
       });
+      link.value = item.linkDraft;
       function addLink() {
-        const text = link.value.trim();
-        if (!text) return;
-        if (!WEB_URL.test(text)) {
+        if (!item.linkDraft.trim()) return;
+        if (badLink(item)) {
+          item.linkError = true;
           problem.hidden = false;
           return;
         }
-        if (!item.links.some((l) => same(l, text))) item.links.push(text);
+        item.links = withLink(item);
+        item.linkDraft = "";
         redraw(`#${id("link")}`);
       }
       const skill = el("input", {
@@ -1024,7 +1054,7 @@
       body: box,
       value: () =>
         items.filter((x) => !blankItem(x)).map((x) => {
-          const entry = { title: x.title.trim(), description: x.description.trim(), links: x.links, files: x.files };
+          const entry = { title: x.title.trim(), description: x.description.trim(), links: withLink(x), files: x.files };
           const skills = withSkills(x.skills, x.skillsDraft || ""); // a skill typed but not added counts
           if (skills.length) entry.skills = skills;
           return entry;
@@ -1032,7 +1062,16 @@
       valid: () =>
         !uploading &&
         items.length >= (step.min ?? 1) &&
-        items.every((x) => blankItem(x) || (x.title.trim() && x.description.trim() && x.description.length <= max)),
+        // A bad link leaves Next on, so that pressing it says what is wrong (refused).
+        items.every((x) => blankItem(x) || badLink(x) || (x.title.trim() && x.description.trim() && x.description.length <= max)),
+      // Whether a link typed but not added can't be saved: shows each one's error.
+      refused: () => {
+        const bad = items.filter(badLink);
+        if (!bad.length) return false;
+        for (const x of bad) x.linkError = true;
+        redraw(`#exp-${items.indexOf(bad[0])}-link`);
+        return true;
+      },
     };
   }
 
@@ -2079,6 +2118,7 @@
   async function submitStep() {
     const step = currentStep();
     if (!step || !survey.screen || survey.busy || !survey.screen.valid()) return;
+    if (survey.screen.refused && survey.screen.refused()) return;
     survey.busy = true;
     refreshNext();
     showStepError("");
