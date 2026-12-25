@@ -387,6 +387,16 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
 - **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume
   and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
+- **Public sites only**: Every request the agent's browser makes, redirects, frames and assets
+  included, goes through a small proxy job-pipeline runs on 127.0.0.1 while that browser is open
+  (`browser_proxy.py`). It connects only to public names, on the usual web ports (80 and 443), at
+  the address it checked, and to nothing on this computer or its network; a proxy set for the
+  computer (`HTTPS_PROXY`, or the system's) is still used. When the form's page is refused, the
+  run stops and says the page isn't at a public address, with nothing handed to you to clear, and
+  other parts of a page that are refused just don't load. In the browser that holds the filled
+  forms this lasts until you close it, so a private page doesn't open there for you either. The
+  browser that opens for you to clear a step met while a form is read, and `--fill`'s, are your
+  own and aren't limited.
 - **Submitting is blocked**: While the agent works, the browser itself stops every form from being
   submitted, in all of its tabs and in frames: a click on the form's button, Enter in a field, and
   a page script that submits the form or sends it from the form's submit handler. Pressing a

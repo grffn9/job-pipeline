@@ -184,6 +184,16 @@ def localhost_is_public(monkeypatch, no_proxy):
 
 
 @pytest.fixture
+def local_site_is_public(monkeypatch, no_proxy):
+    """Let the browser agent's browser open a test's own server on this computer, under either of
+    its names, which browser_proxy refuses."""
+    from job_pipeline import addresses
+
+    monkeypatch.setattr(addresses, "is_public_ip", lambda ip: ip in ("127.0.0.1", "::1"))
+    monkeypatch.setattr(addresses, "is_public_url", lambda url: True)
+
+
+@pytest.fixture
 def model_backends_on(monkeypatch):
     """Route through model-backends, as a server with Node and the package installed does.
     Skipped where Node or the package isn't installed (`npm ci`)."""

@@ -581,7 +581,9 @@ def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_p
     assert profile.is_dir()
 
 
-def test_a_shared_browser_takes_a_second_client_and_keeps_its_tab_open(site, tmp_path):
+def test_a_shared_browser_takes_a_second_client_and_keeps_its_tab_open(
+    site, tmp_path, local_site_is_public
+):
     """What Playwright MCP does with --cdp-endpoint: attach from another process, open a tab,
     fill it and detach."""
     url = site("form.html", FORM)

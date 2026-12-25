@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import forms
+from . import browser_proxy, forms
 from .applicant import Applicant
 from .location import spell_out_state
 
@@ -758,11 +758,16 @@ def _settle(page: Any) -> None:
 
 
 def _launch(
-    p: Any, profile: Path, channel: str | None, headless: bool, args: Sequence[str] = ()
+    p: Any,
+    profile: Path,
+    channel: str | None,
+    headless: bool,
+    args: Sequence[str] = (),
+    proxy: str | None = None,
 ) -> Any:
     """A persistent browser context in profile: channel if given (chrome, msedge, chromium),
     else the first of Chrome, Edge and Playwright's own Chromium that starts. args are extra
-    browser switches."""
+    browser switches, and proxy the browser_proxy every request goes through."""
     names = [channel.lower()] if channel else list(_DEFAULT_CHANNELS)
     unknown = [n for n in names if n not in _CHANNELS]
     if unknown:
@@ -780,6 +785,7 @@ def _launch(
                 no_viewport=not headless,
                 accept_downloads=False,
                 args=list(args),
+                proxy={"server": proxy, "bypass": browser_proxy.BYPASS} if proxy else None,
             )
         except Exception as e:  # noqa: BLE001 - try the next browser
             problems.append(f"{name}: {_first_line(e)}")
@@ -998,14 +1004,16 @@ def shared(
     *, profile_dir: Path, channel: str | None = None, headless: bool = False
 ) -> Iterator[Shared]:
     """A browser on profile_dir that other processes on this computer can attach to while the
-    block runs; it closes after. FillError when no browser can start."""
+    block runs; it closes after. It opens public sites only (browser_proxy), for the person too.
+    FillError when no browser can start."""
     check()
     from playwright.sync_api import sync_playwright
 
     port_file = profile_dir / _PORT_FILE
     port_file.unlink(missing_ok=True)  # an earlier browser's
-    with sync_playwright() as p:
-        context = _launch(p, profile_dir, channel, headless, ["--remote-debugging-port=0"])
+    args = ["--remote-debugging-port=0", *browser_proxy.BROWSER_ARGS]
+    with browser_proxy.running() as proxy, sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless, args, proxy)
         try:
             page = context.pages[0] if context.pages else context.new_page()
             deadline = time.monotonic() + _PORT_MS / 1000

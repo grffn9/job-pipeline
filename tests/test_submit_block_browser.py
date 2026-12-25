@@ -275,7 +275,7 @@ def site():
 
 
 @pytest.fixture
-def shared_browser(tmp_path):
+def shared_browser(tmp_path, local_site_is_public):
     try:
         with fill.shared(profile_dir=tmp_path / "profile", headless=True) as browser:
             yield browser

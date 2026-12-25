@@ -259,7 +259,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
+  SmartRecruiters, Eightfold, llm), fill-only; every browser it works in (`fill.shared`,
+  `agent_fill._own_browser`) reaches public addresses only, through `browser_proxy.running` with
+  `addresses.py`'s checks (tests that serve it a page use `local_site_is_public`); `read-form` (`cmd_read_form`) runs only its form
   read, for the review's Read it in a browser; every fill runs in a browser job-pipeline opened
   (`fill.shared`), since one the agent opens closes with its run, and in the packet's
   `.work/uploads/`, the only folder Playwright MCP then uploads from; `Shared.no_submit` blocks
