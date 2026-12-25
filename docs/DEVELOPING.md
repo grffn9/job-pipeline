@@ -31,3 +31,8 @@ set `JOB_PIPELINE_REAL_WORD=1` and run `uv run pytest tests/test_pages.py`.
 
 CI (`.github/workflows/ci.yml`) runs lint, the test suite in parallel groups and the acceptance
 tests on Ubuntu. `.github/workflows/image.yml` builds the Docker image.
+
+`.github/workflows/macos.yml` runs the tests that need no browser, and the acceptance tests, on
+macOS every Monday and by hand (`gh workflow run macos.yml`), but not on each pull request, where
+it would add minutes. It installs LibreOffice for `tests/test_libreoffice.py`. The browser tests
+aren't in it yet (#311).
