@@ -811,3 +811,65 @@ def test_discover_trusts_the_board_that_listed_a_hit(monkeypatch):
     )
     assert [j.url for j in res.jobs] == ["https://beacon.com/jobs/7"]
     assert asked == [("https://beacon.com/jobs/7", True)]
+
+
+# --- The Muse: hits listing several cities ---
+
+
+def _muse_hit(monkeypatch, *cities):
+    item = {
+        "name": "Clinical Nurse",
+        "company": {"name": "Metro Hospital"},
+        "refs": {"landing_page": "https://www.themuse.com/jobs/metro/nurse"},
+        "locations": [{"name": city} for city in cities],
+        "contents": "<p>ICU nursing care.</p>",
+    }
+    monkeypatch.setattr(
+        http, "get_json", lambda url, params=None, headers=None: {"results": [item]}
+    )
+
+
+@pytest.mark.parametrize("city", ["New York, NY", "Chicago, IL"])
+def test_muse_hit_in_two_cities_matches_the_company_posting_in_either(monkeypatch, city):
+    _muse_hit(monkeypatch, "New York, NY", "Chicago, IL")
+    url = "https://boards.greenhouse.io/metrohospital/jobs/555"
+    postings = [
+        Job(
+            company="",
+            title="Clinical Nurse",
+            url=url,
+            location=city,
+            source="greenhouse",
+            job_id="gh:metrohospital:555",
+        )
+    ]
+    res = discover(
+        SearchQuery(keywords=("Nurse",)),
+        adapters=[TheMuseAdapter()],
+        sources={"Metro Hospital": {"source": "greenhouse", "board": "metrohospital"}},
+        boards_map={"greenhouse": Source("greenhouse", lambda *_: list(postings), ("board",))},
+        fetch_page=None,
+    )
+    assert [j.url for j in res.jobs] == [url]
+
+
+@pytest.mark.parametrize(
+    ("cities", "kept"),
+    [
+        (("London, United Kingdom", "Chicago, IL"), True),
+        (("Chicago, IL", "London, United Kingdom"), True),
+        (("London, United Kingdom", "Paris, France"), False),
+    ],
+)
+def test_muse_hit_in_two_cities_is_filtered_on_both(monkeypatch, cities, kept):
+    _muse_hit(monkeypatch, *cities)
+    res = discover(
+        SearchQuery(keywords=("Nurse",)),
+        prefs=Prefs(home="Chicago, IL", filter_countries=frozenset({"US"})),
+        adapters=[TheMuseAdapter()],
+        fetch_page=lambda _url: (
+            '<a href="https://careers.metrohospital.example/jobs/nurse">Apply on company site</a>'
+        ),
+        filter_prefs=True,
+    )
+    assert bool(res.jobs) is kept
