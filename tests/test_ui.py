@@ -5472,6 +5472,54 @@ def test_a_failed_variant_draft_leaves_the_titles_matching_as_before(site):
     assert site.app.draft_variants.calls == [["Auditor"]]  # tried again on the next save
 
 
+def save_titles(site, *titles) -> None:
+    body = {"step": "titles", "value": list(titles)}
+    assert post(site, "/api/onboarding/answer", body)[0] == 200
+
+
+@pytest.mark.parametrize("error", [None, "all LLM backends failed"])
+def test_a_title_added_while_variants_are_drafted_is_drafted_next(site, error):
+    calls = []
+
+    def draft(titles, backend=None):
+        calls.append(titles)
+        if len(calls) == 1:  # saved again before the first draft ends
+            save_titles(site, "Accountant", "Tax Analyst")
+            if error:
+                raise llm.LLMError(error)
+        return {t: [f"Junior {t}"] for t in titles}
+
+    site.app.draft_variants = draft
+    save_titles(site, "Accountant")
+    assert calls == [["Accountant"], ["Tax Analyst"]]  # a title that failed waits for a save
+    store = onboarding.Onboarding(site.onboarding)
+    drafted = {"Tax Analyst": ["Junior Tax Analyst"]}
+    assert store.title_variants() == drafted | (
+        {} if error else {"Accountant": ["Junior Accountant"]}
+    )
+    assert call(site, "GET", VARIANTS)[2]["variants_drafting"] is False
+
+
+@pytest.mark.parametrize("error", [None, "over quota"])
+def test_a_title_added_while_another_is_drafted_again_is_drafted_next(site, error):
+    calls = []
+
+    def draft(titles, backend=None):
+        calls.append(titles)
+        if len(calls) == 1:
+            save_titles(site, "Accountant", "Tax Analyst")
+            if error:
+                raise llm.LLMError(error)
+        return {t: [f"Junior {t}"] for t in titles}
+
+    site.app.draft_variants = FakeVariants(error="over quota")
+    save_titles(site, "Accountant")  # its own draft fails, so it has no list yet
+    site.app.draft_variants = draft
+    status = post(site, f"{VARIANTS}/draft", {"title": "Accountant"})[0]
+    assert status == (503 if error else 200)
+    assert calls == [["Accountant"], ["Tax Analyst"]]
+
+
 VARIANTS = "/api/onboarding/variants"
 
 
@@ -5626,6 +5674,27 @@ def test_a_commute_draft_already_running_is_not_started_again(site):
     post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
     status, _, data = post(site, "/api/onboarding/commute", {})
     assert status == 202 and data["state"] == "drafting" and len(held) == 1
+
+
+DENVER = BASICS | {"city": "Denver", "state": "CO", "zip": "80202"}
+
+
+@pytest.mark.parametrize("error", [None, "no backend can browse"])
+def test_a_commute_draft_for_a_home_since_corrected_is_discarded(site, error):
+    held = []
+    site.app.background = held.append
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": DENVER})
+    boston, denver = held
+    denver()
+    ready = call(site, "GET", "/api/onboarding/commute")[2]
+    assert (ready["state"], ready["home"]) == ("ready", "Denver, CO")
+    site.app.draft_commute.error = error
+    boston()
+    assert call(site, "GET", "/api/onboarding/commute")[2] == ready
+    site.app.draft_commute.error = None
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert len(held) == 3  # the discarded home is drafted again once it is the answer
 
 
 def test_redrafting_the_commute_needs_a_home_and_the_pages_token(unfinished):
