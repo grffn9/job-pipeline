@@ -1468,6 +1468,7 @@
     const c = survey.commute;
     const home = (c && c.home) || "";
     const nearby = `only ${home} counts as nearby`;
+    const sizes = tierSizes(c && c.sizes); // "" without tiers for this home
     const button = (text, cls) =>
       el("button", { type: "button", class: cls, text, onclick: redraftCommute });
     let shown = null; // nothing before a home is saved
@@ -1478,13 +1479,21 @@
         { class: "survey-note", role: "status" },
         el("span", { class: "spinner", "aria-hidden": "true" }),
         ` Drafting commute tiers around ${home}: the towns near enough to commute to. ` +
-          `Until they're ready, ${nearby}.`,
+          `Until they're ready, ${sizes ? "the earlier tiers are still used" : nearby}.`,
+      );
+    else if (c.state === "ready" && c.error)
+      shown = el(
+        "div",
+        { class: "survey-warn", role: "alert" },
+        el("p", { text: `Couldn't draft commute tiers around ${home} again: ${c.error}` }),
+        el("p", { class: "muted", text: `The earlier tiers are still used: ${sizes}.` }),
+        button("Try again"),
       );
     else if (c.state === "ready")
       shown = el(
         "p",
         { class: "survey-note" },
-        `Commute tiers around ${home} are ready: ${tierSizes(c.sizes)}. Jobs nearer you rank first. `,
+        `Commute tiers around ${home} are ready: ${sizes}. Jobs nearer you rank first. `,
         button("Draft again", "link"),
       );
     else if (c.state === "failed")
@@ -1513,7 +1522,8 @@
   // Ask the server about the commute tiers (with a body: to draft them again) and show its
   // answer, or what failed(error) makes of a failed request, unless something newer was asked
   // meanwhile. Tiers that became ready since the last answer rank the jobs, so the Jobs tab
-  // reloads; the first answer only sets where they stand, as in sawPull.
+  // reloads; the first answer only sets where they stand, as in sawPull, and ready with an
+  // error means a redraft failed and the tiers are the earlier ones.
   async function askCommute(failed, body) {
     clearTimeout(survey.commuteTimer);
     const asked = ++survey.commuteAsked;
@@ -1527,7 +1537,7 @@
     if (asked !== survey.commuteAsked) return;
     survey.commute = now;
     const wasReady = before && before.state === "ready" && before.home === now.home;
-    if (before && now.state === "ready" && !wasReady) reloadJobs();
+    if (before && now.state === "ready" && !now.error && !wasReady) reloadJobs();
     drawCommute();
     pollCommute();
   }
@@ -1553,7 +1563,8 @@
     const before = survey.commute || {};
     survey.commute = { ...before, state: "drafting", error: "" };
     drawCommute();
-    await askCommute((e) => ({ ...before, state: "failed", error: e.message }), {});
+    const state = before.state === "ready" ? "ready" : "failed"; // tiers it had are still there
+    await askCommute((e) => ({ ...before, state, error: e.message }), {});
   }
 
   // --- the summary ---

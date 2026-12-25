@@ -795,6 +795,40 @@ def test_a_failed_commute_draft_ends_the_polling_without_a_reload():
     assert "over quota" in shown["text"]
 
 
+def test_a_failed_redraft_says_why_and_that_the_earlier_tiers_are_used_without_a_reload():
+    kept = READY | {"error": "over quota"}
+    views = DONE | {
+        COMMUTE: {"sequence": [READY, kept]},
+        f"POST {COMMUTE}": commute("drafting", sizes={"A": 4}),
+    }
+    run = {"fake_timers": True, "connected": True}
+    shown = run_survey(views, ["click:Draft again"], **run)
+    assert "Until they're ready, the earlier tiers are still used" in shown["text"]
+    shown = run_survey(views, ["click:Draft again", "wait", "wait"], **run)
+    assert "Couldn't draft commute tiers around Boston, MA again: over quota" in shown["text"]
+    assert "The earlier tiers are still used: tier A: 4 places." in shown["text"]
+    assert "counts as nearby" not in shown["text"]
+    assert shown["reloads"] == 0
+
+
+def test_a_redraft_that_works_reloads_the_jobs():
+    views = DONE | {
+        COMMUTE: {"sequence": [READY | {"error": "over quota"}, READY]},
+        f"POST {COMMUTE}": commute("drafting", sizes={"A": 4}),
+    }
+    shown = run_survey(views, ["click:Try again", "wait"], fake_timers=True, connected=True)
+    assert shown["reloads"] == 1
+    assert "over quota" not in shown["text"]
+
+
+def test_a_redraft_the_server_refuses_leaves_the_earlier_tiers_shown():
+    views = DONE | {COMMUTE: READY, f"POST {COMMUTE}": {"fails": "sign in again"}}
+    shown = run_survey(views, ["click:Draft again"], fake_timers=True, connected=True)
+    assert "again: sign in again" in shown["text"]
+    assert "The earlier tiers are still used: tier A: 4 places." in shown["text"]
+    assert shown["reloads"] == 0
+
+
 def test_a_commute_draft_is_followed_after_its_screen_is_left():
     before = {i: ["x"] for i in IDS[: IDS.index("personal")]} | {"personal": BASICS}
     views = {
