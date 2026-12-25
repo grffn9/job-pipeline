@@ -4443,23 +4443,64 @@ async function loadInterviews() {
 function renderInterviews() {
   const iv = state.interviews;
   const pick = $("#interview-track-job");
+  const stagePick = $("#interview-track-stage");
+  const picked = iv.others.some((job) => String(job.id) === pick.value) ? [pick.value, stagePick.value] : null;
   pick.replaceChildren(
     el("option", { value: "", text: iv.others.length ? "Pick a job to track…" : "Every job is tracked" }),
     ...iv.others.map((job) => el("option", { value: job.id, text: jobName(job) })),
   );
-  pick.value = "";
+  pick.value = picked ? picked[0] : "";
   $("#interview-track").disabled = !iv.others.length;
-  $("#interview-track-stage").replaceChildren(
-    ...iv.stages.map((s) => el("option", { value: s, text: stageLabel(s) })),
-  );
+  stagePick.replaceChildren(...iv.stages.map((s) => el("option", { value: s, text: stageLabel(s) })));
+  if (picked && iv.stages.includes(picked[1])) stagePick.value = picked[1];
   $("#interviews-empty").hidden = iv.jobs.length > 0;
-  $("#interview-list").replaceChildren(...iv.jobs.map(interviewCard));
+  const list = $("#interview-list");
+  const focus = document.activeElement;
+  const again = list.contains(focus) ? sameControl(list, focus) : null;
+  redrawAround(list, el("div", {}, ...iv.jobs.map(interviewCard)));
+  if (again && document.activeElement !== focus) again()?.focus();
+}
+
+// Give shown the children of fresh, leaving in place each form and "add" section it already has
+// (matched by data-keep, as are the elements around them): what has been typed, the caret and
+// the focus stay as they are, since the boxes never leave the page.
+function redrawAround(shown, fresh) {
+  const kept = new Map([...shown.children].filter((c) => c.dataset.keep).map((c) => [c.dataset.keep, c]));
+  const next = [...fresh.children].map((child) => {
+    const was = kept.get(child.dataset.keep);
+    if (!was) return child;
+    if (!was.closest("form, details")) redrawAround(was, child);
+    return was;
+  });
+  for (const child of [...shown.children]) if (!next.includes(child)) child.remove();
+  next.forEach((child, i) => {
+    if (shown.children[i] !== child) shown.insertBefore(child, shown.children[i] || null);
+  });
+}
+
+// Finds, after a redraw, the control that had the focus: itself if it is still shown, else the
+// one drawn in its place (its job's or interview's control of that class).
+function sameControl(list, control) {
+  const job = control.closest("article")?.getAttribute("data-id");
+  const interview = control.closest("li")?.getAttribute("data-interview");
+  return () => {
+    if (list.contains(control)) return control;
+    const card = list.querySelector(`article[data-id="${job}"]`);
+    const within = interview ? card?.querySelector(`li[data-interview="${interview}"]`) : card;
+    return within?.querySelector(`${control.tagName}[class="${control.className}"]`);
+  };
+}
+
+// Empty and close the "add" section a form was just saved from: the redraw puts a new one there.
+function clearSaved(form) {
+  delete form.closest("details").dataset.keep;
+  renderInterviews();
 }
 
 function interviewCard(job) {
   return el(
     "article",
-    { class: "interview-job", "data-id": job.id },
+    { class: "interview-job", "data-id": job.id, "data-keep": `job-${job.id}` },
     el(
       "header",
       { class: "interview-job-head" },
@@ -4468,7 +4509,7 @@ function interviewCard(job) {
     ),
     el(
       "div",
-      { class: "interview-columns" },
+      { class: "interview-columns", "data-keep": "columns" },
       upcomingSection(job),
       priorSection(job),
     ),
@@ -4508,7 +4549,7 @@ async function trackJob(event) {
 }
 
 // A form of labeled boxes, one per field ([key, label]), filled from values; send gets what
-// was typed ({key: text}).
+// was typed ({key: text}) and the form.
 function interviewForm(kind, fields, values, submitText, send, cancel) {
   const boxes = {};
   const rows = fields.map(([key, label]) => {
@@ -4524,7 +4565,7 @@ function interviewForm(kind, fields, values, submitText, send, cancel) {
   });
   const form = el(
     "form",
-    { class: `interview-form ${kind}` },
+    { class: `interview-form ${kind}`, "data-keep": kind },
     ...rows,
     el(
       "div",
@@ -4535,7 +4576,7 @@ function interviewForm(kind, fields, values, submitText, send, cancel) {
   );
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])));
+    send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])), form);
   });
   return form;
 }
@@ -4545,16 +4586,16 @@ function upcomingSection(job) {
   const editing = state.interviews.editing;
   return el(
     "section",
-    { class: "interview-upcoming" },
+    { class: "interview-upcoming", "data-keep": "upcoming" },
     el("h4", { text: "Upcoming interviews" }),
     rows.length
       ? el(
           "ul",
-          { class: "interview-entries" },
+          { class: "interview-entries", "data-keep": "entries" },
           ...rows.map((iv) =>
             el(
               "li",
-              { class: "interview-entry", "data-interview": iv.id },
+              { class: "interview-entry", "data-interview": iv.id, "data-keep": `interview-${iv.id}` },
               editing === iv.id
                 ? interviewForm("edit-upcoming", UPCOMING_FIELDS, iv, "Save", (v) => saveUpcoming(job, iv, v), () => {
                     state.interviews.editing = null;
@@ -4579,9 +4620,9 @@ function upcomingSection(job) {
       : el("p", { class: "muted small", text: "No upcoming interviews." }),
     el(
       "details",
-      { class: "interview-add" },
+      { class: "interview-add", "data-keep": "add" },
       el("summary", { text: "Add an upcoming interview" }),
-      interviewForm("new-upcoming", UPCOMING_FIELDS, {}, "Add interview", (v) => saveUpcoming(job, null, v)),
+      interviewForm("new-upcoming", UPCOMING_FIELDS, {}, "Add interview", (v, form) => saveUpcoming(job, null, v, form)),
     ),
   );
 }
@@ -4598,12 +4639,13 @@ function interviewLines(iv, when) {
   ];
 }
 
-async function saveUpcoming(job, iv, values) {
+async function saveUpcoming(job, iv, values, form) {
   const path = iv ? "/api/interviews/upcoming/edit" : "/api/interviews/upcoming";
   const body = iv ? { id: iv.id, ...values } : { job_id: job.id, ...values };
   try {
     await api(path, body);
-    state.interviews.editing = null;
+    if (!iv) clearSaved(form);
+    else if (state.interviews.editing === iv.id) state.interviews.editing = null;
     toast(iv ? "Interview updated" : "Interview added");
   } catch (e) {
     showError(`Couldn't save the interview: ${e.message}`);
@@ -4616,7 +4658,7 @@ function priorSection(job) {
   const rows = chronological(job.prior || [], "occurred_at");
   return el(
     "section",
-    { class: "interview-prior" },
+    { class: "interview-prior", "data-keep": "prior" },
     el("h4", { text: "Interview history" }),
     rows.length
       ? el(
@@ -4627,16 +4669,17 @@ function priorSection(job) {
       : el("p", { class: "muted small", text: "No interviews logged yet." }),
     el(
       "details",
-      { class: "interview-add" },
+      { class: "interview-add", "data-keep": "add" },
       el("summary", { text: "Log an interview you've had" }),
-      interviewForm("log-prior", PRIOR_FIELDS, {}, "Log interview", (v) => logPrior(job, v)),
+      interviewForm("log-prior", PRIOR_FIELDS, {}, "Log interview", (v, form) => logPrior(job, v, form)),
     ),
   );
 }
 
-async function logPrior(job, values) {
+async function logPrior(job, values, form) {
   try {
     await api("/api/interviews/prior", { job_id: job.id, ...values });
+    clearSaved(form);
     toast("Interview logged");
   } catch (e) {
     showError(`Couldn't log the interview: ${e.message}`);

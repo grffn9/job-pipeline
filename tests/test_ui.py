@@ -8349,6 +8349,120 @@ def test_the_show_ruled_out_toggle_is_hidden_when_the_prefs_rule_nothing_out(sit
     assert page.is_hidden("#show-filtered-toggle") and len(row_ids(page)) == 6
 
 
+# --- the Interview Prep tab in a browser: a redraw keeps what is being typed ---
+
+
+def interviews_page(site, browser):
+    """The page open on Interview Prep, with two tracked jobs; the first has two upcoming
+    interviews (returned as their ids)."""
+    first, second = site.ids.ml, site.ids.fde
+    for job_id in (first, second):
+        post(site, "/api/interviews/stage", {"job_id": job_id, "stage": "applied"})
+    upcoming = [
+        post(site, "/api/interviews/upcoming", {"job_id": first, "scheduled_at": at})[2][
+            "interview"
+        ]["id"]
+        for at in ("2026-12-20T14:30", "2026-12-21T09:00")
+    ]
+    page = jobs_page(site, browser)
+    page.click("#tab-btn-interviews")
+    page.wait_for_selector(interview_card(second))
+    return page, first, second, upcoming
+
+
+def interview_card(job_id: int) -> str:
+    return f"#interview-list article[data-id='{job_id}']"
+
+
+def start_notes(page, form: str, text: str) -> None:
+    """Open the section holding form and type text in its Notes, leaving the caret after its
+    first letter."""
+    page.locator(form).locator("xpath=ancestor::details/summary").click()
+    page.click(f"{form} textarea")
+    page.keyboard.type(text)
+    page.keyboard.press("Home")
+    page.keyboard.press("ArrowRight")
+
+
+def test_a_prep_arriving_keeps_half_typed_interview_forms(site, browser):
+    page, first, second, _ = interviews_page(site, browser)
+    held = []
+    page.route("**/api/interviews/prep", lambda route: held.append(route))
+    page.click(f"{interview_card(first)} .prep-generate")
+    form = f"{interview_card(first)} form.log-prior"
+    other = f"{interview_card(second)} form.new-upcoming"
+    start_notes(page, other, "Ask for Grace")
+    start_notes(page, form, "Went well")
+    prep = {"questions": [{"question": "Why us?"}], "advice": [], "generated_at": "2026-12-01"}
+    held[0].fulfill(json={"prep": prep})
+    page.wait_for_selector(f"{interview_card(first)} .prep-question")
+    page.keyboard.type("+")  # still in the box, at the same place
+    assert page.input_value(f"{form} textarea") == "W+ent well"
+    assert page.is_visible(f"{form} textarea")
+    assert page.input_value(f"{other} textarea") == "Ask for Grace"
+    assert page.is_visible(f"{other} textarea")
+
+
+def test_a_stage_change_and_refresh_keep_half_typed_interview_forms(site, browser):
+    page, first, second, (early, late) = interviews_page(site, browser)
+    page.click(f"{interview_card(first)} [data-interview='{early}'] button.edit-upcoming")
+    edit = f"{interview_card(first)} form.edit-upcoming"
+    page.fill(f"{edit} textarea", "Bring slides")
+    form = f"{interview_card(first)} form.log-prior"
+    start_notes(page, form, "Went well")
+    page.select_option("#interview-track-job", str(site.ids.ready))
+    page.select_option("#interview-track-stage", "offer")
+    # another interview of the job moves ahead of the one being edited
+    moved = {"id": late, "scheduled_at": "2026-12-01T09:00"}
+    assert post(site, "/api/interviews/upcoming/edit", moved)[0] == 200
+    picker = f"{interview_card(second)} select.stage-picker"
+    page.focus(picker)
+    page.select_option(picker, "offer")
+    page.wait_for_selector(f"{interview_card(first)} li:first-child[data-interview='{late}']")
+    assert page.input_value(picker) == "offer"
+    assert page.evaluate("s => document.activeElement === document.querySelector(s)", picker)
+    for _ in range(2):  # after the stage change, then after Refresh
+        assert page.input_value(f"{edit} textarea") == "Bring slides"
+        assert page.input_value(f"{form} textarea") == "Went well"
+        assert page.is_visible(f"{form} textarea")
+        assert page.input_value("#interview-track-job") == str(site.ids.ready)
+        assert page.input_value("#interview-track-stage") == "offer"
+        later = {"id": late, "scheduled_at": "2026-12-25T09:00"}
+        assert post(site, "/api/interviews/upcoming/edit", later)[0] == 200
+        page.click("#interviews-refresh")
+        page.wait_for_selector(f"{interview_card(first)} li:last-child[data-interview='{late}']")
+
+
+def test_saving_an_interview_form_clears_only_that_form(site, browser):
+    page, first, _, (early, _) = interviews_page(site, browser)
+    edit_button = f"{interview_card(first)} [data-interview='{early}'] button.edit-upcoming"
+    page.click(edit_button)
+    edit = f"{interview_card(first)} form.edit-upcoming"
+    page.fill(f"{edit} textarea", "Bring slides")
+    form = f"{interview_card(first)} form.log-prior"
+    start_notes(page, form, "Went well")
+    page.fill(f"{form} [data-field='occurred_at']", "2026-12-10")
+    page.click(f"{form} button[type='submit']")
+    page.wait_for_selector(f"{interview_card(first)} .interview-history li")
+    assert page.input_value(f"{form} textarea") == ""
+    assert page.is_hidden(f"{form} textarea")
+    new = f"{interview_card(first)} form.new-upcoming"
+    start_notes(page, new, "Panel")
+    page.fill(f"{new} [data-field='scheduled_at']", "2026-12-28T10:00")
+    page.click(f"{new} button[type='submit']")
+    page.wait_for_selector(f"{interview_card(first)} .interview-upcoming li:nth-child(3)")
+    assert page.input_value(f"{new} textarea") == ""
+    assert page.input_value(f"{edit} textarea") == "Bring slides"  # still being edited
+    page.click(f"{edit} button[type='submit']")
+    page.wait_for_selector(edit, state="detached")
+    page.click(edit_button)
+    assert page.input_value(f"{edit} textarea") == "Bring slides"  # as saved
+    page.fill(f"{edit} textarea", "Never mind")
+    page.click(f"{edit} button.cancel")
+    page.click(edit_button)
+    assert page.input_value(f"{edit} textarea") == "Bring slides"
+
+
 # --- the Companies tab in a browser: its wiring to Jobs and the server, and its layout ---
 
 
