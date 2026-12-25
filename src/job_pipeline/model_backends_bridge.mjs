@@ -2,7 +2,8 @@
  * Thin Node.js ESM bridge to `model-backends` for job-pipeline's Python modules.
  *
  * Reads one JSON request on stdin and writes one JSON response on stdout.
- * Never logs prompts or secrets; UsageLedger records only metadata and token counts.
+ * Never logs prompts or secrets, and keeps no usage ledger: job-pipeline's router records spend
+ * and decides which account a limit pauses.
  */
 
 // MODEL_BACKENDS_ENTRY (set by model_backends.py) names a local checkout's build when one is
@@ -13,7 +14,6 @@ const {
   BackendError,
   ConnectError,
   PROVIDER_CATALOG,
-  UsageLedger,
   checkCallbackState,
   checkKey,
   claudeCliLogin,
@@ -353,7 +353,6 @@ async function handle(req) {
       if (!connections.backends.length) {
         throw new BackendError("auth", "No connected AI provider can run this task");
       }
-      const ledger = req.ledgerPath ? new UsageLedger(req.ledgerPath) : undefined;
       const controller = new AbortController();
       const timeoutMs = req.timeoutMs ?? 600_000;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -364,7 +363,6 @@ async function handle(req) {
         for await (const event of runWithFallback({
           backends: connections.backends,
           accounts: connections.accounts,
-          ledger,
           adapters: defaultAdapters(),
           input: {
             messages: [{ role: "user", content: req.prompt ?? "" }],
@@ -391,7 +389,6 @@ async function handle(req) {
         return { ok: true, text, ...done };
       } finally {
         clearTimeout(timer);
-        ledger?.close();
       }
     }
 

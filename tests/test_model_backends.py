@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import http.server
 import json
-import sqlite3
 import threading
 
 import pytest
 from cryptography.fernet import Fernet
 
 from job_pipeline import accounts, ai_adapters, model_backends, router, ui
+from job_pipeline.llm import LLMError
 from job_pipeline.router import BackendSpec, Router
 
 SECRET = Fernet.generate_key().decode("ascii")
@@ -132,18 +132,11 @@ def test_router_and_ai_adapters_route_through_model_backends_without_logging_pro
         assert out.output_tokens == 7
         assert seen[0]["auth"] == f"Bearer {OPENAI_KEY}"
 
-        # Neither ai-usage.jsonl nor model-backends-usage.db ever stores prompt text or keys.
-        mb_db = tmp_path / "model-backends-usage.db"
-        assert mb_db.is_file()
-        conn = sqlite3.connect(mb_db)
-        rows = conn.execute(
-            "SELECT account, backend, input_tokens, output_tokens FROM calls"
-        ).fetchall()
-        conn.close()
-        assert rows == [("openai-api", "local-openai", 11, 7)]
-        assert secret_prompt not in mb_db.read_bytes().decode("utf-8", errors="ignore")
-        assert OPENAI_KEY not in mb_db.read_bytes().decode("utf-8", errors="ignore")
-        assert secret_prompt not in ledger_file.read_text(encoding="utf-8")
+        # The router's ledger is the only one kept, and it never stores prompt text or keys.
+        assert not list(tmp_path.glob("*.db*"))
+        kept = ledger_file.read_text(encoding="utf-8")
+        assert '"account":"openai-api"' in kept
+        assert secret_prompt not in kept and OPENAI_KEY not in kept
     finally:
         server.shutdown()
         server.server_close()
@@ -459,7 +452,7 @@ def test_router_binds_each_call_on_an_accounts_own_ai_to_that_account(
     calls = []
 
     def fake_run(backends, accounts_, prompt, **kw):
-        calls.append({"backends": backends, "user": kw.get("user"), "ledger": kw["ledger_path"]})
+        calls.append({"backends": backends, "user": kw.get("user")})
         return {"ok": True, "text": '{"ok": true}', "inputTokens": 3, "outputTokens": 2}
 
     monkeypatch.setattr(model_backends, "run", fake_run)
@@ -474,7 +467,6 @@ def test_router_binds_each_call_on_an_accounts_own_ai_to_that_account(
     assert own.run("a private prompt", task="classify") == '{"ok": true}'
     assert calls[0]["user"] == {"keys": {}, "claudeConfigDir": folder}
     assert calls[0]["backends"][0]["adapter"] == "claude-cli"
-    assert calls[0]["ledger"] == tmp_path / "model-backends-usage.db"
     assert ai_adapters.RUN_USER.get() is None  # reset after the call
 
     # The server's own AI (no account's keys) isn't bound to anyone.
@@ -899,6 +891,73 @@ def test_the_real_bridge_makes_a_claude_web_search_call(model_backends_on):
             {"type": "web_search_20260209", "name": "web_search", "max_uses": 3}
         ]
         assert seen[1][1]["messages"][-1]["role"] == "assistant"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("limited_by", ["web", "plain"])
+def test_only_the_routers_ledger_decides_what_a_limit_pauses(
+    tmp_path, model_backends_on, limited_by
+):
+    """OpenRouter runs web and plain calls through the same adapter: a 429 on a web search
+    leaves the account's plain calls running, and one on a plain call pauses them all."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            kind = "web" if "plugins" in body else "plain"
+            seen.append(kind)
+            if kind == limited_by:
+                self.send_response(429)
+                self.send_header("Retry-After", "600")
+                self.end_headers()
+                self.wfile.write(b'{"error": {"message": "slow down"}}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            chunk = json.dumps({"choices": [{"delta": {"content": '{"ok": true}'}}]})
+            self.wfile.write(f"data: {chunk}\n\ndata: [DONE]\n\n".encode())
+
+    server = _serve(Handler)
+    try:
+        spec = BackendSpec(
+            id="or-model",
+            adapter="openai",
+            account="openrouter",
+            label="OR model",
+            model="some/model",
+            base_url=f"http://127.0.0.1:{server.server_address[1]}/v1",
+            api_key_env="OPENROUTER_API_KEY",
+            key="sk-or-v1-" + "a" * 40,
+            web=True,
+            sandboxed=True,
+            skills={"classify": 9, "scan_site": 9},
+        )
+        r = Router(
+            {"classify": router.Task("classify"), "scan_site": router.Task("scan_site", web=True)},
+            [spec],
+            adapters={"openai": ai_adapters.run_openai},
+            ledger=router.Ledger(tmp_path / "ai-usage.jsonl"),
+        )
+        if limited_by == "web":
+            with pytest.raises(LLMError, match="429"):
+                r.run("find jobs", task="scan_site")
+            assert r.run("sort this", task="classify") == '{"ok": true}'
+            assert seen == ["web", "plain"]
+            assert r.blocked(spec, web=True).startswith("web search paused until ")
+        else:
+            with pytest.raises(LLMError, match="429"):
+                r.run("sort this", task="classify")
+            for task in ("classify", "scan_site"):
+                with pytest.raises(LLMError, match="paused until"):
+                    r.run("p", task=task)
+            assert seen == ["plain"]
     finally:
         server.shutdown()
         server.server_close()

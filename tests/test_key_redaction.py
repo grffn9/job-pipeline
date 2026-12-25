@@ -291,19 +291,11 @@ def test_the_bridges_web_searches_never_name_the_key(model_backends_on, quoting,
         assert_no_key(str(failed(run, spec_for(adapter, quoting), "p", True)))
 
 
-def test_a_call_through_model_backends_never_names_the_key(model_backends_on, quoting, tmp_path):
+def test_a_call_through_model_backends_never_names_the_key(model_backends_on, quoting):
     quoting.status = 429
-    ledger = tmp_path / "mb.db"
-    token = ai_adapters.LEDGER_PATH.set(ledger)
-    try:
-        error = failed(ai_adapters.run_openai, spec_for("openai", quoting), "p", False)
-    finally:
-        ai_adapters.LEDGER_PATH.reset(token)
+    error = failed(ai_adapters.run_openai, spec_for("openai", quoting), "p", False)
     assert isinstance(error, ai_adapters.LimitError) and "[key]" in str(error)
     assert_no_key(str(error))
-    stored = b"".join(p.read_bytes() for p in tmp_path.glob("mb.db*")).decode("latin-1")
-    assert "has been suspended" in stored
-    assert_no_key(stored)
 
 
 @pytest.mark.parametrize(
