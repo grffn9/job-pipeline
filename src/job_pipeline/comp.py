@@ -6,6 +6,7 @@ yes/no flag and bonus/commission/OTE amounts are never treated as base pay.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields, replace
@@ -101,7 +102,10 @@ _NON_BASE_ADJ = (
 _NON_BASE_NOUN = (
     r"(?:ote|on[- ]target|commissions?|bonus(?:es)?|stipends?|allowances?|relocation"
     r"|sign[- ]?on|signing|revenue|arr|aum|assets|funding|series|valuation|angels?|investors?"
-    r"|(?:equity|rsus?|stock)\s+(?:grants?|awards?|packages?))\b"
+    r"|(?:equity|rsus?|stock)\s+(?:grants?|awards?|packages?)"
+    # what odd hours add to the base: "$12 per hour shift differential"
+    r"|(?:(?:shift|day|evening|night|overnight|weekend|holiday|and|or)\s+)*"
+    r"(?:differentials?|premiums?))\b"
 )
 _NOT_AN_AMOUNT = r"(?!\s*(?::|of|is)?\s*[$£€\d])"
 _NON_BASE_AFTER_RE = re.compile(
@@ -115,8 +119,7 @@ _EQUITY_RE = re.compile(
     r"\bequity\b|\brsus?\b|restricted stock|stock options?|stock (?:awards?|grants?)", re.I
 )
 
-_MIN_ANNUAL = 20_000
-_MIN_HOURLY = 15
+_MIN_ANNUAL = 20_000  # full time, so $9.62 an hour
 _MAX_ANNUAL = 2_000_000
 
 
@@ -183,8 +186,6 @@ def _plausible(lo: float, hi: float, interval: str) -> bool:
     if hi < lo:
         return False
     per_year = _PER_YEAR[interval]
-    if interval == "hour" and lo < _MIN_HOURLY:
-        return False
     return _MIN_ANNUAL <= lo * per_year and hi * per_year <= _MAX_ANNUAL
 
 
@@ -241,8 +242,12 @@ def _label(text: str, start: int) -> str:
     return seg if placeish else ""
 
 
-def parse_pay(text: str) -> list[Pay]:
-    """Every base-pay range stated in text (single values become min == max)."""
+def parse_pay(text: str, *, typed: bool = False) -> list[Pay]:
+    """Every base-pay range stated in text (single values become min == max).
+
+    typed: the person wrote text as the pay itself, so any positive hourly amount counts; in a
+    posting one too low or too high to be a wage is some other amount.
+    """
     toks = _tokens(text)
     out: list[Pay] = []
 
@@ -252,7 +257,7 @@ def parse_pay(text: str) -> list[Pay]:
         if unit := _LEADING_UNIT_RE.match(text, floor):
             floor = unit.end()  # "$40/hr; salary: ..." - "/hr" belongs to $40
         ceil = min((t.start for t in toks[j + 1 :] if t.currency), default=len(text))
-        pay = _make(text, toks[i], toks[j] if j > i else None, floor, ceil)
+        pay = _make(text, toks[i], toks[j] if j > i else None, floor, ceil, typed)
         if pay and pay not in out:
             out.append(pay)
         return pay
@@ -272,7 +277,9 @@ def parse_pay(text: str) -> list[Pay]:
     return out
 
 
-def _make(text: str, first: _Tok, second: _Tok | None, floor: int, ceil: int) -> Pay | None:
+def _make(
+    text: str, first: _Tok, second: _Tok | None, floor: int, ceil: int, typed: bool
+) -> Pay | None:
     start, end = first.start, (second or first).end
     lo, hi = first.value, (second or first).value
     if "big" in (first.mult, second.mult if second else ""):
@@ -283,7 +290,10 @@ def _make(text: str, first: _Tok, second: _Tok | None, floor: int, ceil: int) ->
     if not currency or not _has_keyword(text, start, end) or not _is_base(text, start, end):
         return None
     interval = _interval(text, start, end, hi, floor, ceil)
-    if interval is None or not _plausible(lo, hi, interval):
+    if interval is None:
+        return None
+    any_wage = typed and interval == "hour" and 0 < lo <= hi and math.isfinite(hi)
+    if not any_wage and not _plausible(lo, hi, interval):
         return None
     return Pay(
         min=lo,

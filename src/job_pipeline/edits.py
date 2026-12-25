@@ -185,7 +185,7 @@ def _pay(key: str, f: Field, value: str) -> dict | None:
     if not value:
         return None
     # parse_pay wants a pay word before a bare range, as a posting has; the person means pay.
-    found = parse_pay(value) or parse_pay(f"pay {value}")
+    found = parse_pay(value, typed=True) or parse_pay(f"pay {value}", typed=True)
     if not found:
         raise EditError(f"Couldn't read a pay range from {value!r}: try $120,000–$150,000/year")
     pay = found[0].to_dict()
