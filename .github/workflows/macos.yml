@@ -1,0 +1,98 @@
+name: macOS
+
+# The whole suite on a Mac, which CI (ci.yml, on Linux) never runs on. Weekly and by hand, not on
+# each pull request, where it would add minutes; a pull request that changes this file runs it too.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/macos.yml]
+  push:
+    branches: [claude/55-macos-tests]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: macOS tests (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The same groups as ci.yml.
+          - group: web page server
+            paths: tests/test_ui.py
+          - group: web page scripts
+            paths: tests/test_app_js.py tests/test_onboarding.py tests/test_onboarding_js.py tests/test_account_js.py
+          - group: apply and commands
+            paths: tests/test_apply.py tests/test_apply_build.py tests/test_agent.py tests/test_cli.py
+          # Everything the groups above leave out, so a new test file always runs.
+          - group: everything else
+            libreoffice: true
+            paths: >-
+              tests
+              --ignore=tests/test_ui.py
+              --ignore=tests/test_app_js.py
+              --ignore=tests/test_onboarding.py
+              --ignore=tests/test_onboarding_js.py
+              --ignore=tests/test_account_js.py
+              --ignore=tests/test_apply.py
+              --ignore=tests/test_apply_build.py
+              --ignore=tests/test_agent.py
+              --ignore=tests/test_cli.py
+          - group: acceptance
+            paths: acceptance
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: uv sync --locked
+      - run: npm ci
+      # For tests/test_libreoffice.py, which is skipped without it.
+      - if: matrix.libreoffice
+        run: brew install --cask libreoffice
+      # The browser tests have a job of their own, below.
+      - run: uv run pytest -rs --durations=10 -m "not browser" ${{ matrix.paths }}
+
+  browser:
+    name: macOS browser tests (${{ matrix.browser }})
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, chromium]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - if: matrix.browser == 'chromium'
+        run: uv run playwright install chromium
+      - run: uv run pytest -v -m browser -rs --durations=10
+        env:
+          REQUIRE_BROWSER: "1" # fail, don't skip, if no browser starts
+
+  tty:
+    name: macOS tty paste test, 20 times
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: |
+          sw_vers
+          for i in $(seq 20); do
+            echo "run $i"
+            uv run pytest -q -rs "tests/test_manual.py::test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit"
+          done
