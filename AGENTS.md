@@ -83,8 +83,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   progress, the survey and company files, sources.yaml, backups, exports) and those reads go
   through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
   `file_lock.locked` holds a file's lock across processes (`.<name>.lock` beside it), from the
-  read to the write, for sources.yaml and companies.md (`boards.Finder` and the start-up merge)
-  and for companies.json (`CompanyBook._changing`, since a scan process writes it too), and
+  read to the write, for sources.yaml and companies.md (`boards.Finder`, the start-up merge
+  and a scan's tick, `companies.set_checked`) and for companies.json (`CompanyBook._changing`, since a scan process writes it too), and
   around each append to the AI usage ledger and its pruning (`ai_usage.Ledger._append`).
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps

@@ -287,7 +287,10 @@ def cmd_scan(args) -> int:
                 updated.extend(added.updated)
                 outcomes.done(c, len(res.matches), res.link_left_out())
                 if not args.no_tick:
-                    tick(Path(args.companies), c.name)
+                    try:
+                        tick(Path(args.companies), c.name)
+                    except OSError as e:  # e.g. locked: its jobs are saved, so keep scanning
+                        _print(f"warning: can't tick {c.name} in {args.companies}: {e}")
     finally:
         if db is not None:
             db.close()
