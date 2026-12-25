@@ -408,18 +408,46 @@ _SNAPSHOT = """() => {
     codes: all('input[autocomplete="one-time-code"]').length,
   };
 }"""
+# document.open(), and a write to a page that has loaded, take every listener off the document's
+# window but keep the window. This has them call relisten(document) to put those back, before
+# anything is written.
+_ON_REWRITE = """relisten => {
+  const { open, write } = Document.prototype;
+  Document.prototype.open = function (...args) {
+    const opened = open.apply(this, args);
+    relisten(this);
+    return opened;
+  };
+  for (const name of ['write', 'writeln']) {
+    const native = Document.prototype[name];
+    Document.prototype[name] = function (...args) {
+      // writing nothing opens a loaded document, so relisten is done before the page's scripts run
+      write.call(this);
+      relisten(this);
+      return native.apply(this, args);
+    };
+  }
+}"""
 # While job-pipeline fills, block every form submission (a yes/no button of type submit, an Enter
-# in a text box): the person submits, once they have the browser.
-_GUARD = """on => {
+# in a text box), on a page that rewrites itself too: the person submits, once they have the
+# browser.
+_GUARD = (
+    """on => {
   if (!window.__jobPipelineGuard) {
-    const guard = { on: true };
-    window.__jobPipelineGuard = guard;
-    window.addEventListener('submit', e => {
+    const stop = e => {
       if (guard.on) { e.preventDefault(); e.stopImmediatePropagation(); }
-    }, true);
+    };
+    const guard = { on: true, listen: () => window.addEventListener('submit', stop, true) };
+    window.__jobPipelineGuard = guard;
+    guard.listen();
+    // the document may be a frame's, whose window has no guard
+    ("""
+    + _ON_REWRITE
+    + """)(doc => { try { doc.defaultView.__jobPipelineGuard.listen(); } catch {} });
   }
   window.__jobPipelineGuard.on = on;
 }"""
+)
 # --agent-fill's block on submitting (Shared.no_submit), in every document of the browser from
 # before its own scripts run. A form's submit event is stopped before the page hears it, so a
 # script that sends from it doesn't either; form.submit() makes no such event, and nor does the
@@ -427,11 +455,11 @@ _GUARD = """on => {
 # events catch any other form a page posts. A page that sends from a script of its own, with no
 # form submitted, looks no different from one saving or uploading, so there it is the press on a
 # button that is stopped, when its name is plainly a final submit (FINAL). Every event of the
-# press is, as a page may act on any of them; docs/APPLY.md lists the names. document.open(), and a
-# write to a page that has loaded, take every listener off the document's window but keep the
-# window, so they put these back; the rest of the block outlives them.
+# press is, as a page may act on any of them; docs/APPLY.md lists the names. A page that rewrites
+# itself gets its window's listeners back (_ON_REWRITE); the rest of the block outlives that.
 _BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
-_NO_SUBMIT = r"""(_, on) => {
+_NO_SUBMIT = (
+    r"""(_, on) => {
   const key = Symbol.for('jobPipelineNoSubmit');
   if (window[key]) { window[key].on = on; return; }
   const state = { on };
@@ -495,22 +523,9 @@ _NO_SUBMIT = r"""(_, on) => {
   };
   state.listen();
   // the document may be a frame's, whose window has a block of its own
-  const relisten = doc => { try { doc.defaultView[key].listen(); } catch {} };
-  const { open, write } = Document.prototype;
-  Document.prototype.open = function (...args) {
-    const opened = open.apply(this, args);
-    relisten(this);
-    return opened;
-  };
-  for (const name of ['write', 'writeln']) {
-    const native = Document.prototype[name];
-    Document.prototype[name] = function (...args) {
-      // writing nothing opens a loaded document, so the block is back before the page's scripts run
-      write.call(this);
-      relisten(this);
-      return native.apply(this, args);
-    };
-  }
+  ("""
+    + _ON_REWRITE
+    + r""")(doc => { try { doc.defaultView[key].listen(); } catch {} });
   const attach = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (...args) {
     const root = attach.apply(this, args);
@@ -527,6 +542,7 @@ _NO_SUBMIT = r"""(_, on) => {
       if (state.on && e.formData && e.cancelable) { e.preventDefault(); tell(); }
     });
 }"""
+)
 _LISTEN_MS = 100
 _FRAME_MS = 5_000  # for one frame of an open page to take the block, or drop it
 _LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)

@@ -33,7 +33,7 @@ def from_answers(answers: Mapping[str, object], limit: int = LIMIT) -> str:
     if entries:
         used = sum(len(p) + 2 for p in parts) + len("Experiences:")
         room = limit - used - 2 * len(entries)
-        parts.append("\n\n".join(["Experiences:", *_shared(entries, room)]))
+        parts.append("\n\n".join(["Experiences:", *shared(entries, room)]))
     if extra := _text(answers.get("extra")):
         parts.append(f"Also: {extra}")
     return "\n\n".join(parts)[:limit].strip()
@@ -72,7 +72,7 @@ def _experience(item: object) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def _shared(texts: list[str], room: int) -> list[str]:
+def shared(texts: list[str], room: int) -> list[str]:
     """texts cut to fit room characters together: a short one stays whole, and what it doesn't
     need goes to the longer ones."""
     share = 0
