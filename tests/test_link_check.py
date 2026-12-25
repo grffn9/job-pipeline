@@ -29,7 +29,7 @@ class Site:
 
 
 @pytest.fixture
-def site(monkeypatch):
+def site(monkeypatch, localhost_is_public):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             served.asked.append(self.path)
@@ -47,7 +47,6 @@ def site(monkeypatch):
             pass
 
     monkeypatch.setattr(http.time, "sleep", lambda s: None)
-    monkeypatch.setattr(link_check, "is_public_url", lambda url: True)  # localhost isn't
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     served = Site(f"http://127.0.0.1:{server.server_port}")
     threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()

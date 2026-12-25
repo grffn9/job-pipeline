@@ -141,10 +141,68 @@ UNBLOCKED = {
     "named-return": (SCRIPTED % "Next", RETURN),
     "named-space": (SCRIPTED % "Yes", SPACE),
 }
+
+
+def rewritten(html, how="document.open(); document.write(html); document.close();", before=""):
+    """A page that loads, then writes html in its own place, which empties window of listeners."""
+    html = html.replace("</script>", "<\\/script>")
+    return (
+        f"{before}<script>onload = () => setTimeout(() => {{ const html = `{html}`; {how} }})"
+        "</script>"
+    )
+
+
+IN_FRAME = "const d = document.querySelector('iframe').contentDocument;"
+FRAME_WRITE = f"{IN_FRAME} d.open(); d.write(html); d.close();"
+NEW_FRAME = f"document.body.append(document.createElement('iframe')); {FRAME_WRITE}"
+BORROWED = f"{IN_FRAME} document.open.call(d); document.write.call(d, html); d.close();"
+SENDS_FIRST = (  # its own listener on window, which would hear the form before one added later
+    "<script>window.addEventListener('submit', e => { e.preventDefault(); "
+    f"{SEND}; }}, true);</script>"
+)
+REWRITTEN = {
+    "open-form": (rewritten(FORM), CLICK),
+    "open-enter": (rewritten(FORM), ENTER),
+    "open-script-submit": (rewritten(WAYS["script-submit"][0]), CLICK),
+    "open-press": (rewritten(SCRIPTED % "Submit"), CLICK),
+    "open-press-return": (rewritten(SCRIPTED % "Submit"), RETURN),
+    "open-press-form": (rewritten(FORM.replace("Continue", "Submit")), CLICK),
+    "open-twice": (
+        rewritten(
+            FORM,
+            "for (const h of ['', html]) { document.open(); document.write(h); document.close(); }",
+        ),
+        CLICK,
+    ),
+    "open-shadow": (rewritten(WAYS["shadow-in-html"][0]), CLICK),
+    "write-only": (
+        rewritten(SCRIPTED % "Submit", "document.write(html); document.close();"),
+        CLICK,
+    ),
+    "writeln-only": (rewritten(FORM, "document.writeln(html); document.close();"), CLICK),
+    "write-listener": (rewritten(SENDS_FIRST + FORM, "document.write(html);"), CLICK),
+    "write-trusted": (
+        rewritten(
+            FORM,
+            "const t = trustedTypes.createPolicy('p', { createHTML: s => s });"
+            " document.write(t.createHTML(html)); document.close();",
+            '<meta http-equiv="Content-Security-Policy"'
+            " content=\"require-trusted-types-for 'script'\">",
+        ),
+        CLICK,
+    ),
+    "open-frame-form": (rewritten(FORM, FRAME_WRITE, "<iframe></iframe>"), "frame #go"),
+    "open-frame-press": (
+        rewritten(SCRIPTED % "Submit", FRAME_WRITE, "<iframe></iframe>"),
+        "frame #go",
+    ),
+    "open-new-frame": (rewritten(SCRIPTED % "Submit", NEW_FRAME, "<p>Apply</p>"), "frame #go"),
+    "open-frame-borrowed": (rewritten(FORM, BORROWED, "<iframe></iframe>"), "frame #go"),
+}
 # A page heavy enough in frames to fill the pipe Playwright tells this process of them through,
 # which is read only while Shared.listen runs.
 MANY = {"many-frames": (FORM + '<iframe src="about:blank#1"></iframe>' * 300, CLICK)}
-PAGES = WAYS | SCRIPT_ONLY | UNBLOCKED | MANY
+PAGES = WAYS | SCRIPT_ONLY | UNBLOCKED | REWRITTEN | MANY
 
 ACT = """
 def act(page, what):
@@ -271,6 +329,25 @@ def test_a_final_submit_button_does_nothing_until_the_agents_run_ends(
     assert sorted(site.sent) == sorted(
         "press-framed" if way == "press-frame" else way for way in SCRIPT_ONLY
     )
+
+
+def test_a_page_rewritten_in_place_is_blocked_and_released_too(shared_browser, site, tmp_path):
+    with shared_browser.no_submit():
+        run_agent(shared_browser, site, REWRITTEN, tmp_path)
+    assert site.sent == []
+    assert shared_browser.blocked == len(REWRITTEN)  # each told of, once
+    person_submits(shared_browser, site, REWRITTEN)
+    assert sorted(site.sent) == sorted(REWRITTEN)
+
+
+def test_a_page_rewritten_between_agents_is_blocked_for_the_next(shared_browser, site):
+    with shared_browser.no_submit():
+        page = shared_browser.context.new_page()
+        page.goto(site.url("button"))
+    page.evaluate("html => { document.open(); document.write(html); document.close(); }", FORM)
+    with shared_browser.no_submit():
+        person_submits(shared_browser, site, ["button"])
+    assert (site.sent, shared_browser.blocked) == ([], 1)
 
 
 def test_a_page_of_many_frames_is_blocked_and_released_too(shared_browser, site, tmp_path):

@@ -162,6 +162,28 @@ def links_open(monkeypatch):
 
 
 @pytest.fixture
+def no_proxy(monkeypatch):
+    """The HTTP helpers without any proxy the developer's machine has."""
+    from job_pipeline import http
+
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    http._opener.cache_clear()
+    yield
+    http._opener.cache_clear()
+
+
+@pytest.fixture
+def localhost_is_public(monkeypatch, no_proxy):
+    """Let the HTTP helpers and the link check ask a test's own server on localhost, which
+    they refuse (addresses.py)."""
+    from job_pipeline import addresses
+
+    monkeypatch.setattr(addresses, "is_public_ip", lambda ip: ip == "127.0.0.1")
+    monkeypatch.setattr(addresses, "is_public_url", lambda url: True)
+    monkeypatch.setattr(link_check, "is_public_url", lambda url: True)
+
+
+@pytest.fixture
 def model_backends_on(monkeypatch):
     """Route through model-backends, as a server with Node and the package installed does.
     Skipped where Node or the package isn't installed (`npm ci`)."""
