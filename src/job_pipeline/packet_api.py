@@ -4,7 +4,8 @@ Each handler takes the signed-in account's own folder (``profiles/<key>/``) and 
 payload dict, and returns ``(status, body)``: an ``HTTPStatus`` and a JSON-safe dict.
 They read and write only inside that account's folder: its ``jobs.db``, ``applications/``,
 ``runs/previews/`` (cached PDFs, approval records, and exported zip archives), and its own
-background sources (``applicant.yaml``, ``onboarding/answers.json``, ``resume/``).
+background sources (``applicant.yaml``, the survey's answers and uploaded resume in
+``onboarding/``, ``resume/``), never what the person wants in a job (companies, priorities).
 
 AI-powered handlers (``generate_packet``, ``revise_packet``) take the user's BYO-AI caller
 (``ai(prompt, web=False, task=...) -> str``) and ``ai_configured() -> bool``. Without AI,
@@ -47,7 +48,9 @@ from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-from . import apply, onboarding, pages, prompts, redact
+import yaml
+
+from . import apply, from_survey, onboarding, pages, prompts, redact, survey_background
 from .db import DBError, JobDB, JobNotFound, NoDatabase
 from .llm import AI_SETUP_REQUIRED, NO_AI, AISetupRequired, LLMError, extract_json
 from .previews import ApprovalRequired, Previews, answer_sections
@@ -107,7 +110,8 @@ _DOCX_SECT = (
     '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>'
     '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>'
 )
-_BACKGROUND_CHARS = 8_000
+_BACKGROUND_CHARS = 8_000  # each of the experiences and the resume files
+_FACTS_CHARS = 2_000
 _POSTING_CHARS = 12_000
 _UPLOAD_CHARS = 30_000
 _QUESTION_CHARS = 600
@@ -382,43 +386,102 @@ def _person_name(folder: Path) -> str:
 
 
 def _read_background(folder: Path) -> str:
-    """Collect plain-text background exclusively from this user's profiles/<key>/ folder."""
-    parts: list[str] = []
-    app_path = folder / "applicant.yaml"
-    if app_path.is_file():
-        try:
-            parts.append(
-                f"[applicant.yaml]\n{app_path.read_text(encoding='utf-8', errors='replace')}"
-            )
-        except OSError:
-            pass
-    answers_path = folder / "onboarding" / "answers.json"
-    if answers_path.is_file():
-        try:
-            parts.append(
-                f"[onboarding/answers.json]\n"
-                f"{answers_path.read_text(encoding='utf-8', errors='replace')}"
-            )
-        except OSError:
-            pass
+    """Who the person is, for a prompt, only from this user's profiles/<key>/ folder: their
+    education, skills and experiences, then their resumes' text, then their contact details.
+    Each part has its own limit, so none crowds out another."""
+    try:
+        answers = onboarding.Onboarding(folder / "onboarding").answers()
+    except (onboarding.OnboardingError, OSError):
+        answers = {}
+    profile = _profile_values(folder / "applicant.yaml")
+    history = profile.get("work_history")
+    if not answers.get("experiences") and isinstance(history, list):
+        entries = [e if isinstance(e, Mapping) else {"title": str(e)} for e in history if e]
+        answers = {**answers, "experiences": entries}
+    parts = {
+        "Education, skills and experiences": survey_background.from_answers(
+            answers, _BACKGROUND_CHARS
+        ),
+        "Resume files (where they differ from the experiences above, follow the experiences)": (
+            _resume_texts(folder)
+        ),
+        "Contact details and other facts": _facts(answers, profile),
+    }
+    return "\n\n".join(f"[{label}]\n{text}" for label, text in parts.items() if text)
+
+
+def _profile_values(path: Path) -> dict[str, object]:
+    """What applicant.yaml states, by dotted key ("links.github"), read without
+    applicant.load's checks so one bad value doesn't lose the rest; {} when it can't be read."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    values: dict[str, object] = {}
+    for key, value in data.items() if isinstance(data, Mapping) else ():
+        if isinstance(value, Mapping):
+            values.update({f"{key}.{k}": v for k, v in value.items()})
+        else:
+            values[str(key)] = value
+    return {k: v for k, v in values.items() if v not in (None, "", [])}
+
+
+def _facts(answers: Mapping[str, object], profile: Mapping[str, object]) -> str:
+    """The contact details and other short facts as "key: value" lines: the survey's, with the
+    profile file's own values winning, then the skills and credentials only that file lists."""
+    values = {**from_survey.applicant_values(dict(answers)), **profile}
+    known = {
+        s.casefold()
+        for s in (*onboarding.skills_answered(dict(answers)), *onboarding.credentials(answers))
+    }
+    facts: list[str] = []
+    lists: list[str] = []
+    for key, value in values.items():
+        if key == "work_history":  # among the experiences
+            continue
+        if key in ("skills", "certifications", "licenses"):
+            items = value.split(",") if isinstance(value, str) else value
+            names = [str(i).strip() for i in items] if isinstance(items, list | tuple) else []
+            if text := ", ".join(n for n in names if n and n.casefold() not in known):
+                lists.append(f"{key}: {text}")
+        else:
+            text = ("yes" if value else "no") if isinstance(value, bool) else str(value).strip()
+            facts.append(f"{key}: {text}")
+    return "\n".join([*facts, *lists])[:_FACTS_CHARS].strip()
+
+
+def _resume_texts(folder: Path) -> str:
+    """The text of the survey's uploaded resume and of the files in resume/, sharing one limit;
+    a file that can't be read is left out."""
+    files: list[tuple[str, Path]] = []
+    try:
+        if uploaded := onboarding.Onboarding(folder / "onboarding").uploaded("resume"):
+            files.append((_shown_name(uploaded[1]), uploaded[0]))
+    except (onboarding.OnboardingError, OSError):
+        pass
     resume_dir = folder / "resume"
     if resume_dir.is_dir():
-        for path in sorted(resume_dir.rglob("*")):
-            if not path.is_file():
+        files += [
+            (path.name, path)
+            for path in sorted(resume_dir.rglob("*"))
+            if path.is_file() and path.suffix.lower() in (".docx", ".md", ".txt")
+        ]
+    texts: list[str] = []
+    for name, path in files:
+        ext = path.suffix.lower()
+        try:
+            if ext in (".md", ".txt"):
+                text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
+            elif ext in (".docx", ".pdf"):
+                text = _upload_text(ext, path.read_bytes(), name)
+            else:  # .doc, .odt and .rtf: no reader for them here
                 continue
-            suffix = path.suffix.lower()
-            try:
-                if suffix == ".docx":
-                    text = apply.docx_text(path)
-                elif suffix in (".md", ".txt"):
-                    text = path.read_text(encoding="utf-8-sig", errors="replace")
-                else:
-                    continue
-            except (OSError, ValueError):
-                continue
-            if text.strip():
-                parts.append(f"[{path.name}]\n{text.strip()}")
-    return "\n\n".join(parts)[:_BACKGROUND_CHARS]
+        except (OSError, _BadRequest):
+            continue
+        if text:
+            texts.append(f"{name}:\n{text}")
+    room = _BACKGROUND_CHARS - 2 * len(texts)
+    return "\n\n".join(t for t in survey_background.shared(texts, room) if t)
 
 
 def _write_docx(path: Path, text: str) -> None:
