@@ -592,8 +592,15 @@ class Router:
 
     def _decided(self, t: Task, prompt: str, ranked: list[BackendSpec]) -> list[BackendSpec]:
         """ranked with the decision model's pick moved first; unchanged if none answers."""
-        # a backend that can't search never goes ahead of one that can
-        shortlist = [b for b in ranked if not t.web or b.web == ranked[0].web][:SHORTLIST]
+        # a backend that can't search never goes ahead of one that can, nor another provider's
+        # ahead of the one the person switched to
+        first = ranked[0]
+        preferred = self._matches_provider(first)
+        shortlist = [
+            b
+            for b in ranked
+            if (not t.web or b.web == first.web) and self._matches_provider(b) == preferred
+        ][:SHORTLIST]
         if len(shortlist) < 2:
             return ranked
         request = None

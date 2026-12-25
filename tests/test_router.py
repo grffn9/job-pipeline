@@ -4,6 +4,7 @@ import math
 import sys
 import types
 import urllib.error
+from dataclasses import replace
 
 import pytest
 
@@ -541,6 +542,55 @@ def test_no_decision_without_a_key_or_with_one_candidate(keys, monkeypatch):
     r, script = decided([api("a", 9), api("b", 8)], decider)
     r.run("p", task="classify")
     assert decider.asked == [] and script.calls == [("a", False)]
+
+
+def switched(backends, decider, script=None):
+    """A router whose person switched to Anthropic, other providers still connected."""
+    r, script = decided(backends, decider, script=script)
+    r.adapters["anthropic"] = script
+    r.preferred_provider = "anthropic"
+    return r, script
+
+
+def claude_api(bid, skill, **kw):
+    return replace(api(bid, skill, account="claude-api", **kw), adapter="anthropic")
+
+
+def test_the_decision_model_chooses_only_among_the_provider_switched_to(keys):
+    decider = Decider("claude-small")
+    backends = [api("other", 10), claude_api("claude-big", 8), claude_api("claude-small", 6)]
+    r, script = switched(backends, decider)
+    r.run("p", task="classify")
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["claude-big", "claude-small"]
+    assert script.calls == [("claude-small", False)]
+
+
+def test_a_decision_model_naming_another_provider_is_not_followed(keys):
+    backends = [api("other", 10), claude_api("claude-big", 8), claude_api("claude-small", 6)]
+    r, script = switched(backends, Decider("other"))
+    r.run("p", task="classify")
+    assert script.calls == [("claude-big", False)] and r.decisions == {}
+
+
+def test_the_only_model_of_the_provider_switched_to_runs_without_a_decision(keys):
+    decider = Decider("other")
+    r, script = switched([api("other", 10), claude_api("claude", 6)], decider)
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("claude", False)]
+
+
+def test_other_providers_are_the_fallback_when_the_one_switched_to_fails_or_is_paused(keys):
+    decider = Decider("claude-small", "cheap")
+    script = Script(**{"claude-small": llm.LLMError("down"), "claude-big": LimitError("429")})
+    backends = [api("best", 10), api("cheap", 9), claude_api("claude-big", 8),
+                claude_api("claude-small", 6)]  # fmt: skip
+    r, _ = switched(backends, decider, script)
+    r.run("p", task="classify")
+    assert [c[0] for c in script.calls] == ["claude-small", "claude-big", "best"]
+    script.calls.clear()
+    r.run("p", task="classify")  # its account is paused now, so the others are chosen among
+    assert list(decider.asked[1][2]["backend"]["criteria"]) == ["best", "cheap"]
+    assert script.calls == [("cheap", False)]
 
 
 def test_a_long_prompt_reaches_the_decision_model_as_an_excerpt():
