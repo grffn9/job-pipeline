@@ -1,10 +1,14 @@
 """The usage ledger's record of ui runs, and the per-account report `job-pipeline usage` prints."""
 
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
-from job_pipeline import ai_usage, cli, ui
+from job_pipeline import ai_usage, cli, file_lock, file_retry, ui
 
 DAY = 86400
 
@@ -187,3 +191,143 @@ def test_frees_is_when_the_oldest_spends_over_a_cap_leave_its_window(ledger):
         cap.seconds
     )  # every spend has to go
     assert book.frees("claude-api", ai_usage.Limit("month", 20)) is None  # under it already
+
+
+# --- the ui server and the runs it starts share one file ---
+
+SPENDS = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from job_pipeline import ai_usage, file_lock
+file_lock.WAIT = 60.0
+ai_usage.PRUNE_BYTES = 1
+ledger = ai_usage.Ledger(Path(sys.argv[2]))
+print("ready", flush=True)
+sys.stdin.readline()
+for i in range(int(sys.argv[3])):
+    ledger.spend("child", f"call {i}", 1)
+    time.sleep(0.002)
+"""
+
+
+def refuse(*args, **kwargs):
+    raise PermissionError(13, "Access is denied")
+
+
+def test_two_processes_appending_and_pruning_at_once_lose_no_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_lock, "WAIT", 60.0)  # a loaded machine is slow, not stuck
+    monkeypatch.setattr(ai_usage, "PRUNE_BYTES", 1)  # every append prunes
+    times = 60
+    src = Path(ai_usage.__file__).resolve().parent.parent
+    ledger = ai_usage.Ledger(tmp_path / "ai-usage.jsonl")
+    child = subprocess.Popen(
+        [sys.executable, "-c", SPENDS, str(src), str(ledger.path), str(times)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        child.stdin.write("go\n")
+        child.stdin.flush()
+        for i in range(times):
+            ledger.spend("parent", f"call {i}", 1)
+            time.sleep(0.002)
+        assert child.wait(120) == 0
+    finally:
+        child.kill()
+        child.wait()
+        child.stdin.close()
+        child.stdout.close()
+    kept = [(e["account"], e["backend"]) for e in ledger.entries()]
+    calls = [f"call {i}" for i in range(times)]
+    assert [b for a, b in kept if a == "parent"] == calls
+    assert [b for a, b in kept if a == "child"] == calls
+
+
+def test_every_append_waits_for_the_files_lock_and_a_read_does_not(ledger, monkeypatch):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    book, _ = ledger
+    book.spend("a", "x", 1)
+    before = book.path.read_bytes()
+    with file_lock.locked(book.path):
+        for append in (
+            lambda: book.spend("a", "x", 2),
+            lambda: book.pause("a", 60, "limit"),
+            lambda: book.run("a@example.com", "apply", "start"),
+        ):
+            with pytest.raises(TimeoutError):
+                append()
+        assert book.spent("a", 60) == 1
+        assert ai_usage.Ledger(book.path, book.clock).spent("a", 60) == 1
+    assert book.path.read_bytes() == before
+    book.spend("a", "x", 2)  # it let go of the lock
+    assert book.spent("a", 60) == 3
+
+
+def test_a_refused_read_while_pruning_leaves_the_file_as_it_is(ledger, monkeypatch, caplog):
+    monkeypatch.setattr(file_retry, "WAIT", 0)
+    book, _ = ledger
+    book.spend("a", "x", 1)
+    monkeypatch.setattr(ai_usage, "PRUNE_BYTES", 1)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", refuse)
+        book.spend("a", "x", 2)  # kept, though the prune after it couldn't read the file
+    assert "couldn't prune" in caplog.text
+    assert book.spent("a", 60) == 3
+
+
+def test_a_refused_replace_while_pruning_loses_nothing(ledger, monkeypatch, caplog):
+    monkeypatch.setattr(file_retry, "WAIT", 0)
+    book, _ = ledger
+    monkeypatch.setattr(ai_usage, "PRUNE_BYTES", 1)
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", refuse)
+        book.spend("a", "x", 1)
+    assert "couldn't prune" in caplog.text
+    assert book.spent("a", 60) == 1
+    assert {p.name for p in book.path.parent.iterdir()} == {
+        book.path.name,
+        file_lock.lock_path(book.path).name,
+    }  # no temp file left
+
+
+def test_a_brief_refusal_is_waited_out(ledger, monkeypatch, caplog):
+    book, clock = ledger
+    book.spend("a", "old", 1)
+    clock.now += ai_usage.KEEP_SECONDS + 10
+    monkeypatch.setattr(ai_usage, "PRUNE_BYTES", 1)
+    refusals = {"open": 1, "read_text": 1, "replace": 1}
+
+    def once(name, real):
+        def step(*args, **kwargs):
+            if refusals[name]:
+                refusals[name] -= 1
+                refuse()
+            return real(*args, **kwargs)
+
+        return step
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", once("open", Path.open))
+        m.setattr(Path, "read_text", once("read_text", Path.read_text))
+        m.setattr(os, "replace", once("replace", os.replace))
+        book.spend("a", "new", 2)
+    assert set(refusals.values()) == {0} and caplog.text == ""
+    assert [e["backend"] for e in book.entries()] == ["new"]
+
+
+def test_a_refused_read_keeps_what_was_last_read(ledger, monkeypatch, caplog):
+    monkeypatch.setattr(file_retry, "WAIT", 0)
+    book, _ = ledger
+    book.spend("a", "x", 1)
+    assert book.spent("a", 60) == 1
+    book.spend("a", "x", 2)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", refuse)
+        assert book.spent("a", 60) == 1  # not nothing, which would lift every cap and pause
+    assert "couldn't read" in caplog.text
+    assert book.spent("a", 60) == 3
+    book.path.unlink()
+    assert book.entries() == []

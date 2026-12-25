@@ -5,17 +5,25 @@ One JSON line per event in the ledger file: a call's spend (account, backend, US
 (an account or one model, until when, and why), or the start or end of an apply or scan run
 the ui started (its signed-in account, jobs and exit code). Never a prompt or a reply. The ui
 and the scans it starts append to the same file, so a limit one of them hits pauses the
-account for all of them, and a budget counts every run's spend. Without a file it lives in
-memory.
+account for all of them, and a budget counts every run's spend. Each append, with the pruning
+it may lead to, holds the file's lock across those processes (file_lock); a read needs none,
+since the file only grows or is replaced whole. Without a file it lives in memory.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import os
+import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .file_lock import locked
+from .file_retry import retrying
 
 WINDOWS = {"hour": 3600, "day": 86400, "week": 7 * 86400, "month": 30 * 86400}  # rolling
 DEFAULT_PAUSE = 3600  # seconds an account rests after a limit that gives no reset time
@@ -95,28 +103,32 @@ class Ledger:
     # --- reading
 
     def entries(self) -> list[dict]:
+        """Every entry, oldest first. A file that can't be read gives what was last read from
+        it, so its caps and pauses still hold; that is for reading only, never to write back."""
         if self.path is None:
             return list(self._memory)
         try:
-            stat = self.path.stat()
-        except OSError:
+            stat = retrying(self.path.stat)
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            if self._cache[0] != stamp:
+                self._cache = (stamp, self._read())
+        except FileNotFoundError:
             return []
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        if self._cache[0] == stamp:
-            return self._cache[1]
+        except OSError as e:
+            logging.getLogger(__name__).warning("couldn't read the AI usage ledger: %s", e)
+        return self._cache[1]
+
+    def _read(self) -> list[dict]:
+        """The entries in the file as it is now; OSError when it can't be read."""
+        text = retrying(lambda: self.path.read_text(encoding="utf-8", errors="replace"))
         entries = []
-        try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return []
-        for line in lines:
+        for line in text.splitlines():
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue  # a line cut short by a crash
             if isinstance(entry, dict):
                 entries.append(entry)
-        self._cache = (stamp, entries)
         return entries
 
     def spent(self, account: str, window_seconds: float) -> float:
@@ -196,34 +208,48 @@ class Ledger:
     # --- writing
 
     def _append(self, entry: dict) -> None:
-        with self._lock:
-            if self.path is None:
+        """Add entry to the file; OSError when it can't be written, or another process keeps the
+        file's lock (TimeoutError, file_lock.WAIT). Neither lock is reentrant."""
+        if self.path is None:
+            with self._lock:
                 self._memory.append(entry)
-                return
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            line = json.dumps(entry, separators=(",", ":")) + "\n"
-            with self.path.open("ab") as f:
-                if f.tell() and not self._ends_with_newline():  # a line a crash cut short
-                    line = "\n" + line
+            return
+        line = json.dumps(entry, separators=(",", ":")) + "\n"
+        with self._lock, locked(self.path):
+            with retrying(lambda: self.path.open("a+b")) as f:  # writes always go at the end
+                if f.seek(0, os.SEEK_END):
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":  # a line a crash cut short
+                        line = "\n" + line
                 f.write(line.encode("utf-8"))
-            if self.path.stat().st_size > PRUNE_BYTES:
-                self._prune()
-
-    def _ends_with_newline(self) -> bool:
-        with self.path.open("rb") as f:
-            f.seek(-1, 2)
-            return f.read(1) == b"\n"
+                f.flush()
+                size = f.tell()
+            if size > PRUNE_BYTES:
+                try:
+                    self._prune()
+                except OSError as e:  # entry is kept; a later append prunes
+                    logging.getLogger(__name__).warning("couldn't prune the AI usage ledger: %s", e)
 
     def _prune(self) -> None:
+        """Replace the file with its entries still needed, holding its lock; OSError, with the
+        file left as it was, when it can't be read or replaced."""
         now = self.clock()
         kept = [
             e
-            for e in self.entries()
+            for e in self._read()
             if e.get("t", 0) >= now - KEEP_SECONDS or float(e.get("until") or 0) > now
         ]
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text("".join(json.dumps(e) + "\n" for e in kept), encoding="utf-8")
-        tmp.replace(self.path)
+        fd, tmp = tempfile.mkstemp(
+            dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write("".join(json.dumps(e) + "\n" for e in kept).encode("utf-8"))
+            shutil.copymode(self.path, tmp)  # mkstemp makes it owner-only (0600)
+            retrying(lambda: os.replace(tmp, self.path))
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def spend(self, account: str, backend: str, usd: float) -> None:
         if usd > 0:
