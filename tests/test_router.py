@@ -544,11 +544,13 @@ def test_no_decision_without_a_key_or_with_one_candidate(keys, monkeypatch):
     assert decider.asked == [] and script.calls == [("a", False)]
 
 
-def switched(backends, decider, script=None):
-    """A router whose person switched to Anthropic, other providers still connected."""
-    r, script = decided(backends, decider, script=script)
+def switched(backends, decider, provider="openrouter", script=None):
+    """A router whose person switched to provider, others still connected; the decision model is
+    OpenRouter's, as in the bundled list."""
+    jev = replace(JEV, account="openrouter")
+    r, script = decided(backends, decider, deciders=(jev,), script=script)
     r.adapters["anthropic"] = script
-    r.preferred_provider = "anthropic"
+    r.preferred_provider = provider
     return r, script
 
 
@@ -556,41 +558,95 @@ def claude_api(bid, skill, **kw):
     return replace(api(bid, skill, account="claude-api", **kw), adapter="anthropic")
 
 
-def test_the_decision_model_chooses_only_among_the_provider_switched_to(keys):
+def openrouter_api(bid, skill, **kw):
+    return api(bid, skill, account="openrouter", **kw)
+
+
+def test_no_decision_is_bought_on_openrouter_after_switching_to_another_provider(keys):
     decider = Decider("claude-small")
-    backends = [api("other", 10), claude_api("claude-big", 8), claude_api("claude-small", 6)]
+    backends = [openrouter_api("other", 10), claude_api("claude-big", 8),
+                claude_api("claude-small", 6)]  # fmt: skip
+    r, script = switched(backends, decider, "anthropic")
+    r.run("p", task="classify")
+    assert decider.asked == [] and "jev" not in r.calls and r.decisions == {}
+    assert script.calls == [("claude-big", False)]  # the best score of the one switched to
+
+
+def test_nor_when_the_provider_switched_to_cant_take_the_task(keys):
+    decider = Decider("cheap")
+    r, script = switched([openrouter_api("best", 9), api("cheap", 8)], decider, "anthropic")
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("best", False)]
+
+
+@pytest.mark.parametrize(
+    "provider, asks", [("anthropic", False), ("openrouter", True), (None, True)]
+)
+def test_the_bundled_decision_models_follow_the_provider_an_account_chose(provider, asks):
+    own = {"ANTHROPIC_API_KEY": "sk-ant-own", "OPENROUTER_API_KEY": "sk-or-own"}
+    r = Router.load(own=own, own_provider=provider)
+    script = Script()
+    r.adapters = dict.fromkeys(ai_adapters.ADAPTERS, script)
+    first = r.ranked("classify")[0].id
+    decider = Decider(first)
+    r.decide = {"decisions": decider}
+    r.run("p", task="classify")
+    assert [a[0] for a in decider.asked] == (["decide-jev"] if asks else [])
+    assert script.calls == [(first, False)]
+
+
+def test_without_a_switch_the_decision_model_chooses_among_every_provider(keys):
+    decider = Decider("claude")
+    backends = [openrouter_api("best", 9), claude_api("claude", 8)]
+    r, script = switched(backends, decider, None)
+    r.run("p", task="classify")
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["best", "claude"]
+    assert script.calls == [("claude", False)] and r.decisions == {"classify": 1}
+
+
+def test_the_decision_model_chooses_only_among_openrouters_after_switching_to_it(keys):
+    decider = Decider("or-small")
+    backends = [claude_api("claude", 10), openrouter_api("or-big", 8),
+                openrouter_api("or-small", 6)]  # fmt: skip
     r, script = switched(backends, decider)
     r.run("p", task="classify")
-    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["claude-big", "claude-small"]
-    assert script.calls == [("claude-small", False)]
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["or-big", "or-small"]
+    assert script.calls == [("or-small", False)]
 
 
 def test_a_decision_model_naming_another_provider_is_not_followed(keys):
-    backends = [api("other", 10), claude_api("claude-big", 8), claude_api("claude-small", 6)]
-    r, script = switched(backends, Decider("other"))
+    backends = [claude_api("claude", 10), openrouter_api("or-big", 8),
+                openrouter_api("or-small", 6)]  # fmt: skip
+    r, script = switched(backends, Decider("claude"))
     r.run("p", task="classify")
-    assert script.calls == [("claude-big", False)] and r.decisions == {}
+    assert script.calls == [("or-big", False)] and r.decisions == {}
 
 
 def test_the_only_model_of_the_provider_switched_to_runs_without_a_decision(keys):
-    decider = Decider("other")
-    r, script = switched([api("other", 10), claude_api("claude", 6)], decider)
+    decider = Decider("claude")
+    r, script = switched([claude_api("claude", 10), openrouter_api("or", 6)], decider)
     r.run("p", task="classify")
-    assert decider.asked == [] and script.calls == [("claude", False)]
+    assert decider.asked == [] and script.calls == [("or", False)]
+
+
+def test_other_providers_are_chosen_among_when_openrouter_cant_take_the_task(keys):
+    decider = Decider("cheap")
+    r, script = switched([claude_api("best", 10), api("cheap", 9)], decider)
+    r.run("p", task="classify")
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["best", "cheap"]
+    assert script.calls == [("cheap", False)]
 
 
 def test_other_providers_are_the_fallback_when_the_one_switched_to_fails_or_is_paused(keys):
-    decider = Decider("claude-small", "cheap")
-    script = Script(**{"claude-small": llm.LLMError("down"), "claude-big": LimitError("429")})
+    script = Script(**{"claude-big": llm.LLMError("down"), "claude-small": LimitError("429")})
     backends = [api("best", 10), api("cheap", 9), claude_api("claude-big", 8),
                 claude_api("claude-small", 6)]  # fmt: skip
-    r, _ = switched(backends, decider, script)
+    r, _ = switched(backends, Decider(), "anthropic", script)
     r.run("p", task="classify")
-    assert [c[0] for c in script.calls] == ["claude-small", "claude-big", "best"]
+    assert [c[0] for c in script.calls] == ["claude-big", "claude-small", "best"]
     script.calls.clear()
-    r.run("p", task="classify")  # its account is paused now, so the others are chosen among
-    assert list(decider.asked[1][2]["backend"]["criteria"]) == ["best", "cheap"]
-    assert script.calls == [("cheap", False)]
+    r.run("p", task="classify")  # its account is paused now
+    assert script.calls == [("best", False)]
 
 
 def test_a_long_prompt_reaches_the_decision_model_as_an_excerpt():

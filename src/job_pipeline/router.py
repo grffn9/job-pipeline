@@ -4,8 +4,9 @@ ai_models.yaml lists the backends (CLIs and APIs) with 0-10 skills per task. For
 router drops the backends that can't take it (CLI missing, key unset, no web search when the
 task needs it, not sandboxed for pasted text) and scores the rest on skill, price and bias.
 A decision model (TypeSafe Jev on OpenRouter's Decisions API, by default) then picks one from
-the top of that list; if no decision model answers, the top score runs. A failure moves the
-task to the next. An account that hits a rate or usage limit is paused (until the provider's
+the top of that list; if no decision model answers, the top score runs. An account
+that switched to a provider other than the decision model's gets the top score too. A failure
+moves the task to the next. An account that hits a rate or usage limit is paused (until the provider's
 reset time, else an hour; a limit hit while searching pauses only its web calls), and one over
 a budget you set is skipped, both recorded in the shared ai_usage ledger. `--llm auto` and the
 ui use it; an explicit `--llm copilot,claude` still runs llm.Chain.
@@ -616,6 +617,10 @@ class Router:
             return ranked
         request = None
         for d in self.deciders:
+            # nor is a decision bought from a provider the person switched away from (#230);
+            # drop this check to let the decision model run whenever its key is connected
+            if self.preferred_provider and not self._matches_provider(d):
+                continue
             if d.id in self._missing or d.missing() or self.blocked(d):
                 continue
             request = request or self.decision_request(t, prompt, shortlist)

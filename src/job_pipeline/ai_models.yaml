@@ -14,7 +14,8 @@ router:
   # Decision models that pick a backend from the top 8 scores, tried in order. They need
   # OPENROUTER_API_KEY; with none answering, the top score runs. They read the task, its size
   # and an excerpt of its prompt (never a pasted posting), on OpenRouter providers that don't
-  # keep data. Leave the list empty to route on scores alone.
+  # keep data. They don't run for an account that switched to a provider other than OpenRouter.
+  # Leave the list empty to route on scores alone.
   decisionBackends: [decide-jev, decide-microsoft]
 
 # The AI tasks. web: the task searches the web, so only models with web search can take it.
