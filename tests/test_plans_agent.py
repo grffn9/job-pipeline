@@ -241,6 +241,47 @@ def test_a_link_a_script_leaves_is_deleted(unboxed, packet, tmp_path):
     assert not os.path.lexists(packet / "notes.md")
 
 
+@pytest.fixture
+def unlistable(packet, monkeypatch):
+    """A folder in the packet that can't be listed, on any OS and as any user, until
+    `blocked` is emptied."""
+    (packet / "a_shut").mkdir()
+    blocked, scandir = {"a_shut"}, os.scandir
+
+    def scan(path="."):
+        if os.path.basename(os.fspath(path)) in blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    return blocked
+
+
+def test_a_folder_that_cant_be_listed_fails_the_script(unboxed, packet, unlistable):
+    tools = plans_agent.Tools(packet)
+    tools.do(action("write", "s.py", "print('made')"))
+    with pytest.raises(plans_agent.Refused, match="a_shut"):
+        tools.do(action("python", "s.py"))
+    unlistable.clear()
+    assert tools.do(action("python", "s.py")).strip() == "made"
+
+
+def test_links_beside_a_folder_that_cant_be_listed_are_still_deleted(
+    packet, tmp_path, unlistable, make_link
+):
+    (packet / "b_open").mkdir()
+    link = make_link(packet / "b_open" / "notes.md", tmp_path / "secret.txt")
+    with pytest.raises(plans_agent.Refused, match="a_shut"):
+        plans_agent.Tools(packet)._drop_links()
+    assert not os.path.lexists(link)
+
+
+def test_a_run_cant_finish_with_a_folder_that_cant_be_listed(service, unboxed, packet, unlistable):
+    service.answers = [turn(reply="Done.")]
+    res = run(packet)
+    assert res.returncode == 1 and "a_shut" in res.err and str(packet) not in res.err
+
+
 # --- where it runs ---
 
 
