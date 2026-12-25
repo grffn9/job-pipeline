@@ -19,17 +19,12 @@ import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
-from pathlib import Path
 
 from . import http, model_backends, redact  # noqa: F401  (verifies TLS with the OS trust store)
 from .llm import Backend, LLMError
 
-# Set by router.Router.run around each call: where model-backends keeps its usage ledger
-# (token counts and cost, never prompts), and the account whose own AI the call runs on (its
+# Set by router.Router.run around each call: the account whose own AI the call runs on (its
 # `forUser` UserAi; None for the server's own AI).
-LEDGER_PATH: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
-    "job_pipeline_mb_ledger", default=None
-)
 RUN_USER: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "job_pipeline_mb_user", default=None
 )
@@ -159,7 +154,8 @@ def _mb_run(
     """Execute one backend call through `model-backends`, mapping errors to LLMError/LimitError.
     On an account's own AI (RUN_USER) the backend is bound to that account by `forUser`, which
     gives it only the account's own key or CLI sign-in and refuses it when they don't open it,
-    so nothing falls back to the server's keys or CLI logins."""
+    so nothing falls back to the server's keys or CLI logins. model-backends gets no usage ledger
+    of its own: it would pause the whole account for a limit the router pauses only searches for."""
     mb_backend = model_backends.backend_to_mb(spec, web=web)
     if key:
         mb_backend["apiKey"] = key
@@ -178,7 +174,6 @@ def _mb_run(
             effort=getattr(spec, "effort", "") or "",
             max_output_tokens=max_tokens,
             user=RUN_USER.get(),
-            ledger_path=LEDGER_PATH.get(),
             timeout=TIMEOUT,
         )
     except model_backends.ModelBackendsError as e:

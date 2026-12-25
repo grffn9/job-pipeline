@@ -258,9 +258,11 @@ class Ledger:
 
     def pause(self, key: str, seconds: float | None, reason: str) -> float:
         """Pause an account (or "account/model") for seconds, or an hour if the provider gave
-        no reset time. Returns when it ends."""
-        seconds = DEFAULT_PAUSE if not seconds or seconds <= 0 else min(seconds, MAX_PAUSE)
-        until = self.clock() + seconds
+        no reset time (None). A limit that has already reset (0 or less) pauses nothing and
+        leaves any pause still running. Returns when it ends."""
+        if seconds is not None and seconds <= 0:
+            return self.clock()
+        until = self.clock() + min(DEFAULT_PAUSE if seconds is None else seconds, MAX_PAUSE)
         self._append({"t": self.clock(), "kind": "pause", "key": key, "until": until,
                       "reason": reason[:200]})  # fmt: skip
         return until
