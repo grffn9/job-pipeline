@@ -7867,6 +7867,117 @@ def test_a_table_reload_saves_nothing_and_keeps_what_is_being_typed(site, browse
     assert page.is_hidden("#banner")
 
 
+FOCUSED = """() => {
+  const e = document.activeElement;
+  return [e.tagName.toLowerCase(), e.closest("[data-id]")?.dataset.id || "", e.textContent];
+}"""
+
+
+def holds_focus(page, selector: str) -> bool:
+    return page.evaluate("s => document.activeElement === document.querySelector(s)", selector)
+
+
+def test_enter_on_a_job_link_follows_it_and_never_edits_the_selected_cell(site, browser):
+    page = jobs_page(site, browser)
+    # A followed link is recorded, not opened: nothing is asked of the posting's site.
+    page.evaluate(
+        "() => { window.followed = []; document.addEventListener('click', e => {"
+        " const a = e.target.closest('a'); if (a) { e.preventDefault(); followed.push(a.href); }"
+        " }); }"
+    )
+    row = f"#grid tr[data-id='{site.ids.ml}']"
+    page.click(f"{row} td.c-notes")
+    link = f"{row} td.c-title a"
+    page.focus(link)
+    page.keyboard.press("Enter")
+    assert page.evaluate("() => followed") == [page.get_attribute(link, "href")]
+    assert page.locator("#grid .cell-edit").count() == 0
+
+
+def test_an_arrow_key_on_a_job_link_moves_on_so_enter_edits_the_cell_reached(site, browser):
+    page = jobs_page(site, browser)
+    row = f"#grid tr[data-id='{site.ids.ml}']"
+    page.click(f"{row} td.c-interview")
+    page.focus(f"{row} td.c-title a")
+    page.keyboard.press("ArrowRight")
+    assert page.inner_text("#cell-ref") == f"#{site.ids.ml} Notes"
+    assert holds_focus(page, "#grid-wrap")
+    page.keyboard.press("Enter")
+    assert holds_focus(page, f"{row} td.c-notes input.cell-edit")
+
+
+def test_sorting_from_the_keyboard_keeps_the_focus_on_the_sort_button(site, browser):
+    page = jobs_page(site, browser)
+    button = "#grid th[data-key='title'] button.sort"
+    page.focus(button)
+    for order in ("ascending", "descending", "none"):  # each press redraws the table
+        page.keyboard.press("Enter")
+        assert page.get_attribute("#grid th[data-key='title']", "aria-sort") == order
+        assert holds_focus(page, button)
+
+
+def test_filtering_from_the_keyboard_keeps_the_focus_on_the_chip(site, browser):
+    page = jobs_page(site, browser)
+    page.focus("#status-chips button:text-is('ready 2')")
+    for pressed in ("true", "false"):
+        page.keyboard.press("Space")
+        assert page.evaluate(FOCUSED) == ["button", "", "ready 2"]
+        assert page.evaluate("() => document.activeElement.ariaPressed") == pressed
+    page.focus("#status-chips button:text-is('All 6')")
+    page.keyboard.press("Space")
+    assert page.evaluate(FOCUSED) == ["button", "", "All 6"]
+
+
+@pytest.mark.parametrize(
+    "control",
+    ["td.c-title a", "input[type=checkbox]", "select.status-picker", "button.remove-job"],
+)
+def test_a_table_reload_keeps_the_focus_on_a_rows_control(site, browser, control):
+    page = jobs_page(site, browser)
+    selector = f"#grid tr[data-id='{site.ids.ml}'] {control}"
+    page.focus(selector)
+    reload_jobs(page)
+    assert holds_focus(page, selector)
+
+
+def test_a_reload_that_drops_the_focused_row_leaves_the_focus_on_the_table(site, browser):
+    page = jobs_page(site, browser)
+    page.focus(f"#grid tr[data-id='{site.ids.ml}'] td.c-title a")
+    with JobDB(site.db_path) as db, db.write():
+        db.conn.execute("DELETE FROM jobs WHERE id = ?", (site.ids.ml,))
+    reload_jobs(page)
+    page.wait_for_selector(f"#grid tr[data-id='{site.ids.ml}']", state="detached")
+    assert holds_focus(page, "#grid-wrap")
+
+
+def test_a_reload_never_takes_the_focus_from_outside_the_table(site, browser):
+    page = jobs_page(site, browser)
+    page.focus("#search")
+    reload_jobs(page)
+    assert holds_focus(page, "#search")
+
+
+def test_a_table_reload_keeps_the_focus_in_a_dropdown_editor(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-category"
+    page.dblclick(cell)
+    assert holds_focus(page, f"{cell} select")
+    reload_jobs(page)
+    assert holds_focus(page, f"{cell} select")
+    page.click("#cell-value")  # clicking elsewhere still closes it
+    page.wait_for_selector(f"{cell}:not(:has(select))")
+
+
+def test_a_table_reload_keeps_the_focus_in_a_checklist_editor(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-materials"
+    page.dblclick(cell)
+    page.focus(f"{cell} button.save")  # not the first control, which it opens on
+    reload_jobs(page)
+    assert holds_focus(page, f"{cell} button.save")
+    assert page.locator(f"{cell} .multi-edit").count() == 1
+
+
 def test_a_reload_that_drops_the_job_being_edited_closes_its_editor(site, browser):
     page = jobs_page(site, browser)
     page.dblclick(f"#grid tr[data-id='{site.ids.ml}'] td.c-notes")

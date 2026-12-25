@@ -591,6 +591,7 @@ function renderGrid() {
     rowDrag.redraw = true; // a reload mid-drag would take away the row being dragged: wait
     return;
   }
+  const focusBack = keepFocus(); // before state.shown changes: it says which column a cell is in
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
   const cols = state.shown;
@@ -627,6 +628,42 @@ function renderGrid() {
   renderFilteredToggle();
   renderStatus();
   showCell();
+  focusBack();
+}
+
+// A redraw replaces the header, the rows and the status chips. Returns what puts the focus back
+// after it: on the control drawn in place of the one that had it, else (its row is gone, or an
+// editor closed) on the table, where the arrow keys work. It does nothing when the focus was
+// elsewhere.
+function keepFocus() {
+  const control = document.activeElement;
+  const grid = $("#grid");
+  const chips = $("#status-chips");
+  let find;
+  if (control && chips.contains(control)) {
+    const status = control.getAttribute("data-status"); // null: All
+    find = () => [...chips.children].find((c) => c.getAttribute("data-status") === status) || chips.children[0];
+  } else if (control && grid.contains(control)) {
+    const cell = cellAt(control);
+    const id = control.closest("tr[data-id]")?.getAttribute("data-id");
+    const key = control.closest("th[data-key]")?.getAttribute("data-key");
+    find = () => {
+      if (grid.contains(control)) return control; // in the open editor, put back as it was
+      // A cell holds one control, whose class may change (a status picker's names its status).
+      if (cell) return cellElement(cell)?.querySelector(control.tagName);
+      const within = id ? `tbody tr[data-id="${id}"]` : key ? `th[data-key="${key}"]` : "thead";
+      return [...(grid.querySelector(within)?.querySelectorAll(control.tagName) || [])].find(
+        (c) => c.className === control.className,
+      );
+    };
+  } else {
+    return () => {};
+  }
+  return () => {
+    const next = find();
+    if (next) next.focus({ preventScroll: true });
+    if (!next || document.activeElement !== next) $("#grid-wrap").focus({ preventScroll: true });
+  };
 }
 
 // Jobs your prefs rule out (prefs changed since they were found, or added by hand) are kept,
@@ -638,7 +675,8 @@ function renderFilteredToggle() {
 }
 
 // A redraw (a finished scan, run or pull reloads the table at any time) puts the open cell
-// editor back in its cell as it was: what has been typed, the caret and the focus.
+// editor back in its cell as it was: what has been typed and the caret (keepFocus does the focus
+// of a dropdown or checklist).
 function keepEditor(open, [start, end]) {
   const td = cellElement(open);
   if (!td) {
@@ -1551,6 +1589,7 @@ function renderChips() {
     el("button", {
       type: "button",
       class: "chip",
+      "data-status": value === null ? undefined : value,
       "aria-pressed": String(value === null ? state.statusFilter.size === 0 : state.statusFilter.has(value)),
       text: `${label} ${n}`,
       onclick: () => {
@@ -5203,7 +5242,10 @@ function wire() {
       moveSelectedRow(e.key === "ArrowUp" ? -1 : 1);
     } else if (moves[e.key]) {
       e.preventDefault();
+      if (e.target !== grid) grid.focus({ preventScroll: true }); // off a link: Enter is the cell's now
       moveCell(...moves[e.key]);
+    } else if (e.key === "Enter" && e.target.closest("a")) {
+      // the browser follows the link
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);

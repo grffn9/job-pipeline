@@ -31,7 +31,8 @@ The page has three tabs:
   swap the two. The columns you hide and their order are kept with your account (so on any
   computer) until Reset columns puts them back. Click a cell to read all of
   it in the bar above
-  the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
+  the grid; the arrow keys move between cells, and Enter edits the selected cell or, on a focused
+  link, follows it. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
   number: drop it on the top or bottom half of another row to go above or below it, or hold
   Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
