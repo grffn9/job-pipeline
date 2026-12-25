@@ -4734,6 +4734,22 @@ def test_the_page_offers_the_download_hidden_until_there_is_data(site):
     assert link and "hidden" in link.group(0)  # app.js shows it once there is data
 
 
+def test_the_account_menu_links_to_the_bug_report_form_in_a_new_tab(site):
+    page = call(site, "GET", "/")[2]
+    link = re.search(r'<a[^>]*id="menu-report-bug"[^>]*>([^<]*)</a>', page)
+    assert link and link.group(1) == "Report a bug"
+    assert 'target="_blank"' in link.group(0) and 'rel="noopener"' in link.group(0)
+    assert 'role="menuitem"' in link.group(0)
+    # The address comes from app.js, so the page itself names nothing outside this server.
+    assert "href=" not in link.group(0)
+    script = call(site, "GET", "/app.js")[2]
+    assert (
+        'const REPORT_BUG_URL = "https://apps.griffinmunhall.com/report?app=job-pipeline";'
+        in script
+    )
+    assert re.search(r'\$\("#menu-report-bug"\)', script)
+
+
 # --- accounts: each signed-in person's own jobs, survey, runs and packets ---
 
 

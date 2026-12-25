@@ -18,6 +18,8 @@ const WEB_LINK = /^https?:\/\/\S+$/i;
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
 // wrong or didn't pull. Status has its own picker; the server checks every value it is sent.
 const EDIT_HINT = "Double-click or press Enter to edit";
+// The portal's bug report form, with this app already picked. The account menu links to it.
+const REPORT_BUG_URL = "https://apps.griffinmunhall.com/report?app=job-pipeline";
 const CORRECTED_HINT = "Corrected by you";
 // Columns that summarize other correctable fields in the database.
 const CELL_FIELDS = {
@@ -5047,6 +5049,10 @@ function closeMenu(back = false) {
 function wireMenu() {
   const button = $("#account-button");
   const menu = $("#account-menu");
+  const report = $("#menu-report-bug");
+  report.href = REPORT_BUG_URL;
+  report.hidden = false;
+  report.addEventListener("click", () => closeMenu());
   button.addEventListener("click", () => (menu.hidden ? openMenu() : closeMenu()));
   for (const item of document.querySelectorAll("[data-tab]")) {
     if (item.getAttribute("role") !== "menuitem") continue;
