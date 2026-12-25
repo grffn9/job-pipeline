@@ -322,8 +322,9 @@ allows:
   in with GitHub runs GitHub's device flow through your GitHub App (`GITHUB_APP_CLIENT_ID`, see
   `.env.example`): the person types a code at github.com/login/device, and the token GitHub
   gives is kept encrypted and handed to the `copilot` CLI as `COPILOT_GITHUB_TOKEN`, refreshed
-  when it expires if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token
-  with the Copilot Requests permission can be pasted instead.
+  when it expires (before a run, or when the person validates it; once, however many runs need
+  it) if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token with the
+  Copilot Requests permission can be pasted instead.
 
 Google (Gemini CLI and Antigravity), OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok)
 don't let other apps use their plan sign-ins, so they connect with API keys.
