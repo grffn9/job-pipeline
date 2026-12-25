@@ -1,7 +1,8 @@
 """One lock per file that holds across processes as well as threads.
 
 For a file several processes read, change and replace (sources.yaml and companies.md: the ui
-server saves a board Setup found while a process it started merges in what the repo added).
+server saves a board Setup found while a process it started merges in what the repo added; and
+companies.json, where it saves notes while a scan it started saves scores).
 Each has an empty lock file beside it, `.<name>.lock`, which the operating system locks for
 whoever has it open (flock on macOS and Linux, msvcrt on Windows). The lock file itself is left
 in place: removing it would let two processes hold "the" lock on two different files.

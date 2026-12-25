@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import boards, culture, redact, stability
@@ -23,6 +24,7 @@ from .companies import (
 )
 from .companies import map_source as map_company_source
 from .db import norm
+from .file_lock import locked
 from .file_retry import retrying
 from .onboarding import (
     TEXT_LIMIT,
@@ -111,7 +113,9 @@ def _clean_name(name: object) -> str:
 class CompanyBook:
     """Notes and last scan per company, keyed by the company's name ignoring case and spacing
     (db.norm, as a job's company is matched). The file is made on the first write. Safe to
-    share between the server's threads."""
+    share between the server's threads, and with the scan processes it starts: each change
+    holds the file's lock (_changing). A read needs no lock across processes, since the file is
+    only ever replaced whole."""
 
     def __init__(
         self,
@@ -163,8 +167,16 @@ class CompanyBook:
         text = json.dumps({"version": VERSION, "companies": kept}, indent=2, ensure_ascii=False)
         _write_atomic(self.path, (text + "\n").encode("utf-8"))
 
+    @contextmanager
+    def _changing(self) -> Iterator[None]:
+        """Hold the file from the read to the write of one change, against this server's threads
+        and other processes; TimeoutError when another process keeps it (file_lock.WAIT).
+        Neither lock is reentrant: nothing inside may take them again."""
+        with self._lock, locked(self.path):
+            yield
+
     def _change(self, name: str, change: Callable[[dict], None]) -> None:
-        with self._lock:
+        with self._changing():
             companies = self._read()
             entry = companies.setdefault(norm(name), _blank())
             change(entry)
@@ -172,12 +184,13 @@ class CompanyBook:
 
     def clean_saved(self) -> None:
         """Take AI keys out of the scan messages the file holds (Download my data takes it as it
-        is). Writes only when one has a key in it."""
+        is). Takes the file's lock and writes only when one has a key in it."""
         with self._lock:
             _check_cleanable(self.path)
-            companies = self._read()
-            if companies != self._stored():
-                self._write(companies)
+            if self._read() == self._stored():
+                return
+        with self._changing():
+            self._write(self._read())
 
     def entries(self) -> dict[str, dict]:
         """Every company's {"notes", "scan"}, by its matching key (db.norm of its name)."""
@@ -253,10 +266,16 @@ class CompanyBook:
 
     def forget(self, name: str) -> None:
         """Drop everything kept for a company, as when it is removed from the list."""
-        with self._lock:
+        self._drop(name)
+
+    def _drop(self, name: str) -> bool:
+        """Drop a company's entry; whether it had one."""
+        with self._changing():
             companies = self._read()
-            if companies.pop(norm(name), None) is not None:
+            had = companies.pop(norm(name), None) is not None
+            if had:
                 self._write(companies)
+            return had
 
     # The company list itself is the survey's companies answer (Onboarding.update_companies,
     # checked like an answer): the list the Companies tab shows and a --survey-companies scan
@@ -512,11 +531,7 @@ class CompanyBook:
             self.survey.update_companies(
                 lambda companies: [c for c in companies if norm(str(c.get("name") or "")) != key]
             )
-        with self._lock:
-            companies = self._read()
-            had = companies.pop(key, None) is not None
-            if had:
-                self._write(companies)
+        had = self._drop(name)
         return listed or had
 
     def company(self, name: str) -> dict | None:
