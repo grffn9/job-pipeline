@@ -1495,19 +1495,21 @@ def _fill_tab(
         )
         return None
     resume = folder / apply.piece_file(folder, "resume")
-    if not resume.is_file():
+    if not apply.plain_file(resume):
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return None
     letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
-    plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
+    plan = fill.plan(
+        b.source.name, fields, person, resume, letter if apply.plain_file(letter) else None
+    )
     url = b.source.apply_page(b.params, b.job.job_id)
     notes = []
     if fields is None:
         notes.append(
             "    The form couldn't be read first, so only the board's standard fields are tried."
         )
-    if (folder / apply.ANSWERS).is_file():
+    if apply.plain_file(folder / apply.ANSWERS):
         notes.append(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
     return fill.Tab(url, plan, f"  ↗ {label}: filling {url} in a browser", tuple(notes))
 
@@ -1579,22 +1581,24 @@ def _agent_form(
     and is recorded on the job, so `list`, the ui and `export` show why."""
     label = _label(row)
     resume = folder / apply.piece_file(folder, "resume")
-    if not resume.is_file():
+    if not apply.plain_file(resume):
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return None
     letter = folder / apply.piece_file(folder, "letter")
     answers_file = folder / apply.ANSWERS
-    answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
+    answers = answers_file.read_text(encoding="utf-8") if apply.plain_file(answers_file) else ""
 
     url = posting.apply_url(row, entry)
     if not url:
         _print(f"  - {label}: no apply URL found for this job")
         return None
 
-    form = _AgentForm(row, folder, url, resume, letter if letter.is_file() else None, answers)
+    form = _AgentForm(
+        row, folder, url, resume, letter if apply.plain_file(letter) else None, answers
+    )
 
     notes_file = folder / apply.NOTES
-    notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
+    notes_text = notes_file.read_text(encoding="utf-8") if apply.plain_file(notes_file) else ""
     if "The application form wasn't read" in notes_text:
         saved = agent_fill.saved_read(_browser_forms_dir(_runs_root()) / f"{row['id']}.json", url)
         if saved is not None:

@@ -653,3 +653,34 @@ def test_an_unreadable_uploaded_resume_is_left_out(tmp_path):
     (survey.folder / "resume.docx").write_bytes(b"not a document")
     prompt = _generate_prompt(folder, job_id)
     assert "Fired 200 pieces." in prompt and "not a document" not in prompt
+
+
+@pytest.mark.parametrize("piece", ["resume", "answers"])
+def test_a_linked_piece_is_never_sent_to_the_ai(tmp_path, make_link, piece):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    status, _ = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why Acme?"]},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    packet = next(p for p in (folder / "applications").iterdir() if p.is_dir())
+    path = next(packet.glob("*_Resume.docx")) if piece == "resume" else packet / "answers.md"
+    outside = tmp_path / f"outside{path.suffix}"
+    path.replace(outside)
+    before = outside.read_bytes()
+    make_link(path, outside)
+
+    def ai(*args, **kwargs):
+        raise AssertionError("the AI was asked")
+
+    status, body = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": piece, "notes": "Shorter"},
+        ai=ai,
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.CONFLICT and f"no {piece} to revise" in body["error"]
+    assert packet_api._pieces(packet, [piece]) == {piece: None}
+    assert outside.read_bytes() == before

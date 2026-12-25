@@ -17,6 +17,7 @@ keeping the version it replaced in REVISIONS, and `undo` puts that version back.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -308,6 +309,37 @@ _UNREADABLE = (
     RuntimeError,
     NotImplementedError,
 )
+
+
+def plain_file(path: Path) -> bool:
+    """Whether path itself is an ordinary file. What a packet holds may be an agent's work, and
+    a link left there could lead to a file outside it, so every reader of a packet's files asks
+    this and not Path.is_file, which follows links."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def read_plain(path: Path, encoding: str = "utf-8") -> str:
+    """A packet file's text; FileNotFoundError, as for a missing one, when it isn't a
+    plain_file."""
+    if not plain_file(path):
+        raise FileNotFoundError(errno.ENOENT, "No such plain file", str(path))
+    return path.read_text(encoding=encoding)
+
+
+def _make_way(path: Path) -> None:
+    """Delete a link (or anything else that isn't a plain file) where a packet file is about to
+    be written, so the write can't go through it. A folder there raises OSError."""
+    if os.path.lexists(path) and not plain_file(path):
+        path.unlink()
+
+
+def _write_plain(path: Path, text: str) -> None:
+    """Write a packet file's text to path itself, never through a link there."""
+    _make_way(path)
+    path.write_text(text, encoding="utf-8")
 
 
 def docx_text(path: Path) -> str:
@@ -1118,7 +1150,7 @@ def _write_posting(path: Path, row: dict, body: str, fetched_on: date | None) ->
     if fetched_on is not None:
         day = fetched_on.isoformat()
         header += f"<!-- job-pipeline: fetched {day} sha256={_digest(body)} -->\n\n"
-    path.write_text(f"{header}{body}\n", encoding="utf-8")
+    _write_plain(path, f"{header}{body}\n")
 
 
 def save_posting(
@@ -1234,7 +1266,7 @@ def piece_file(folder: Path, piece: str, person: str = "") -> str:
     found = sorted(
         p.name
         for p in folder.glob(f"*{suffix}")
-        if not p.name.startswith("~$") and p.is_file()  # never Word's lock file
+        if not p.name.startswith("~$") and plain_file(p)  # never Word's lock file
     )
     if found:
         return found[0]
@@ -1271,7 +1303,7 @@ def _versions(folder: Path) -> list[tuple[int, Path]]:
     return [
         (int(m[1]), p)
         for p in kept.iterdir()
-        if (m := _VERSION_RE.fullmatch(p.name)) and p.is_file() and not p.is_symlink()
+        if (m := _VERSION_RE.fullmatch(p.name)) and plain_file(p)
     ]
 
 
@@ -1281,7 +1313,7 @@ def earlier_version(folder: Path, piece: str) -> Path | None:
     under the name it had."""
     file, versions = piece_file(folder, piece), _versions(folder)
     found = [(n, p) for n, p in versions if p.name == f"{n}-{file}"]
-    if not found and not (folder / file).is_file():
+    if not found and not plain_file(folder / file):
         ending = _PIECE_SUFFIX.get(piece, ANSWERS)
         found = [(n, p) for n, p in versions if p.name.endswith(ending)]
     return max(found)[1] if found else None
@@ -1311,7 +1343,7 @@ def replacing(folder: Path, files: Iterable[str]) -> Iterator[None]:
     before: dict[str, Path | None] = {}
     for file in files:
         before[file] = None
-        if (folder / file).is_file():
+        if plain_file(folder / file):
             work.mkdir(exist_ok=True)
             before[file] = work / f"before-{file}"
             shutil.copyfile(folder / file, before[file])
@@ -1341,12 +1373,12 @@ def _add_revisions(folder: Path, row: dict, lines: list[str]) -> None:
     """Add lines to the packet's notes.md, under its Revisions list."""
     path = folder / NOTES
     try:
-        text = path.read_text(encoding="utf-8").rstrip()
+        text = read_plain(path).rstrip()
     except (OSError, ValueError):
         text = f"# {row['title']} at {row['company']}"
     if "\n## Revisions\n" not in f"\n{text}\n":
         text += "\n\n## Revisions\n"
-    path.write_text(text + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    _write_plain(path, text + "\n" + "\n".join(lines) + "\n")
 
 
 def undo(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
@@ -1422,7 +1454,7 @@ def rename_documents(row: dict, *, applications: Path, person: str) -> Outcome:
         (old, new)
         for piece in ONE_PAGE_KINDS
         if (old := piece_file(folder, piece)) != (new := f"{stem}{_PIECE_SUFFIX[piece]}")
-        and (folder / old).is_file()
+        and plain_file(folder / old)
     ]
     if not names:
         out.status = "unchanged"
@@ -1490,7 +1522,7 @@ def _renamed_texts(folder: Path, names: list[tuple[str, str]]) -> dict[Path, tup
     """CHECKED and notes.md as they are now and with the old names replaced by the new, for
     those that mention one, as bytes so putting one back leaves it exactly as it was."""
     texts = {}
-    for path in (folder / CHECKED, folder / NOTES):
+    for path in filter(plain_file, (folder / CHECKED, folder / NOTES)):
         try:
             data = path.read_bytes()
             text = data.decode("utf-8")
@@ -1533,10 +1565,10 @@ def was_added(folder: Path, piece: str) -> bool:
     """Whether piece (REVISABLE) of this packet folder is one add wrote, from the review: the
     last line notes.md's Revisions list has for it says it was added, not removed, and the
     file is there. A rebuild starts a new notes.md, so what it writes never counts."""
-    if piece not in REVISABLE or not (folder / piece_file(folder, piece)).is_file():
+    if piece not in REVISABLE or not plain_file(folder / piece_file(folder, piece)):
         return False
     try:
-        notes = (folder / NOTES).read_text(encoding="utf-8")
+        notes = read_plain(folder / NOTES)
     except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
         return False
     _, found, revisions = notes.partition("\n## Revisions\n")
@@ -1552,7 +1584,7 @@ def _drop_checked(folder: Path, piece: str) -> None:
     document that is gone."""
     path = folder / CHECKED
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = json.loads(read_plain(path))
     except FileNotFoundError:
         return
     except (ValueError, RecursionError):  # a damaged record: --essays-only ignores it anyway
@@ -1586,7 +1618,7 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
         return out
     try:
         file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
-        if not (folder / file).is_file():
+        if not plain_file(folder / file):
             out.message = f"the packet has no {label} to remove"
             return out
         if not was_added(folder, piece):
@@ -1675,7 +1707,7 @@ def revise(
         return out
     try:
         file = piece_file(folder, piece, person)  # once the lock is held: no rename moves it now
-        if not (folder / file).is_file():
+        if not plain_file(folder / file):
             out.message = f"the packet has no {REVISABLE[piece]} to revise"
             return out
         out = job.revise(piece, file, request)
@@ -1751,9 +1783,10 @@ def add(
         return out
     try:
         file = piece_file(folder, piece, person)  # once the lock is held: no run writes it now
-        if (folder / file).exists() and piece != "answers":  # more questions: after the answers
+        if plain_file(folder / file) and piece != "answers":  # more questions: after the answers
             out.message = f"the packet already has a {label}: ask the AI to change it instead"
             return out
+        _make_way(folder / file)
         out = job.add(piece, file, details)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
@@ -1856,7 +1889,7 @@ class _Job:
         items = sorted(
             p
             for p in self.folder.iterdir()
-            if p.is_file()
+            if (p.is_file() or p.is_symlink())  # a link goes too: never saved through
             and not p.name.startswith("~$")  # Word's lock file for an open document
             and (
                 p.name in (NOTES, ANSWERS)
@@ -1958,7 +1991,7 @@ class _Job:
         docs = [("resume", resume)]
         if only:
             # an optional letter the last build wrote is reused even without --optional-letters
-            kept = "letter" in record and (self.folder / letter).is_file()
+            kept = "letter" in record and plain_file(self.folder / letter)
             want = want or (kept and letter_need(materials) != "none")
             docs += [("letter", letter)] if want else []
             for kind, file in docs:
@@ -2014,7 +2047,7 @@ class _Job:
         path = self.folder / DESCRIPTION
         fresh = _tidy(p.text).strip()
         stub = False
-        if path.is_file():
+        if plain_file(path):
             existing = self._read_description(path)
             own = _own_copy(existing)
             if STUB_MARKER in existing:
@@ -2032,7 +2065,7 @@ class _Job:
             row = self.row
             header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
             again = f"then run `job-pipeline apply {self.id}` again. -->"
-            path.write_text(f"{header}{STUB_MARKER}, {again}\n", encoding="utf-8")
+            _write_plain(path, f"{header}{STUB_MARKER}, {again}\n")
         raise _Failed(
             f"couldn't read the posting: paste it into {path} and run "
             f"`job-pipeline apply {self.id}` again"
@@ -2108,13 +2141,15 @@ class _Job:
         self._checked_page(check, flag)
         self.checked.append(entry)
         record = json.dumps({"documents": self.checked}, indent=2)
-        (self.folder / CHECKED).write_text(record + "\n", encoding="utf-8")
+        _write_plain(self.folder / CHECKED, record + "\n")
 
     def _saved(self, output: str, start: float | None) -> None:
         """Stop the build unless output is a readable .docx, saved since start (when given)."""
         self._lift()
         path = self.folder / output
-        if not path.is_file() or (start is not None and path.stat().st_mtime < start - MTIME_SLACK):
+        if not plain_file(path) or (
+            start is not None and path.stat().st_mtime < start - MTIME_SLACK
+        ):
             raise _Failed(f"the agent didn't save {output}")
         try:
             docx_text(path)
@@ -2168,7 +2203,7 @@ class _Job:
         """CHECKED's entries by kind ({} when there is none, or it doesn't read). Only a plain
         file name in this folder counts, so a damaged record can't point anywhere else."""
         try:
-            found = json.loads((self.folder / CHECKED).read_text(encoding="utf-8"))
+            found = json.loads(read_plain(self.folder / CHECKED))
         except (OSError, ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
             return {}
         items = found.get("documents") if isinstance(found, dict) else None
@@ -2197,7 +2232,7 @@ class _Job:
         entry = record.get(kind)
         path = self.folder / file
         try:
-            if entry is None or entry["file"] != file or not path.is_file():
+            if entry is None or entry["file"] != file or not plain_file(path):
                 raise ValueError(file)
             docx_text(path)
         except ValueError:
@@ -2230,17 +2265,17 @@ class _Job:
         path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
         self._step(_STEPS["questions"])
         self._asking_run("questions", letter_prompt(self.prefs, self.survey), ANSWERS_FILE, resume)
-        if not path.is_file():
+        if not plain_file(path):
             raise _Failed(f"the agent didn't save {ANSWERS_FILE}")
         try:
-            self.drafts = parse_answers(path.read_text(encoding="utf-8-sig"), len(self.essays))
+            self.drafts = parse_answers(read_plain(path, "utf-8-sig"), len(self.essays))
         except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
             raise _Failed(f"the agent's answers in {ANSWERS_FILE} aren't readable: {e}") from None
         if kept is None:
             text = self._answers_text()
         else:
             text = kept.rstrip() + "\n\n" + "\n".join(self._answer_lines()).rstrip() + "\n"
-        (self.folder / ANSWERS).write_text(text, encoding="utf-8")
+        _write_plain(self.folder / ANSWERS, text)
 
     def _answers_text(self) -> str:
         """answers.md: each question with its help text, its draft ready to copy, and the
@@ -2399,7 +2434,7 @@ class _Job:
         path.unlink(missing_ok=True)  # a failed run's, which must not be asked again
         start = self._run(kind, prompt_name, output, resume, can_ask=True)
         try:
-            questions = parse_questions(path.read_text(encoding="utf-8-sig"))
+            questions = parse_questions(read_plain(path, "utf-8-sig"))
         except (OSError, ValueError):  # it asked nothing; UnicodeDecodeError is a ValueError
             questions = []
         path.unlink(missing_ok=True)
@@ -2444,13 +2479,13 @@ class _Job:
         else:  # the letter, or the essay answers drafted with its prompt in questions mode
             prompt = letter_prompt(self.prefs, self.survey)
         resume = piece_file(self.folder, "resume", self.person)
-        sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
+        sent = resume if piece != "resume" and plain_file(self.folder / resume) else None
         try:
             self._copy_resume()
             start = self._run(kind, prompt, file, sent, request=request)
             if piece == "answers":
                 try:
-                    text = path.read_text(encoding="utf-8")
+                    text = read_plain(path)
                 except (OSError, ValueError):
                     raise _Failed(f"the agent didn't leave a readable {file}") from None
                 path.write_text(recount(text), encoding="utf-8")
@@ -2478,14 +2513,14 @@ class _Job:
         from self.essays), check it the same way and note it in notes.md's Revisions list. An
         add that fails leaves the packet as it was."""
         resume = piece_file(self.folder, "resume", self.person)
-        sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
+        sent = resume if piece != "resume" and plain_file(self.folder / resume) else None
         record = self.folder / CHECKED
         try:
-            kept = record.read_bytes()
+            kept = record.read_bytes() if plain_file(record) else None
         except OSError:
             kept = None
         path = self.folder / file
-        more = piece == "answers" and path.is_file()  # more questions, after those there
+        more = piece == "answers" and plain_file(path)  # more questions, after those there
         before = self.folder / WORK / f"before-{file}"
         saved = False  # whether before holds the answers.md there was, to put back on a failure
         try:
@@ -2498,7 +2533,7 @@ class _Job:
                 answered = None
                 if more:
                     try:
-                        answered = path.read_text(encoding="utf-8")
+                        answered = read_plain(path)
                     except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
                         raise _Failed(f"couldn't read the {file} already there") from None
                     self.first = _last_answer(answered) + 1
@@ -2554,7 +2589,7 @@ class _Job:
         """A document's text once every run is done: the letter run can delete or rewrite the
         resume checked before it, so the files as they are now are checked and reviewed."""
         path = self.folder / output
-        if not path.is_file():
+        if not plain_file(path):
             raise _Failed(f"{output} was deleted by a later run")
         try:
             return docx_text(path)
@@ -2606,12 +2641,15 @@ class _Job:
     def _lift(self) -> None:
         """Move .docx files a prompt saved under applications/<name>/ (as a prompt written to
         run from a projects folder does) up into the packet folder, and drop the emptied
-        folders. A newer file already in the packet folder wins."""
+        folders. A newer file already in the packet folder wins, and only plain files really
+        inside the packet are moved: a linked folder's would become the packet's own."""
         nested = self.folder / NESTED
         if not nested.is_dir():
             return
         for src in sorted(nested.glob("*/*.docx")):
             dest = self.folder / src.name
+            if not plain_file(src) or not src.resolve().is_relative_to(self.folder.resolve()):
+                continue
             if src.name.startswith("~$") or (
                 dest.exists() and dest.stat().st_mtime >= src.stat().st_mtime
             ):
@@ -2694,7 +2732,7 @@ class _Job:
                     heading += " (fitting it to one page)"
                 seen.add(kind)
                 lines += [f"### {heading}", "", said, ""]
-        (self.folder / NOTES).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        _write_plain(self.folder / NOTES, "\n".join(lines).rstrip() + "\n")
 
     def _mark_ready(self) -> None:
         """Its own short write: no transaction is open while the agent runs. Only a job still

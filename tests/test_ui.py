@@ -3118,6 +3118,18 @@ def test_a_link_in_a_packet_folder_is_neither_listed_nor_downloaded(site, tmp_pa
     assert "packets/4_Acme_AI/secret.txt" not in export(site)[2]
 
 
+def test_review_checks_are_not_read_through_a_link(tmp_path, make_link):
+    notes = "# x\n\n## Review before you submit\n- check this\n"
+    (tmp_path / "outside.md").write_text(notes, encoding="utf-8")
+    folder = tmp_path / "packet"
+    folder.mkdir()
+    (folder / "notes.md").write_text(notes, encoding="utf-8")
+    assert ui.review_checks(folder) == ["check this"]
+    (folder / "notes.md").unlink()
+    make_link(folder / "notes.md", tmp_path / "outside.md")
+    assert ui.review_checks(folder) == []
+
+
 def test_a_job_without_a_packet_has_nothing_to_download(site):
     assert download(site, site.ids.ml, "x.docx")[0] == 409
     assert download(site, 999, "x.docx")[0] == 404
