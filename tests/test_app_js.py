@@ -3608,6 +3608,18 @@ def test_claude_signed_in_reloads_the_cards_and_says_so():
     assert {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}["claude"] == ["Disconnect"]
 
 
+def test_a_claude_sign_in_that_timed_out_says_so():
+    ended = TERMINAL | {"state": "failed", "error": "The Claude sign-in timed out: start it again"}
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": TERMINAL,
+                                       "/api/ai-key/claude/type": ended}  # fmt: skip
+    actions = [{"aiButton": "claude", "text": "Sign in to Claude"},
+               {"aiKey": "claude", "text": "the-code"}]  # fmt: skip
+    shown = run_page(page, locked=True, actions=actions)
+    assert "The Claude sign-in timed out: start it again" in shown["text"]
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Sign in to Claude"]
+
+
 def test_a_server_that_cant_sign_in_to_claude_says_why():
     view = plan_view(claude_methods=(), unavailable="Claude Code isn't installed on this server")
     shown = run_page(no_ai_views(view), locked=True)

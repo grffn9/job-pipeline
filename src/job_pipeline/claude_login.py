@@ -20,7 +20,6 @@ import re
 import shutil
 import subprocess
 import threading
-import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -69,6 +68,13 @@ def _environ(base: Mapping[str, str], folder: Path) -> dict[str, str]:
                   "COLUMNS": str(COLUMNS), "DISABLE_AUTOUPDATER": "1"}  # fmt: skip
 
 
+def _open_terminal() -> tuple[int, int]:
+    """A new pseudo-terminal's two ends: the one read and typed into here, and Claude Code's."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, COLUMNS, 0, 0))
+    return master, slave
+
+
 class ClaudeLogin:
     """One account's Claude Code sign-in: its config folder, and the sign-in terminal while it
     runs."""
@@ -88,7 +94,7 @@ class ClaudeLogin:
         self._output = ""
         self._state = "idle"  # idle | running | signed-in | failed
         self._error = ""
-        self._started = 0.0
+        self._timer: threading.Timer | None = None  # ends the open sign-in at SESSION_SECONDS
 
     # --- whether it can sign in here, and whether it has
 
@@ -136,8 +142,7 @@ class ClaudeLogin:
         self.cancel()
         self.folder.mkdir(parents=True, exist_ok=True)
         (self.folder / SIGNED_IN).unlink(missing_ok=True)
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, COLUMNS, 0, 0))
+        master, slave = _open_terminal()
         try:
             proc = subprocess.Popen(
                 [self._exe(), "auth", "login", "--claudeai"],
@@ -154,9 +159,12 @@ class ClaudeLogin:
             raise
         finally:
             os.close(slave)
+        timer = threading.Timer(SESSION_SECONDS, self._time_out, args=(proc,))
+        timer.daemon = True
         with self._lock:
             self._proc, self._fd, self._output = proc, master, ""
-            self._state, self._error, self._started = "running", "", time.monotonic()
+            self._state, self._error, self._timer = "running", "", timer
+        timer.start()
         threading.Thread(target=self._read, args=(proc, master), daemon=True).start()
         return self.snapshot()
 
@@ -175,12 +183,12 @@ class ClaudeLogin:
                     if self._proc is not proc:
                         break
                     self._output = (self._output + chunk.decode("utf-8", "replace"))[-OUTPUT_LIMIT:]
-                if time.monotonic() - self._started > SESSION_SECONDS:
-                    proc.kill()
             code = proc.wait()
             with self._lock:
                 if self._proc is not proc:
-                    return  # cancelled, or another sign-in started
+                    return  # cancelled, timed out, or another sign-in started
+                self._fd = None  # nothing left to type into, or for the time limit to end
+                self._timer.cancel()
             signed_in = code == 0 and self._status()
             if signed_in:
                 (self.folder / SIGNED_IN).write_text("", encoding="utf-8")
@@ -188,7 +196,6 @@ class ClaudeLogin:
                 if self._proc is not proc:
                     return
                 self._state = "signed-in" if signed_in else "failed"
-                self._fd = None
                 if not signed_in:
                     self._error = "Claude Code didn't finish signing in: try again"
         finally:
@@ -196,6 +203,19 @@ class ClaudeLogin:
                 os.close(fd)
             except OSError:
                 pass
+
+    def _time_out(self, proc: subprocess.Popen) -> None:
+        """End proc's sign-in, still open at its time limit. A thread of its own does it, since
+        the reader waits on an idle terminal for as long as it is idle."""
+        with self._lock:
+            if self._proc is proc:
+                if self._fd is None:
+                    return  # Claude Code finished in time: _read is asking whether it signed in
+                self._proc = self._fd = None
+                self._state = "failed"
+                self._error = "The Claude sign-in timed out: start it again"
+            proc.kill()  # nothing to do if it has ended
+        proc.wait()
 
     def send(self, text: str) -> dict:
         """Type a line (the code Claude's sign-in page shows) into the terminal."""
@@ -219,6 +239,8 @@ class ClaudeLogin:
         with self._lock:
             proc, self._proc, self._fd = self._proc, None, None
             self._state = "idle"
+            if self._timer is not None:
+                self._timer.cancel()
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()

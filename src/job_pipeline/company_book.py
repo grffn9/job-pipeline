@@ -15,14 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import boards, culture, redact, stability
-from .companies import (
-    _check_derived_name,
-    _check_entry,
-    company_name_from_url,
-    is_job_board,
-    load_sources,
-)
-from .companies import map_source as map_company_source
+from .companies import _check_entry, company_name_from_url, is_job_board
 from .db import norm
 from .file_lock import locked
 from .file_retry import retrying
@@ -123,16 +116,13 @@ class CompanyBook:
         clock: Callable[[], float] = time.time,
         *,
         survey: Onboarding | None = None,
-        sources: Path | None = None,
     ):
         """folder is the survey's folder; survey its store (shared with the server's, so
-        their changes to the list take turns), made for folder when not given; sources the
-        sources.yaml a mapped board is also saved to, None to keep it here only."""
+        their changes to the list take turns), made for folder when not given."""
         self.folder = Path(folder)
         self.clock = clock
         self._lock = threading.Lock()
         self.survey = survey if survey is not None else Onboarding(self.folder)
-        self.sources = Path(sources) if sources is not None else None
 
     @property
     def path(self) -> Path:
@@ -305,8 +295,8 @@ class CompanyBook:
     # The company list itself is the survey's companies answer (Onboarding.update_companies,
     # checked like an answer): the list the Companies tab shows and a --survey-companies scan
     # reads (Onboarding.selected_companies). The book adds to it, ticks and unticks and removes
-    # from it there, and keeps only each company's mapping beside its notes; with a sources
-    # file, the mapping is also saved to sources.yaml, where the scan finds each board.
+    # from it there, and keeps only each company's mapping beside its notes, where a scan finds
+    # it (with_boards).
 
     def _resolve_source(self, link: str, source: Mapping | None) -> dict | None:
         reg = registry()
@@ -335,21 +325,11 @@ class CompanyBook:
         key = norm(name)
         return next((c for c in self._listed() if norm(str(c.get("name") or "")) == key), None)
 
-    def _sources_map(self) -> dict[str, dict]:
-        if self.sources is None or not self.sources.exists():
-            return {}
-        try:
-            return {norm(k): dict(v) for k, v in load_sources(self.sources).items()}
-        except (OSError, ValueError):
-            return {}
-
-    def _view(self, listed: Mapping, sources_map: Mapping[str, dict] | None = None) -> dict:
+    def _view(self, listed: Mapping) -> dict:
         name = str(listed.get("name") or "")
         with self._lock:
             stored = self._read().get(norm(name)) or _blank()
         source = dict(stored["source"]) if isinstance(stored.get("source"), dict) else None
-        if source is None and sources_map and (fallback := sources_map.get(norm(name))):
-            source = dict(fallback)
         return {
             "name": name,
             "selected": bool(listed.get("selected", True)),
@@ -360,58 +340,29 @@ class CompanyBook:
         }
 
     def _keep_mapping(self, name: str, mapped: dict) -> Callable[[], None]:
-        """Save a company's mapping to sources.yaml (when there is one) and here, both or
-        neither. Returns what puts both back as they were, for a caller whose next step
-        fails; a failure of its own undoes the part already saved."""
-        key = norm(name)
+        """Save a company's mapping. Returns what puts it back as it was, for a caller whose
+        next step fails."""
         with self._lock:
-            before_entry = self._read().get(key) or {}  # unreadable: nothing is saved yet
-        before_source = before_entry.get("source")
-        before_text: str | None = None
-        wrote: str | None = None
-        if self.sources is not None:
-            try:
-                before_text = (
-                    self.sources.read_text(encoding="utf-8") if self.sources.exists() else None
-                )
-                map_company_source(self.sources, name, entry=mapped)
-                wrote = self.sources.read_text(encoding="utf-8")
-            except (OSError, ValueError) as e:
-                raise SurveyError(f"{name}'s board couldn't be saved: {e}") from None
+            before = (self._read().get(norm(name)) or {}).get("source")
 
         def undo() -> None:
-            # Put sources.yaml back only if nobody changed it since, so another account's
-            # board saved meanwhile isn't lost.
-            if self.sources is not None and wrote is not None:
-                try:
-                    if self.sources.read_text(encoding="utf-8") == wrote:
-                        if before_text is None:
-                            self.sources.unlink(missing_ok=True)
-                        else:
-                            _write_atomic(self.sources, before_text.encode("utf-8"))
-                except OSError:
-                    pass  # the failure being reported is the one that matters
             try:
-                if before_source is None:
+                if before is None:
                     self._change(name, lambda entry: entry.pop("source", None))
                 else:
-                    self._change(name, lambda entry: entry.update(source=before_source))
+                    self._change(name, lambda entry: entry.update(source=before))
             except (OnboardingError, OSError):
-                pass
+                pass  # the failure being reported is the one that matters
 
-        try:
-            self._change(name, lambda entry: entry.update(source=dict(mapped)))
-        except Exception:
-            undo()
-            raise
+        self._change(name, lambda entry: entry.update(source=dict(mapped)))
         return undo
 
     def _put_mapped(
         self, name: str, *, selected: bool | None, careers: str, mapped: dict | None
     ) -> None:
         """Save a company's mapping, then put it in the list: when the mapping can't be saved
-        (sources.yaml unreadable, ...) or the list refuses the company, nothing is changed,
-        so a failed add never leaves a company ticked for scans."""
+        or the list refuses the company, nothing is changed, so a failed add never leaves a
+        company ticked for scans."""
         if mapped is None:
             self._put(name, selected=selected, careers=careers)
             return
@@ -497,17 +448,12 @@ class CompanyBook:
                         f"{listed['name']} is already mapped to a different board or careers site: "
                         f"give this company's name to add {link!r}"
                     )
-            if self.sources is not None and self.sources.exists() and source is None:
-                try:
-                    _check_derived_name(self.sources, clean_name, link)
-                except ValueError as e:
-                    raise SurveyError(str(e)) from None
         existing = self._find(clean_name)
         target_name = str(existing["name"]) if existing else clean_name
         self._put_mapped(target_name, selected=selected, careers=link, mapped=mapped)
         listed = self._find(clean_name)
         assert listed is not None  # update_companies just saved it
-        return self._view(listed, self._sources_map())
+        return self._view(listed)
 
     def map_source(
         self,
@@ -529,7 +475,7 @@ class CompanyBook:
         self._put_mapped(clean_name, selected=None, careers=link, mapped=mapped)
         found = self._find(clean_name)
         assert found is not None
-        return self._view(found, self._sources_map())
+        return self._view(found)
 
     def toggle(self, name: str, selected: bool | None = None) -> dict:
         """Untick a ticked company or tick an unticked one (or set it to selected) in the list;
@@ -544,12 +490,11 @@ class CompanyBook:
                   careers="")  # fmt: skip
         found = self._find(name)
         assert found is not None
-        return self._view(found, self._sources_map())
+        return self._view(found)
 
     def remove(self, name: str) -> bool:
-        """Remove a company from the list and drop everything kept for it
-        here (a shared sources.yaml keeps its board for anyone else). True if it was listed or
-        had any."""
+        """Remove a company from the list and drop everything kept for it here (the server's
+        sources.yaml is never touched). True if it was listed or had any."""
         key = norm(name)
         listed = self._find(name) is not None
         if listed:
@@ -563,13 +508,12 @@ class CompanyBook:
         """One listed company: its name, tick, careers link, mapping, notes and last scan; None
         when it isn't listed."""
         listed = self._find(name)
-        return self._view(listed, self._sources_map()) if listed is not None else None
+        return self._view(listed) if listed is not None else None
 
     def companies(self, selected_only: bool = False) -> list[dict]:
         """The listed companies in the list's order, only the ticked ones with selected_only."""
-        sources_map = self._sources_map()
         return [
-            self._view(c, sources_map)
+            self._view(c)
             for c in self._listed()
             if not selected_only or bool(c.get("selected", True))
         ]
