@@ -48,7 +48,8 @@ The page has three tabs:
   haven't acted on (still `new`, with no packet, stage, interview or notes) are deleted after a
   backup, along with any practice questions saved for them; jobs you built, applied to, noted
   or track in Interview Prep stay. Unticking or removing a company also drops its rescan if that
-  is still queued, and a rescan already running for a removed one saves nothing. Companies that only appear in your stored jobs (added by hand,
+  is still queued, the setup pull skips it if its turn hasn't come, and a scan already running
+  for a removed one saves nothing. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
   you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
   A scan leaves out a job whose link doesn't open its posting; under its Status each company

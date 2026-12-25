@@ -223,6 +223,11 @@ def cmd_scan(args) -> int:
 
     db = None if args.dry_run else _open_db(args, backup=True)
     culture_book = _culture_book(args)
+    # Only a scan of the survey's list checks it again before saving: the ui may have removed a
+    # company since this process read it.
+    saving = (
+        culture_book.saving if args.survey_companies else lambda name: contextlib.nullcontext(True)
+    )
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
     totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0, "removed": 0}
     updated: list[int] = []
@@ -263,15 +268,23 @@ def cmd_scan(args) -> int:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
                 try:
-                    added = db.add(res.matches, today)
-                    totals["added"] += added.added
-                    totals["removed"] += added.removed
-                    updated.extend(added.updated)
-                except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
+                    with saving(c.name) as listed:
+                        if listed:
+                            added = db.add(res.matches, today)
+                except (DBError, onboarding.OnboardingError, TimeoutError) as e:
+                    # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
                     outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
+                if not listed:  # removed while it was scanned: as if it hadn't been picked
+                    totals["matches"] -= len(res.matches)
+                    all_results.pop()
+                    _print(f"  - {c.name}: no longer on the list, nothing saved")
+                    continue
+                totals["added"] += added.added
+                totals["removed"] += added.removed
+                updated.extend(added.updated)
                 outcomes.done(c, len(res.matches), res.link_left_out())
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
@@ -2345,7 +2358,7 @@ def _ui_workspace(
     rescan_fetch = onboarding.board_scanner(
         on_file, scan_for_survey, save, find=find_for_rescan, saving=book.saving
     )
-    pull = onboarding.Pull(fetch, on_done=book.record_scan)
+    pull = onboarding.Pull(fetch, on_done=book.record_scan, wanted=book.wanted)
     rescans = ui.CompanyScans(
         rescan_fetch, slots=limits.slots, usage=usage, on_done=book.record_scan
     )

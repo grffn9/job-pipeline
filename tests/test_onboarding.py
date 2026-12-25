@@ -1179,6 +1179,40 @@ def test_a_pull_hands_each_companys_outcome_to_on_done():
     assert seen[0][1]["jobs"] == 3
 
 
+def test_a_pull_skips_a_queued_company_no_longer_wanted():
+    fetch, seen, dropped = FakeFetch(hold=True), [], set()
+    pull = onboarding.Pull(
+        fetch,
+        on_done=lambda name, outcome: seen.append(name),
+        wanted=lambda name: name not in dropped,
+    )
+    pull.start(["Fidelity", "Vanguard", "Globex"])
+    wait_for(lambda: fetch.calls == ["Fidelity"])
+    dropped |= {"Fidelity", "Vanguard"}  # the one being pulled carries on
+    fetch.release.set()
+    assert pull.wait_idle(10)
+    assert fetch.calls == seen == ["Fidelity", "Globex"]
+    skipped = pull.snapshot()["companies"][1]
+    assert (skipped["state"], skipped["message"]) == ("skipped", "no longer checked")
+    pull.start(["Fidelity", "Globex"])  # the list without it: nothing left to pull
+    assert pull.wait_idle(10) and fetch.calls == ["Fidelity", "Globex"]
+    dropped.clear()
+    pull.start(["Fidelity", "Vanguard", "Globex"])  # ticked again: it still has to be pulled
+    assert pull.wait_idle(10)
+    assert "Vanguard" in fetch.calls
+
+
+def test_a_pull_goes_on_when_the_list_cannot_be_read():
+    def unreadable(name):
+        raise OnboardingError("answers.json can't be read")
+
+    fetch = FakeFetch()
+    pull = onboarding.Pull(fetch, wanted=unreadable)
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    assert fetch.calls == ["Fidelity"]
+
+
 def test_one_company_failing_never_stops_the_others():
     fetch = FakeFetch({"Fidelity": RuntimeError("board is down")})
     pull = onboarding.Pull(fetch)
