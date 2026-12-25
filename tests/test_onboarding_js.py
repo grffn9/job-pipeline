@@ -1087,6 +1087,92 @@ def test_a_skill_typed_but_not_added_is_still_saved_with_the_experience():
     assert sent_answer(shown)["value"][0]["skills"] == ["Estimating", "Conduit bending"]
 
 
+def test_a_link_typed_but_not_added_is_still_saved_with_the_experience():
+    saved = [{**TRADE, "links": ["https://ada.example.com"]}]
+    link = "https://github.com/ada/grasp"
+    shown = experiences([f"set:exp-0-link={link}", "submit"], saved)
+    assert sent_answer(shown)["value"] == [{**TRADE, "links": ["https://ada.example.com", link]}]
+    again = experiences(["set:exp-0-link=https://ADA.example.com", "submit"], saved)
+    assert sent_answer(again)["value"] == saved  # there already: not saved twice
+
+
+@pytest.mark.parametrize("saved", [[TRADE], None])
+def test_a_bad_link_typed_but_not_added_stops_next_with_its_error_and_stays(saved):
+    shown = experiences(["set:exp-0-link=github.com/ada", "submit"], saved)
+    assert not posts_to(shown, "/api/onboarding/answer")
+    assert "Start the link with https://" in shown["text"]
+    assert shown["inputs"]["exp-0-link"] == "github.com/ada"
+
+
+def test_a_link_typed_on_an_untouched_card_is_not_dropped_as_an_empty_card():
+    link = "set:exp-1-link=https://github.com/ada"
+    shown = experiences(["click:Add another experience", link, "submit"], [TRADE])
+    assert not posts_to(shown, "/api/onboarding/answer")  # it still needs a title
+    assert shown["inputs"]["exp-1-link"] == "https://github.com/ada"
+
+
+def test_a_redraw_of_the_card_keeps_the_link_being_typed_and_its_error():
+    typed = ["set:exp-0-link=github.com/ada", "set:exp-0-skills=Welding"]
+    skill = "click:Add skill to experience 1"
+    shown = experiences([*typed, skill], [TRADE])
+    assert shown["inputs"]["exp-0-link"] == "github.com/ada"
+    assert "Start the link with https://" not in shown["text"]  # not asked to add it yet
+    shown = experiences([*typed, "click:Add link to experience 1", skill], [TRADE])
+    assert shown["inputs"]["exp-0-link"] == "github.com/ada"
+    assert "Start the link with https://" in shown["text"]
+    added = ["set:exp-0-link=https://github.com/ada", "click:Add link to experience 1"]
+    assert experiences(added, [TRADE])["inputs"]["exp-0-link"] == ""  # added: the box empties
+
+
+@pytest.mark.parametrize("picked", [TITLE_PICKS, []])
+def test_a_title_typed_but_not_added_is_saved_last_in_the_order(picked):
+    view = {"*": survey_view(BEFORE_TITLES | {"titles": picked}, at="titles")}
+    shown = run_survey(view, ["set:survey-custom=  Robot   Trainer ", "submit"])
+    assert sent_answer(shown)["value"] == [*picked, "Robot Trainer"]
+
+
+def test_a_typed_title_already_picked_is_saved_once():
+    view = {"*": survey_view(BEFORE_TITLES | {"titles": TITLE_PICKS}, at="titles")}
+    shown = run_survey(view, ["set:survey-custom=ai engineer", "submit"])
+    assert sent_answer(shown)["value"] == TITLE_PICKS
+
+
+def test_showing_more_titles_keeps_the_title_being_typed():
+    view = {"*": survey_view(BEFORE_TITLES | {"titles": TITLE_PICKS}, at="titles")}
+    shown = run_survey(view, ["set:survey-custom=Robot Trainer", "click:Show more titles"])
+    assert shown["inputs"]["survey-custom"] == "Robot Trainer"
+
+
+def test_a_company_typed_but_not_added_is_saved_as_the_persons_own():
+    view = {"*": companies_view(0, [company(1)])}
+    shown = run_survey(view, ["set:survey-company=Acme  Robotics", "submit"])
+    assert sent_answer(shown)["value"] == [
+        company(1), {"name": "Acme Robotics", "why": "", "selected": True, "custom": True},
+    ]  # fmt: skip
+    alone = run_survey({"*": counted_view(0)}, ["set:survey-company=Acme", "submit"])
+    assert [c["name"] for c in sent_answer(alone)["value"]] == ["Acme"]
+
+
+def test_a_typed_company_already_listed_is_ticked_not_listed_twice():
+    view = {"*": companies_view(0, [company(1), company(2, selected=False)])}
+    shown = run_survey(view, ["set:survey-company=co2", "submit"])
+    assert sent_answer(shown)["value"] == [company(1), company(2)]
+
+
+def test_a_redraw_of_the_companies_keeps_the_name_being_typed():
+    view = {"*": companies_view(0, [company(1)])}
+    shown = run_survey(view, ["set:survey-company=Acme", "click:Select none"])
+    assert shown["inputs"]["survey-company"] == "Acme"
+
+
+def test_a_refused_save_shows_why_and_keeps_the_typed_company():
+    refused = {"fails": "at most 300"}
+    view = {"*": companies_view(0, [company(1)]), "/api/onboarding/answer": refused}
+    shown = run_survey(view, ["set:survey-company=Acme", "submit"])
+    assert shown["error"] == "Couldn't save this answer: at most 300"
+    assert shown["inputs"]["survey-company"] == "Acme"
+
+
 def test_removing_the_last_saved_skill_saves_the_experience_without_skills():
     saved = [{**TRADE, "skills": ["Estimating"]}]
     shown = experiences(["click:Remove skill Estimating", "submit"], saved)
