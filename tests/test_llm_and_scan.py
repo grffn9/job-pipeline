@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from job_pipeline import link_check, llm, match, rank, scan
+from job_pipeline import http, link_check, llm, match, rank, scan
 from job_pipeline.comp import Pay
 from job_pipeline.company_book import CompanyBook
 from job_pipeline.http import html_to_text
@@ -137,6 +137,31 @@ def test_scan_company_reports_config_errors(monkeypatch):
     assert "missing ['board']" in res.error
     res = scan.scan_company(Company("Acme", source="llm", params={"careers_url": "x"}), None)
     assert "needs an LLM" in res.error
+
+
+def test_a_posting_whose_reply_is_not_json_keeps_the_companys_others(monkeypatch):
+    postings = {"1": "Associate AI Engineer", "2": "Junior Machine Learning Engineer"}
+
+    def reply(url, *args, **kwargs):
+        pid = url.rsplit("/", 1)[-1]
+        if pid == "1":
+            return b"<html>Down for maintenance</html>"
+        if pid == "2":
+            return json.dumps({"jobAd": {"sections": {"job": {"text": "Build models"}}}}).encode()
+        content = [{"id": i, "name": title} for i, title in postings.items()]
+        return json.dumps({"totalFound": len(content), "content": content}).encode()
+
+    monkeypatch.setattr(http, "_request", reply)
+
+    res = scan.scan_company(
+        Company("Acme", source="smartrecruiters", params={"company": "acme"}), backend=None
+    )
+
+    assert not res.error
+    assert {j.title: j.description for j in res.matches} == {
+        "Associate AI Engineer": "",
+        "Junior Machine Learning Engineer": "Build models",
+    }
 
 
 class Stub:

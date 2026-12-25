@@ -171,10 +171,19 @@ def _reply(
     raise FetchError(f"Could not reach {url}: {last}")
 
 
+def _json(body: bytes, url: str):
+    """A reply's JSON; FetchError when it is anything else, such as an HTML error page sent as 200.
+    The message leaves out the reply, which is raw server bytes."""
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError) as e:  # UnicodeDecodeError is a ValueError
+        raise FetchError(f"Reply from {url} isn't valid JSON: {type(e).__name__}") from e
+
+
 def get_json(url: str, params: dict | None = None, headers: dict | None = None):
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params, doseq=True)}"
-    return json.loads(_request(url, headers=headers))
+    return _json(_request(url, headers=headers), url)
 
 
 def get_text(url: str, params: dict | None = None, headers: dict | None = None) -> str:
@@ -198,7 +207,8 @@ def get_page(url: str, retries: int = 2, timeout: float = 15) -> Page:
 def post_json(url: str, body: dict, headers: dict | None = None):
     hdrs = {"Content-Type": "application/json"}
     hdrs.update(headers or {})
-    return json.loads(_request(url, data=json.dumps(body).encode(), headers=hdrs, method="POST"))
+    reply = _request(url, data=json.dumps(body).encode(), headers=hdrs, method="POST")
+    return _json(reply, url)
 
 
 class _TextExtractor(HTMLParser):
