@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import zipfile
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -670,6 +671,7 @@ LOG_TAIL = 64_000  # characters of a scan's output the page shows
 # What the page is told when a file can't be read or written: the error itself, which names
 # the server's folders, goes to the server log only.
 FILE_TROUBLE = "the server couldn't read or write your files"
+SERVER_TROUBLE = "something went wrong on the server: try again"  # any error nobody expected
 RUN_FIELDS = ("id", "ids", "what", "state", "code", "error", "started", "ended")  # as shown
 # a packet build, a revision of one of its documents, or a browser read of its application form
 RUN_KINDS = ("apply", "revise", "form")
@@ -2223,6 +2225,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, route: Callable[[str], None]) -> None:
         self._unread = _declared_size(self.headers.get("Content-Length"))
+        self._answering = False  # whether any of the answer has been sent
         try:
             self._route(route)
         finally:
@@ -2281,33 +2284,56 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.FORBIDDEN, "forbidden") from None
             route(path)
         except _Refused as e:
-            self._json({"error": redact.paths(str(e))}, e.status)
+            self._answer_error({"error": redact.paths(str(e))}, e.status)
         except AISetupRequired as e:  # every web AI action: 409 {"error", "code"}, nothing asked
-            self._json({**e.body(), "error": redact.paths(str(e))}, HTTPStatus(e.status))
+            self._answer_error({**e.body(), "error": redact.paths(str(e))}, HTTPStatus(e.status))
         except app_users.TryLater as e:  # too many tries, or every hashing slot taken
             self._retry_after = e.seconds
             busy = isinstance(e, app_users.ServerBusy)
             status = HTTPStatus.SERVICE_UNAVAILABLE if busy else HTTPStatus.TOO_MANY_REQUESTS
-            self._json({"error": redact.paths(str(e))}, status)
+            self._answer_error({"error": redact.paths(str(e))}, status)
         except app_users.SignInError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.AccountError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.FORBIDDEN)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.FORBIDDEN)
         except NoDatabase:  # a new account: it has no jobs to read yet
-            self._json({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
+            self._answer_error({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
         except survey.SurveyError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.CredentialError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
         except _ClientGone:
             raise  # no answer can reach it: handle() ends the request
         except OSError:  # its text names the file, and so the server's folders
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
-            self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self._answer_error({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except (DBError, PrefsError, survey.OnboardingError) as e:
             # its text may name a file: the page gets the name alone, the log the whole error
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception as e:  # noqa: BLE001 - a bug: the page still gets an answer
+            # The whole error goes to the log, but no AI key it may quote, nor the query, which
+            # may hold a sign-in's one-time code.
+            logging.getLogger(__name__).error(
+                "%s %s failed\n%s",
+                self.command,
+                redact.saved(self.path.split("?", 1)[0]),
+                redact.saved("".join(traceback.format_exception(e))),
+            )
+            self._answer_error({"error": SERVER_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def flush_headers(self) -> None:
+        self._answering = True
+        super().flush_headers()
+
+    def _answer_error(self, data, status: HTTPStatus) -> None:
+        """Answer a request that failed. Once an answer has begun to go out nothing can follow
+        it, so the connection only ends; headers still held back are dropped for this answer's."""
+        if self._answering:
+            self.close_connection = True
+            return
+        self._headers_buffer = []
+        self._json(data, status)
 
     # --- the server's own sign-in (App.users) ---
 
@@ -2737,7 +2763,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._open(body))
         elif path == "/api/runs/answer":
             self._json({"run": self._answer(body)})
-        elif path in PACKET_POSTS and (path != "/api/review/revise" or "job_id" in body):
+        elif path in PACKET_POSTS and (
+            path != "/api/review/revise" or (isinstance(body, dict) and "job_id" in body)
+        ):
             self._packets(path, body)
         elif path == "/api/review/revise":
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
@@ -3948,9 +3976,10 @@ class Handler(BaseHTTPRequestHandler):
         piece_pdf = piece_pdf or (what.removesuffix(".pdf") if what.endswith(".pdf") else "")
         known = what in ("", REVIEW_ZIP, REVIEW_PDF_ZIP) or piece_pdf in PIECE_LABELS
         known = known or what.startswith(IMAGE)
-        if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
+        number = _path_id(job_id)
+        if number is None or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
-        row, folder = self._packet(int(job_id))
+        row, folder = self._packet(number)
         if what.startswith(IMAGE):
             self._review_image(folder, what.removeprefix(IMAGE))
             return
@@ -4302,9 +4331,10 @@ class Handler(BaseHTTPRequestHandler):
     def _download(self, rest: str) -> None:
         """GET PACKET_PATH<job id>/<file name>: one of packet_files, as an attachment."""
         job_id, _, name = rest.partition("/")
-        if not job_id.isdigit() or not _is_id(int(job_id)):
+        number = _path_id(job_id)
+        if number is None:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
-        _, folder = self._packet(int(job_id))
+        _, folder = self._packet(number)
         name = unquote(name)
         if name not in packet_files(folder):  # a listed name is a plain file in the folder
             raise _Refused(HTTPStatus.NOT_FOUND, "no such file in the packet")
@@ -4697,8 +4727,18 @@ def _texts(body) -> Callable[[str], str]:
     return text
 
 
+MAX_ID = 2**63 - 1  # the largest id SQLite can hold
+
+
 def _is_id(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= MAX_ID
+
+
+def _path_id(text: str) -> int | None:
+    """The id a path names, or None for text that can't be one."""
+    if not (text.isascii() and text.isdigit()) or len(text) > len(str(MAX_ID)):
+        return None
+    return int(text) if _is_id(int(text)) else None
 
 
 def _job_ids(body) -> list[int]:
