@@ -2153,7 +2153,7 @@ def test_the_private_roots_are_the_servers_own_data_and_env(tmp_path):
 
 def test_the_runner_sandboxes_the_agent_to_read_only_its_packet(monkeypatch, tmp_path):
     """The headless run's sandbox denies the runner's private roots and re-opens only the
-    packet it runs in."""
+    packet it runs in (and the agents' uv cache)."""
     monkeypatch.setattr(agent, "WINDOWS", False)
     monkeypatch.setattr(agent, "LINUX", False)
     monkeypatch.delenv("JOB_PIPELINE_AGENT_SANDBOX", raising=False)
@@ -2171,7 +2171,7 @@ def test_the_runner_sandboxes_the_agent_to_read_only_its_packet(monkeypatch, tmp
     argv = seen["argv"]
     files = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
     assert str(profiles.resolve()) in files["denyRead"]
-    assert files["allowRead"] == [str(packet.resolve())]
+    assert files["allowRead"] == [str(tmp_path / "agent-uv"), str(packet.resolve())]
 
 
 # ---------------------------------------------------------------- one-page check

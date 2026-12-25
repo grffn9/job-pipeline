@@ -116,23 +116,27 @@ limits back it up:
   settings. Copilot gets only the one GitHub token it signs in with. Claude on Bedrock or
   Vertex can't sign in this way, since cloud credentials stay out.
 - **OS sandbox (macOS and Linux, headless claude)**: every shell command runs in Claude Code's
-  sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, which you install), writing only
-  to the packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and
-  never reading common credential stores such as `~/.ssh` or `~/.aws`, the profiles folder
-  (every ui account's files), the applications folder, the project's `.env` or the server's own
-  job database (and its journal), runs folder, prefs and applicant files (`JOB_PIPELINE_DB`,
-  `JOB_PIPELINE_RUNS`, `JOB_PIPELINE_PREFS`, `JOB_PIPELINE_APPLICANT`, else `jobs.db`, `runs/`,
-  `prefs.yaml` and `applicant.yaml`, plus any `--db` or `--prefs` given; a ui account's run is
-  kept from both its own and the server's): of those it reads only the packet it is building.
-  `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux bubblewrap can only
-  hide a file that exists when the run starts, so one of those files first written during the
-  run (a database journal, say) stays readable, while a new file inside a denied folder stays
-  hidden. If it can't start, the run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
-  says why. The container runs it too, under the repo's own seccomp profile
-  ([docs/DEPLOY.md](DEPLOY.md)). LibreOffice can't start inside it, which is one reason
-  the one-page check runs outside the agent.
-  `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows or for
-  `--interactive` sessions (you approve what runs). Copilot has one of a different kind, below.
+  sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, which you install), writing only to the
+  packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and never
+  reading common credential stores such as `~/.ssh` or `~/.aws`, the profiles folder (every ui
+  account's files), the applications folder, the project's `.env` or the server's own job database
+  (and its journal), runs folder, prefs and applicant files (`JOB_PIPELINE_DB`, `JOB_PIPELINE_RUNS`,
+  `JOB_PIPELINE_PREFS`, `JOB_PIPELINE_APPLICANT`, else `jobs.db`, `runs/`, `prefs.yaml` and
+  `applicant.yaml`, plus any `--db` or `--prefs` given; a ui account's run is kept from both its own
+  and the server's): of those it reads only the packet it is building. Nor can it read the other
+  agents' sign-ins and sessions (`~/.codex`, `~/.gemini`, `~/.copilot`) or their runs' folders in
+  `~/.cache/job-pipeline`, where only the uv cache is open to it. Claude's own folder (`~/.claude`)
+  stays readable. `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux bubblewrap
+  can only hide a file that exists when the run starts, so one of those files first written during
+  the run (a database journal, say) stays readable, while a new file inside a denied folder stays
+  hidden. If it can't start, the run stops rather than going ahead without it: on Linux, apply
+  checks bubblewrap first and says why. The container runs it too, under the repo's own seccomp
+  profile ([docs/DEPLOY.md](DEPLOY.md)).
+  [tests/test_claude_sandbox.py](../tests/test_claude_sandbox.py) tries it with the real CLI and a
+  stand-in for Anthropic's API, on Linux and macOS (CI runs it). LibreOffice can't start inside it,
+  which is one reason the one-page check runs outside the agent. `JOB_PIPELINE_AGENT_SANDBOX=off`
+  turns it off. There is no sandbox on Windows or for `--interactive` sessions (you approve what
+  runs). Copilot has one of a different kind, below.
 
 **Codex builds packets only for a ui account on its own OpenAI key**, headless, and only inside
 its OS sandbox (bubblewrap on Linux, Seatbelt on macOS). It has no list of allowed commands, so

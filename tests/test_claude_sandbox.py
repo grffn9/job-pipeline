@@ -1,0 +1,176 @@
+"""The real Claude Code CLI, its shell held by the sandbox settings agent.sandbox_settings writes. A
+stand-in for Anthropic's API on this machine plays the model, so nothing is spent and no account is
+used: it asks for the commands, and each test reads what came of them. The home folder is made up.
+
+macOS or Linux with the claude CLI, and on Linux bubblewrap and socat (the CI's Claude sandbox jobs
+have them); skipped elsewhere. The uv test also fetches a small package from PyPI.
+"""
+
+import json
+import os
+import shutil
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from job_pipeline import agent, apply
+from job_pipeline.llm import OWN_AGENT_VAR, OWN_KEY_VAR
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("REQUIRE_CLAUDE") and (os.name == "nt" or not shutil.which("claude")),
+    reason="needs macOS or Linux and the claude CLI",
+)
+
+READ = """
+import pathlib, sys
+for name in sys.argv[1:]:
+    path = pathlib.Path(name)
+    try:
+        print(sorted(p.name for p in path.iterdir()) if path.is_dir() else path.read_text())
+    except OSError as e:
+        print("refused", type(e).__name__)
+"""
+
+
+class Model(ThreadingHTTPServer):
+    """The Messages API, asking for `commands` one after another and keeping each result."""
+
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Turn)
+        self.commands, self.results = [], []
+
+
+class Turn(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self.path.startswith("/v1/messages") or "count_tokens" in self.path:
+            self.send_error(404)
+            return
+        results = [
+            part
+            for message in body["messages"]
+            if isinstance(message["content"], list)
+            for part in message["content"]
+            if part["type"] == "tool_result"
+        ]
+        n, commands = len(results), self.server.commands
+        block, delta = {"type": "text", "text": ""}, {"type": "text_delta", "text": "Done."}
+        stop = "end_turn"
+        if any(t["name"] == "Bash" for t in body.get("tools", ())):  # the agent's own turn
+            self.server.results = [json.dumps(r["content"]) for r in results]
+            if n < len(commands):
+                asked = json.dumps({"command": commands[n], "description": "x"})
+                block = {"type": "tool_use", "id": f"toolu_{n}", "name": "Bash", "input": {}}
+                delta = {"type": "input_json_delta", "partial_json": asked}
+                stop = "tool_use"
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        message = {"id": f"msg_{n}", "type": "message", "role": "assistant", "content": [],
+                   "model": body["model"], "stop_reason": None, "stop_sequence": None,
+                   "usage": usage}  # fmt: skip
+        events = (
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+             "usage": usage},
+            {"type": "message_stop"},
+        )  # fmt: skip
+        data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.fixture
+def run(monkeypatch):
+    """go(*commands): one headless build run in a packet, and what each command came to."""
+    # not under /tmp, where Claude Code's sandbox keeps folders of its own
+    cache = Path.home() / ".cache" / "job-pipeline-tests"
+    cache.mkdir(parents=True, exist_ok=True)
+    base = Path(tempfile.mkdtemp(dir=cache)).resolve()
+    home, profiles = base / "home", base / "profiles"
+    packet = profiles / "mine" / "applications" / "1-acme"
+    packet.mkdir(parents=True)
+    (packet / "read.py").write_text(READ, encoding="utf-8")
+    home.mkdir()
+    for var in list(os.environ):
+        if var.startswith(("CLAUDE", "ANTHROPIC_")):
+            monkeypatch.delenv(var)
+    for var in (OWN_KEY_VAR, OWN_AGENT_VAR, "JOB_PIPELINE_AGENT_SANDBOX"):
+        monkeypatch.delenv(var, raising=False)
+    model = Model()
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{model.server_port}")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "made-up")
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+
+    def go(*commands):
+        model.commands = commands
+        runner = apply.Runner([profiles])
+        res = runner.headless(agent.AgentSpec("claude"), "Go.", packet, base / "logs", 240)
+        assert res.returncode == 0 and len(model.results) == len(commands), (res, model.results)
+        return model.results
+
+    yield SimpleNamespace(go=go, home=home, packet=packet, profiles=profiles)
+    model.shutdown()
+    model.server_close()
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def test_its_shell_reads_no_other_agents_files_or_runs(run):
+    caches = run.home / ".cache" / "job-pipeline"
+    secrets = [
+        run.home / ".codex" / "auth.json",
+        run.home / ".gemini" / "oauth_creds.json",
+        run.home / ".copilot" / "session.json",
+        caches / "agent-codex-1" / "config.toml",
+        caches / "agent-copilot-1" / "session.json",
+        run.profiles / "other" / "jobs.db",
+    ]
+    for path in secrets:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("CANARY", encoding="utf-8")
+    (run.home / "notes.txt").write_text("READABLE", encoding="utf-8")
+    (run.packet / "posting.md").write_text("THE POSTING", encoding="utf-8")
+    script = "uv run --no-project python read.py"
+    own, others, listed = run.go(
+        f"{script} posting.md {run.home}/notes.txt",
+        f"{script} {' '.join(map(str, secrets))}",
+        f"{script} {' '.join(str(p.parent) for p in secrets)} {caches}",
+    )
+    assert "THE POSTING" in own and "READABLE" in own  # so a script does read what isn't hidden
+    assert others.count("refused") == len(secrets) and "CANARY" not in others
+    assert not any(p.name in listed for p in secrets) and "agent-codex-1" not in listed
+
+
+def test_uv_still_fetches_a_package_and_reads_it_back_from_its_cache(run):
+    (run.packet / "use.py").write_text("import six; print('GOT', six.__name__)", "utf-8")
+    fetched, cached = run.go(
+        "uv run --no-project --with six python use.py",
+        "uv run --no-project --offline --with six python use.py",
+    )
+    assert "GOT six" in fetched and "GOT six" in cached
+    assert any((run.home / ".cache" / "job-pipeline" / "agent-uv").rglob("six.py"))

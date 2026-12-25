@@ -440,7 +440,15 @@ def test_the_sandboxed_shell_writes_only_the_folder_and_its_own_uv_cache(on_path
     for secret in ("~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc"):
         assert secret in files["denyRead"]
     env = agent.child_env({"PATH": "/bin", "UV_CACHE_DIR": "/home/me/.cache/uv"})
-    assert env == {"PATH": "/bin", "UV_CACHE_DIR": str(tmp_path / "agent-uv")}
+    assert env["UV_CACHE_DIR"] == str(tmp_path / "agent-uv")
+
+
+def test_uv_brings_its_own_certificates_to_claudes_macos_sandbox(posix, monkeypatch):
+    """Claude Code's Seatbelt sandbox refuses the service that checks the system's."""
+    assert agent.child_env({"PATH": "/bin"})["UV_SYSTEM_CERTS"] == "0"
+    assert "UV_SYSTEM_CERTS" not in agent.child_env({"PATH": "/bin"}, backend="copilot")
+    monkeypatch.setattr(agent, "LINUX", True)
+    assert "UV_SYSTEM_CERTS" not in agent.child_env({"PATH": "/bin"})
 
 
 def test_the_sandboxed_shell_reads_no_other_accounts_files_only_its_own_packet(
@@ -459,7 +467,16 @@ def test_the_sandboxed_shell_reads_no_other_accounts_files_only_its_own_packet(
     for path in private:
         assert str(path.resolve()) in files["denyRead"]
     assert "~/.ssh" in files["denyRead"]  # the credential stores stay denied too
-    assert files["allowRead"] == [str(packet.resolve())]
+    assert files["allowRead"] == [str(tmp_path / "agent-uv"), str(packet.resolve())]
+
+
+def test_the_sandboxed_shell_reads_no_other_agents_files_or_runs(on_path, posix, tmp_path):
+    """Neither the other CLIs' sign-ins and sessions nor their runs' folders, which sit beside
+    the uv cache, itself still readable."""
+    files = _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["filesystem"]
+    for hidden in ("~/.codex", "~/.gemini", "~/.copilot", str(tmp_path)):
+        assert hidden in files["denyRead"]
+    assert files["allowRead"] == files["allowWrite"] == [str(tmp_path / "agent-uv")]
 
 
 def test_private_paths_reach_the_sandbox_as_absolute_paths(on_path, posix, tmp_path, monkeypatch):
@@ -471,13 +488,13 @@ def test_private_paths_reach_the_sandbox_as_absolute_paths(on_path, posix, tmp_p
     )
     files = _settings(argv)["sandbox"]["filesystem"]
     assert str((tmp_path / "profiles").resolve()) in files["denyRead"]
-    assert files["allowRead"] == [str((tmp_path / "apps" / "1_x").resolve())]
+    assert str((tmp_path / "apps" / "1_x").resolve()) in files["allowRead"]
 
 
-def test_without_a_packet_the_sandbox_reopens_nothing(on_path, posix):
+def test_without_a_packet_the_sandbox_reopens_only_the_uv_cache(on_path, posix, tmp_path):
     files = _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["filesystem"]
-    assert "allowRead" not in files
-    assert files["denyRead"] == list(agent.SANDBOX_DENY_READ)
+    assert files["allowRead"] == [str(tmp_path / "agent-uv")]
+    assert set(agent.SANDBOX_DENY_READ) < set(files["denyRead"])
 
 
 def test_the_sandbox_can_be_turned_off_explicitly(on_path, posix, monkeypatch):
