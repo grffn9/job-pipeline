@@ -390,6 +390,34 @@ def test_on_linux_bubblewrap_is_probed_as_claude_code_runs_it(linux):
     assert probe[0] == "/usr/bin/bwrap"
     for flag in ("--unshare-user", "--unshare-pid", "--proc"):
         assert flag in probe
+    # and, inside it, the second user namespace Claude Code starts its commands in
+    assert probe[probe.index("--") + 1 :][:2] == ["/usr/bin/unshare", "--user"]
+
+
+def test_on_linux_ubuntus_profile_for_bubblewrap_stops_the_run_saying_so(linux):
+    _, rc, err = linux
+    rc[0], err[0] = 1, "unshare: write failed /proc/self/setgroups: Permission denied\n"
+    with pytest.raises(LLMError) as caught:
+        agent.headless_argv(agent.AgentSpec("claude"))
+    message = str(caught.value)
+    assert "bwrap-userns-restrict" in message and "docs/APPLY.md" in message
+    assert "setgroups: Permission denied" in message
+    assert "JOB_PIPELINE_AGENT_SANDBOX=off" in message
+
+
+def test_without_unshare_only_bubblewrap_itself_is_probed(linux, monkeypatch):
+    probes, _, _ = linux
+    monkeypatch.setattr(
+        agent.shutil, "which", lambda name: None if name == "unshare" else f"/usr/bin/{name}"
+    )
+    agent.headless_argv(agent.AgentSpec("claude"))
+    assert probes[0][-2:] == ["--", "true"]
+
+
+def test_copilots_check_asks_for_no_second_namespace(linux):
+    probes, _, _ = linux
+    agent.check_linux_sandbox(("bwrap",))
+    assert probes[0][-2:] == ["--", "true"]
 
 
 def test_on_linux_a_sandbox_that_cant_start_stops_the_run_before_it_begins(linux):

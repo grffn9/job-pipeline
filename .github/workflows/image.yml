@@ -63,3 +63,22 @@ jobs:
           -e UV_PROJECT_ENVIRONMENT=/tmp/venv
           "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}"
           uv run --frozen pytest -v -p no:cacheprovider tests/test_libreoffice.py
+      # Claude's shell in the image, against a fake Anthropic API: apply's check has to pass where
+      # it works. This host's AppArmor (Ubuntu's profile for bubblewrap, and Docker's own for
+      # containers) and Docker's masks over /proc each stop bubblewrap, so they are lifted here.
+      - name: Test claude's sandbox in the image
+        if: env.PUBLISH != 'true'
+        run: >-
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          && sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+          && docker run --rm
+          --cap-drop ALL
+          --security-opt no-new-privileges:true
+          --security-opt seccomp=deploy/seccomp.json
+          --security-opt apparmor=unconfined
+          --security-opt systempaths=unconfined
+          -v "$PWD/tests:/app/tests:ro"
+          -e REQUIRE_CLAUDE=1
+          -e UV_PROJECT_ENVIRONMENT=/tmp/venv
+          "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}"
+          uv run --frozen pytest -v -p no:cacheprovider tests/test_claude_sandbox.py
