@@ -440,7 +440,15 @@ def test_the_sandboxed_shell_writes_only_the_folder_and_its_own_uv_cache(on_path
     for secret in ("~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc"):
         assert secret in files["denyRead"]
     env = agent.child_env({"PATH": "/bin", "UV_CACHE_DIR": "/home/me/.cache/uv"})
-    assert env == {"PATH": "/bin", "UV_CACHE_DIR": str(tmp_path / "agent-uv")}
+    assert env["UV_CACHE_DIR"] == str(tmp_path / "agent-uv")
+
+
+def test_uv_brings_its_own_certificates_to_claudes_macos_sandbox(posix, monkeypatch):
+    """Claude Code's Seatbelt sandbox refuses the service that checks the system's."""
+    assert agent.child_env({"PATH": "/bin"})["UV_SYSTEM_CERTS"] == "0"
+    assert "UV_SYSTEM_CERTS" not in agent.child_env({"PATH": "/bin"}, backend="copilot")
+    monkeypatch.setattr(agent, "LINUX", True)
+    assert "UV_SYSTEM_CERTS" not in agent.child_env({"PATH": "/bin"})
 
 
 def test_the_sandboxed_shell_reads_no_other_accounts_files_only_its_own_packet(

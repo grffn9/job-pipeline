@@ -237,7 +237,9 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
     (agent_uv_cache), the one place outside the packet the sandbox lets it write. Copilot's
-    sandbox also lets it write copilot's own folder, so its package cache goes there."""
+    sandbox also lets it write copilot's own folder, so its package cache goes there. On macOS
+    claude's uv checks PyPI with the certificates it ships with (or SSL_CERT_FILE's): the
+    sandbox keeps the system's from it."""
     env = os.environ if environ is None else environ
     own = own_keys(env)
     drop = set(API_KEY_VARS)
@@ -265,6 +267,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         if backend == "copilot":
             out.pop("COPILOT_PKG_CACHE_HOME", None)  # it would win over the one set here
             own_places["COPILOT_CACHE_HOME"] = str(copilot_home(env))
+        elif not LINUX:  # Claude Code's sandbox refuses the macOS service that checks certificates
+            own_places["UV_SYSTEM_CERTS"] = "0"
         out = {k: v for k, v in out.items() if k.upper() not in own_places} | own_places
     if backend == "codex" and own is not None and own.get("OPENAI_API_KEY"):
         out[codex_agent.KEY_VAR] = own["OPENAI_API_KEY"]
