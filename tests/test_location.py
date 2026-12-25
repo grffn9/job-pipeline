@@ -698,3 +698,84 @@ def test_judge_onsite_mark_leaves_commute_ranking_unchanged():
 def test_judge_every_workplace_wanted_is_no_filter():
     every = Prefs(workplace=frozenset({"remote", "hybrid", "onsite"}))
     assert judge(["Boston, MA"], every, workplace="onsite").keep
+
+
+# Towns whose own name ends in a state, province or country name.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Port Washington, NY", ("Port Washington", "NY", "US")),
+        ("Fort Washington, Pennsylvania, United States", ("Fort Washington", "PA", "US")),
+        ("Port Washington NY", ("Port Washington", "NY", "US")),
+        ("Port Washington, NY USA", ("Port Washington", "NY", "US")),
+        ("US, NY, Port Washington", ("Port Washington", "NY", "US")),
+        ("US-NY-Port Washington", ("Port Washington", "NY", "US")),
+        ("USA NY Port Washington", ("Port Washington", "NY", "US")),
+        ("Fort Washington, PA", ("Fort Washington", "PA", "US")),
+        ("West New York, NJ", ("West New York", "NJ", "US")),
+        ("West New York New Jersey United States", ("West New York", "NJ", "US")),
+        ("North Wales, PA", ("North Wales", "PA", "US")),
+        ("North Wales PA", ("North Wales", "PA", "US")),
+        ("New Britain, CT", ("New Britain", "CT", "US")),
+        ("New Britain Connecticut", ("New Britain", "CT", "US")),
+        # Not in the known-town list: the state beside the name is enough.
+        ("Mount Washington, KY", ("Mount Washington", "KY", "US")),
+        ("Mount Washington Kentucky", ("Mount Washington", "KY", "US")),
+        ("USA KY Mount Washington", ("Mount Washington", "KY", "US")),
+        ("Little Canada, MN", ("Little Canada", "MN", "US")),
+        ("Little Canada MN", ("Little Canada", "MN", "US")),
+        ("East Berlin, PA", ("East Berlin", "PA", "US")),
+        # With no state beside it, a known town keeps its whole name and stays unplaced.
+        ("Port Washington", ("Port Washington", "", "")),
+        ("New Britain", ("New Britain", "", "")),
+        ("West New York, United States", ("West New York", "", "US")),
+    ],
+)
+def test_parse_town_ending_in_a_state_or_country_name(text, expected):
+    assert where(text) == [expected]
+
+
+# A state or country written after the city is still one, whatever stands beside it.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("MA USA", ("", "MA", "US")),
+        ("Jersey City New Jersey, United States", ("Jersey City", "NJ", "US")),
+        ("Burlington Massachusetts, MA", ("Burlington", "MA", "US")),
+        ("US, MA, Burlington Massachusetts", ("Burlington", "MA", "US")),
+        ("Burlington USA, MA", ("Burlington", "MA", "US")),
+        ("Boston Massachusetts, New York", ("Boston", "MA", "US")),
+        ("Burlington Massachusetts, New York, NY", ("Burlington", "MA", "US")),
+        ("Kitchener Ontario, CA", ("Kitchener", "CA", "US")),
+        ("IN, Mysore India", ("Mysore", "", "IN")),
+        ("Toronto Canada, CA", ("Toronto", "", "CA")),
+    ],
+)
+def test_parse_still_peels_a_state_or_country_after_the_city(text, expected):
+    assert where(text) == [expected]
+
+
+def test_parse_town_ending_in_a_state_name_shares_an_alternatives_state():
+    assert where("Port Washington or Hempstead, NY") == [
+        ("Port Washington", "NY", "US"),
+        ("Hempstead", "NY", "US"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "location,bucket",
+    [
+        ("Port Washington, NY", "tier:Near"),
+        ("Remote, NY", "remote"),
+        ("Remote, WA", "dropped"),
+        ("Port Washington, WI", "other"),
+        ("Port Washington", "unknown"),  # New York's or Wisconsin's
+    ],
+)
+def test_judge_tier_town_ending_in_a_state_name(location, bucket):
+    prefs = Prefs(
+        commute=(("Near", ("Port Washington, NY",)),),
+        remote_from=frozenset({"US"}),
+        filter_countries=frozenset({"US"}),
+    )
+    assert judge([location], prefs).bucket == bucket
