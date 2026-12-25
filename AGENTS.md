@@ -141,7 +141,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sources.yaml with the account's own boards (`cli._sources` for commands and the runs the ui
   starts), which are never written to the shared file; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
-  the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
+  the server's slots, logged as a scan run; every change to the list goes on to
+  `Handler._drop_unticked_scans`, and a scan saves its jobs within `CompanyBook.saving`, so one
+  for a company removed meanwhile saves nothing); its Scan checked companies is `ui.ScanRun`, which
   reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
   and records each outcome in the book too. Each outcome's `left_out` is the jobs that scan left
   out for their link (`scan.Result.link_left_out`: only `link_check.REASONS`, never location or

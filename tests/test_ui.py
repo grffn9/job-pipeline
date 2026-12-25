@@ -1034,6 +1034,34 @@ def test_a_company_rescan_waits_for_a_slot_and_is_logged_as_a_scan_run(tmp_path)
     assert scan == [("scan", "start", ["Acme"]), ("scan", "end", None)]
 
 
+def test_a_queued_rescan_no_longer_wanted_is_dropped_and_can_be_queued_again():
+    fetch = HeldFetch()
+    done = []
+    scans = ui.CompanyScans(fetch, on_done=lambda name, outcome: done.append(name))
+    scans.submit(["Acme", "Zeta", "Globex"])
+    wait_for(lambda: scans.states().get("acme") == "running")
+    scans.keep_only(lambda: ["GLOBEX"])  # the running one isn't stopped
+    assert scans.states() == {"acme": "running", "globex": "queued"}
+    assert scans.submit(["Zeta"]) == ["Zeta"]
+    fetch.release.set()
+    assert scans.wait_idle(10)
+    assert fetch.calls == done == ["Acme", "Globex", "Zeta"]
+
+
+def test_a_rescan_dropped_while_it_waits_for_a_slot_never_runs():
+    fetch = HeldFetch(hold=False)
+    slots = ui.Slots(1)
+    scans = ui.CompanyScans(fetch, slots=slots)
+    with slots.hold():
+        scans.submit(["Acme"])
+        time.sleep(0.1)  # its worker is waiting for the slot
+        scans.keep_only(lambda: [])
+        assert scans.wait_idle(0)
+    scans.submit(["Zeta"])
+    assert scans.wait_idle(10)
+    assert fetch.calls == ["Zeta"]
+
+
 # --- the Companies tab's list: each company, its jobs and how its scans went ---
 
 
@@ -1749,6 +1777,41 @@ def test_a_company_rescanning_shows_as_scanning(site):
     assert companies_of(site)["Zeta"]["status"] == "queued"
     site.rescan.release.set()
     assert site.ws.company_scans.wait_idle(10)
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/companies/remove", {"name": "typo inc"}),
+        ("/api/companies/select", {"name": "typo inc", "selected": False}),
+        ("/api/companies/toggle", {"name": "typo inc"}),
+        ("/api/onboarding/answer", {"step": "companies", "value": [company("Acme")]}),
+    ],
+)
+def test_removing_or_unticking_a_company_drops_its_queued_scan(site, path, body):
+    list_companies(site, company("Acme"), company("Typo Inc"))
+    site.rescan.release.clear()
+    post(site, "/api/companies/rescan", {"names": ["Acme", "Typo Inc"]})
+    wait_for(lambda: site.ws.company_scans.states().get("acme") == "running")
+    status, _, data = post(site, path, body)
+    assert status == 200, data
+    assert site.ws.company_scans.states() == {"acme": "running"}
+    site.rescan.release.set()
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Acme"]
+    assert site.ws.book.entry("Typo Inc")["scan"] is None
+
+
+def test_a_company_removed_while_it_is_scanned_gets_no_outcome(site):
+    list_companies(site, company("Acme"), company("Typo Inc"))
+    site.rescan.release.clear()
+    post(site, "/api/companies/rescan", {"names": ["Typo Inc"]})
+    wait_for(lambda: site.ws.company_scans.states() == {"typo inc": "running"})
+    assert post(site, "/api/companies/remove", {"name": "Typo Inc"})[0] == 200
+    site.rescan.release.set()
+    assert site.ws.company_scans.wait_idle(10)
+    assert "typo inc" not in site.ws.book.entries()
+    assert "Typo Inc" not in companies_of(site)
 
 
 def test_an_unchecked_company_isnt_rescanned(site):
@@ -6454,6 +6517,35 @@ def test_ui_pull_scans_the_surveys_companies_for_its_titles_and_saves_them(finan
                      ("Fidelity", "Budget Analyst", "Budget Analyst")}  # fmt: skip
 
 
+@pytest.mark.parametrize("runner", ["company_scans", "pull"])
+def test_a_scan_of_a_company_removed_meanwhile_saves_no_jobs(
+    finance_board, served, monkeypatch, runner
+):
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    survey_of(FRIEND, titles=["Financial Analyst"], experience="entry",
+              companies=[company("Fidelity"), company("Globex")])  # fmt: skip
+    ws = served.servers[0].app.workspace_for(FRIEND)
+    scanning, release = threading.Event(), threading.Event()
+    real = cli.scan_company
+
+    def held(*args, **kwargs):
+        result = real(*args, **kwargs)
+        assert result.matches  # there is something to save
+        scanning.set()
+        release.wait(10)
+        return result
+
+    monkeypatch.setattr(cli, "scan_company", held)
+    scans = getattr(ws, runner)
+    scans.submit(["Fidelity"]) if runner == "company_scans" else scans.start(["Fidelity"])
+    assert scanning.wait(10)
+    ws.book.remove("Fidelity")
+    release.set()
+    assert scans.wait_idle(10)
+    assert not (folder_of(FRIEND) / "jobs.db").exists()
+    assert ws.book.entries() == {}
+
+
 def test_ui_pull_also_matches_the_drafted_variants_of_the_survey_titles(finance_board, served):
     assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
     app = served.servers[0].app
@@ -6679,7 +6771,8 @@ def test_ui_pull_has_an_ai_find_a_board_missing_from_the_sources_file_then_scans
     assert cli.main(argv) == 0
     app = served.servers[0].app
     survey_of(ME, titles=["Financial Analyst"], experience="entry",
-              companies=[{"name": "Globex", "careers": "https://globex.com/careers"}])  # fmt: skip
+              companies=[{"name": "Globex", "careers": "https://globex.com/careers"},
+                         {"name": "Fidelity"}])  # fmt: skip
     theirs = app.workspace_for(FRIEND).pull  # an account without AI: reported, not found
     theirs.start(["Initech"])
     assert theirs.wait_idle(10)
