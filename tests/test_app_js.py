@@ -4502,6 +4502,119 @@ def test_a_scan_that_ends_as_an_older_companies_answer_is_dropped_still_reloads_
     assert requested(shown, "/api/jobs") == 2
 
 
+def test_an_older_runs_answer_does_not_replace_a_newer_one_or_end_its_build():
+    building = run(1, [12], "running", job=12, step="Tailoring your resume")
+    page = views([job(12)])
+    page["/api/runs"] = [{"runs": []}, {"runs": []}, {"runs": [building]}]
+    steps = [
+        release("/api/runs", 1),
+        {"press": "refresh"},
+        {"press": "refresh"},
+        release("/api/runs", 3),
+    ]
+    before = run_page(page, held=["/api/runs"], actions=steps)
+    assert "Tailoring your resume…" in before["text"]
+    shown = run_page(page, held=["/api/runs"], actions=[*steps, release("/api/runs", 2)])
+    assert "Tailoring your resume…" in shown["text"]
+    # a build that ends reloads the jobs: this one hasn't ended
+    assert requested(shown, "/api/jobs") == requested(before, "/api/jobs")
+
+
+def test_an_older_runs_answer_does_not_bring_back_a_build_that_ended():
+    building = run(1, [12], "running", job=12, step="Tailoring your resume")
+    built = run(1, [12], "done", results={"12": {"state": "built", "message": ""}})
+    page = views([job(12)])
+    page["/api/runs"] = [{"runs": [building]}, {"runs": [building]}, {"runs": [built]}]
+    shown = run_page(
+        page,
+        held=["/api/runs"],
+        actions=[
+            release("/api/runs", 1),
+            {"press": "refresh"},
+            {"press": "refresh"},
+            release("/api/runs", 3),
+            release("/api/runs", 2),
+        ],
+    )
+    assert any("#12's packet is ready" in s for s in shown["text"])
+    assert "Tailoring your resume…" not in shown["text"]
+
+
+def interview_answers(*jobs: dict) -> dict:
+    """The Interview Prep page whose reads answer with each of jobs in turn."""
+    page = interview_views([])
+    empty = page["/api/interviews"]
+    page["/api/interviews"] = [empty | {"jobs": [j]} for j in jobs]
+    return page
+
+
+def test_an_older_interviews_answer_does_not_replace_a_newer_one():
+    old, new = interview_job(company="Older"), interview_job(company="Newer")
+    shown = open_interviews(
+        interview_answers(old, new),
+        [
+            {"press": "interviews-refresh"},
+            release("/api/interviews", 2),
+            release("/api/interviews", 1),
+        ],
+        held=["/api/interviews"],
+    )
+    assert "Newer — ML Engineer" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 2
+
+
+PREP = {"questions": [{"question": "Why Acme?"}], "advice": []}
+
+
+def test_an_interviews_answer_from_before_new_practice_questions_is_asked_again():
+    plain, prepared = interview_job(), interview_job(prep=PREP)
+    page = interview_answers(plain, plain, prepared) | {"/api/interviews/prep": {"prep": PREP}}
+    steps = [
+        release("/api/interviews", 1),
+        {"press": "interviews-refresh"},
+        {"interviewClick": "prep-generate", "id": 7},
+        release("/api/interviews", 2),
+    ]
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "Why Acme?" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 3
+    steps.append(release("/api/interviews", 3))
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "Why Acme?" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 3
+
+
+LOGGED = {"occurred_at": "2026-12-01", "outcome": "Moved on"}
+ADDED = {"scheduled_at": "2026-12-22T10:00", "round": "Screen"}
+
+
+@pytest.mark.parametrize(
+    "path, change",
+    [
+        ("stage", {"interviewStage": 7, "value": "offer"}),
+        ("upcoming", {"interviewForm": "new-upcoming", "id": 7, "values": ADDED}),
+        ("prior", {"interviewForm": "log-prior", "id": 7, "values": LOGGED}),
+    ],
+)
+def test_an_interviews_answer_from_before_a_change_is_not_shown(path, change):
+    page = interview_answers(
+        interview_job(), interview_job(company="Before"), interview_job(company="After")
+    )
+    page[f"/api/interviews/{path}"] = {"stage": "offer", "interview": {"id": 4}}
+    steps = [
+        release("/api/interviews", 1),
+        {"press": "interviews-refresh"},
+        change,
+        release("/api/interviews", 2),
+    ]
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "Before — ML Engineer" not in shown["interviews"]["cards"]["7"]
+    steps.append(release("/api/interviews", 3))
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "After — ML Engineer" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 3
+
+
 def test_only_the_latest_review_asked_for_opens_and_the_typed_request_stays():
     shown = run_page(
         _two_reviews(),

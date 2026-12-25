@@ -141,12 +141,15 @@ async function api(path, body) {
 // --- answers that come late ---
 
 // The server's answers don't always come back in the order they were asked for. Each list the
-// page shows (the jobs, the companies) keeps when, on the page's own count, its latest read was
-// asked, the read it shows was asked, and a change to it was last answered: an answer asked for
-// before either of the last two may hold an older list than the one shown.
+// page shows (the jobs, the companies, the interviews, the runs) keeps when, on the page's own
+// count, its latest read was asked, the read it shows was asked, and a change to it was last
+// answered: an answer asked for before either of the last two may hold an older list than the
+// one shown.
 let clock = 0;
 const jobsSeen = { asked: 0, shown: 0, changed: 0 };
 const companiesSeen = { asked: 0, shown: 0, changed: 0 };
+const interviewsSeen = { asked: 0, shown: 0, changed: 0 };
+const runsSeen = { asked: 0, shown: 0, changed: 0 };
 
 function isStale(seen, began) {
   return began < seen.shown || began < seen.changed;
@@ -4179,7 +4182,9 @@ function activeKey(active) {
 
 async function refreshRuns() {
   if (state.locked) return;
-  const { runs } = await api("/api/runs");
+  const data = await readLatest(runsSeen, () => api("/api/runs"));
+  if (!data) return; // the page already shows newer runs than this answer's
+  const { runs } = data;
   const before = state.active;
   const active = activeJobs(runs);
   state.runs = runs;
@@ -4603,7 +4608,8 @@ function jobName(job) {
 async function loadInterviews() {
   if (state.locked) return;
   try {
-    const data = await api("/api/interviews");
+    const data = await readLatest(interviewsSeen, () => api("/api/interviews"));
+    if (!data) return;
     state.interviews.stages = data.stages && data.stages.length ? data.stages : STAGES;
     state.interviews.jobs = data.jobs || [];
     state.interviews.others = data.others || [];
@@ -4706,6 +4712,7 @@ function stagePicker(job) {
 async function saveStage(job, stage) {
   try {
     const data = await api("/api/interviews/stage", { job_id: job.id, stage });
+    changeAnswered(interviewsSeen, clock);
     job.stage = data.stage;
     toast(`${jobName(job)} is at ${stageLabel(data.stage)}`);
   } catch (e) {
@@ -4818,6 +4825,7 @@ async function saveUpcoming(job, iv, values, form) {
   const body = iv ? { id: iv.id, ...values } : { job_id: job.id, ...values };
   try {
     await api(path, body);
+    changeAnswered(interviewsSeen, clock);
     if (!iv) clearSaved(form);
     else if (state.interviews.editing === iv.id) state.interviews.editing = null;
     toast(iv ? "Interview updated" : "Interview added");
@@ -4853,6 +4861,7 @@ function priorSection(job) {
 async function logPrior(job, values, form) {
   try {
     await api("/api/interviews/prior", { job_id: job.id, ...values });
+    changeAnswered(interviewsSeen, clock);
     clearSaved(form);
     toast("Interview logged");
   } catch (e) {
@@ -4927,6 +4936,7 @@ async function makePrep(job, refresh) {
   renderInterviews();
   try {
     const data = await api(refresh ? "/api/interviews/prep/refresh" : "/api/interviews/prep", { job_id: job.id });
+    changeAnswered(interviewsSeen, clock);
     const shown = state.interviews.jobs.find((j) => j.id === job.id);
     if (shown) shown.prep = data.prep;
     showInterviewAiSetup("");
