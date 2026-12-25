@@ -263,6 +263,46 @@ def test_structured_preview_returns_docs_answers_and_safe_job_metadata(tmp_path)
     assert ans["items"][0]["length"] == "6 words"
 
 
+def test_parse_answers_closes_a_fence_only_on_one_as_long_as_it_opened_with():
+    text = (
+        "## 1. Code?\n\n````text\nBefore\n```python\nrun()\n```\n## 9. not a question\nAfter\n"
+        "`````\n\nLength: 5 words\n\n## 2. Next?\n\n```text\n```sh\nls\n```\n"
+    )
+    first, second = previews.parse_answers(text)
+    assert first["answer"] == "Before\n```python\nrun()\n```\n## 9. not a question\nAfter"
+    assert first["length"] == "5 words"
+    assert (second["number"], second["answer"]) == (2, "```sh\nls")
+
+
+def test_a_draft_cut_short_by_its_own_code_block_does_not_hide_the_next_question():
+    # as answers.md was written before its fence grew past the draft's own
+    text = (
+        "## 1. Code?\n\n```text\nBefore\n```python\nrun()\n```\nAfter\n```\n\nLength: 5 words\n\n"
+        "## 2. Next?\n\n```text\nHere.\n```\n"
+    )
+    assert [i["answer"] for i in previews.parse_answers(text)] == [
+        "Before\n```python\nrun()",
+        "Here.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("Ann_McVey_Cover_Letter.docx", "letter"),
+        ("Ann_McVey_Resume.docx", "resume"),
+        ("Ann_McVey_Notes.docx", "document"),
+        ("Ann_McVey_CV.docx", "resume"),
+        ("cv.docx", "resume"),
+        ("AnnMcVeyCV.docx", "resume"),
+    ],
+)
+def test_a_surname_containing_cv_does_not_change_a_documents_kind(tmp_path, name, kind):
+    make_docx(tmp_path, para("Hello"), name=name)
+    data = previews.Previews(tmp_path / "previews", {}).preview(tmp_path)
+    assert [(d["name"], d["kind"]) for d in data["documents"]] == [(name, kind)]
+
+
 def test_malformed_url_does_not_hide_document_and_answer_previews(tmp_path):
     packet = _build_packet(tmp_path)
     cache = previews.Previews(tmp_path / "previews", {})
