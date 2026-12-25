@@ -59,6 +59,14 @@ def is_job_board(url: str) -> bool:
     )
 
 
+def job_board_refusal(link: str) -> str:
+    """What to tell someone whose job link is on a job board (is_job_board)."""
+    return (
+        f"Direct aggregator URL is not allowed ({link!r}): provide the company's own "
+        "career site or ATS board link instead"
+    )
+
+
 _ITEM = re.compile(r"^(\s*[-*]\s*\[)([ xX])(\]\s*)(.+?)\s*$")
 _HEADING = re.compile(r"^(#{2,6})\s+(.+?)\s*$")
 

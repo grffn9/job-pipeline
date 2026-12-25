@@ -1,6 +1,6 @@
 import pytest
 
-from job_pipeline import edits
+from job_pipeline import edits, manual
 from job_pipeline.edits import EditError, read
 from job_pipeline.models import CATEGORIES
 
@@ -41,6 +41,35 @@ def test_a_link_must_be_a_web_address_or_blank():
     ):
         with pytest.raises(EditError, match="Not a web link for url"):
             read("url", bad)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://www.linkedin.com/jobs/view/123",
+        "https://uk.indeed.com/viewjob?jk=999",
+        "https://www.glassdoor.com/job-listing/ml-engineer-acme-JV_IC1154532.htm",
+    ],
+)
+def test_a_job_board_link_is_refused_with_add_jobs_wording(link):
+    with pytest.raises(manual.EntryError) as adding:
+        manual.clean_link(link)
+    with pytest.raises(EditError) as editing:
+        read("url", link)
+    assert "aggregator" in str(editing.value)
+    assert str(editing.value) == str(adding.value)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://careers.acme.example/jobs/42",
+        "https://boards.greenhouse.io/acme/jobs/42",
+        "https://jobs.lever.co/acme/42?source=linkedin.com",
+    ],
+)
+def test_a_company_or_ats_link_is_accepted(link):
+    assert read("url", link) == link
 
 
 def test_pay_is_read_from_the_way_people_write_it():

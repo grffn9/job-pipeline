@@ -2223,6 +2223,14 @@ def test_a_bad_date_shows_the_error_and_saves_nothing(site):
     assert stored(site, site.ids.ml)["notes"] == "met them at a fair"
 
 
+def test_a_link_corrected_to_a_job_board_shows_the_error_and_saves_nothing(site):
+    before = stored(site, site.ids.ml)
+    body = {"id": site.ids.ml, "url": "https://www.linkedin.com/jobs/view/123"}
+    status, _, data = post(site, "/api/update", body)
+    assert status == 400 and "aggregator URL is not allowed" in data["error"]
+    assert stored(site, site.ids.ml) == before
+
+
 @pytest.mark.parametrize(
     "body",
     [
