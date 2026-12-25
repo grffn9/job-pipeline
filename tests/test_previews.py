@@ -288,6 +288,33 @@ def test_answers_are_shown_with_the_paths_they_were_written_with(tmp_path):
     assert data["job"]["notes"] == "From notes.md"
 
 
+def test_a_documents_text_is_shown_with_the_paths_it_was_written_with(tmp_path):
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    moved = "Moved /v1/users/list to https://api.example.com/v2/users/list"
+    config = "Kept its config in C:\\Users\\Ada Lovelace\\app.toml and /etc/app/app.toml"
+    markup = "&lt;b&gt;Plain&lt;/b&gt; text"
+    table = f"<w:tbl><w:tr><w:tc>{para('Owned /srv/app/api')}</w:tc></w:tr></w:tbl>"
+    body = para(moved.replace("Moved", "Mo\x7fved")) + para(config) + para(markup) + table
+    make_docx(packet, body, name="Resume.docx")
+    job = {"title": "AI Engineer", "notes": "From /srv/app/profiles/acct-123/notes.md"}
+    cache = previews.Previews(tmp_path / "previews", {})
+    cache.approve(packet, note="Read /srv/app/profiles/acct-123/notes.md")
+
+    data = cache.preview(packet, job=job)
+
+    [document] = data["documents"]
+    assert document["text"].splitlines() == [
+        moved,
+        config,
+        "<b>Plain</b> text",
+        "Owned /srv/app/api",
+    ]
+    # what isn't the document's own words still has server paths cut
+    assert data["job"]["notes"] == "From notes.md"
+    assert data["approval"]["note"] == "Read notes.md"
+
+
 def test_parse_answers_closes_a_fence_only_on_one_as_long_as_it_opened_with():
     text = (
         "## 1. Code?\n\n````text\nBefore\n```python\nrun()\n```\n## 9. not a question\nAfter\n"
