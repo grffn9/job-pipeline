@@ -268,7 +268,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort",
                  "size_sort"}  # fmt: skip
-    not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
+    # position: the order the rows show in
+    not_shown = {"can_apply", "can_open", "started", "position"}
     # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials),
     # every place the job lists (Location in full), and which fields were corrected by hand.
     within = {"filtered", "essays", "where_all", "edited"}
@@ -1642,7 +1643,21 @@ def test_the_company_routes_refuse_a_bad_request(site, path, body):
     assert post(site, path, body)[0] == 400
 
 
+def forget_note(site):
+    """Clear the ML job's note, so it is a job the person hasn't started on."""
+    with JobDB(site.db_path) as db:
+        db.update(site.ids.ml, notes="")
+
+
+def test_removing_a_company_keeps_a_job_with_a_note(site):
+    list_companies(site)
+    status, _, data = post(site, "/api/companies/remove", {"name": "Acme"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (0, 4)
+    assert stored(site, site.ids.ml)["notes"] == "met them at a fair"
+
+
 def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
+    forget_note(site)
     list_companies(site)
     post(site, "/api/companies/notes", {"name": "Acme", "notes": "x"})
     status, _, data = post(site, "/api/companies/remove", {"name": "acme"})
@@ -1669,6 +1684,7 @@ def test_the_jobs_view_says_which_jobs_are_started(site):
 
 
 def test_a_company_only_in_stored_jobs_can_take_notes_be_added_or_be_removed(site):
+    forget_note(site)
     with JobDB(site.db_path) as db:
         insert(db, title="Solo Role", company="Solo")
     list_companies(site, company("Zeta"))
@@ -8826,6 +8842,7 @@ def test_the_removed_jobs_list_leaves_out_unticked_companies_like_the_table(site
 def dead_links(site, monkeypatch):
     """Fake links: the ML Engineer's leads nowhere and Zeta's first one can't be read; every
     link checked is recorded in .asked."""
+    forget_note(site)
     asked = []
     reasons = {
         "https://example.com/ML-Engineer": link_check.MISSING,
