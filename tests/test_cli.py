@@ -13,6 +13,7 @@ from openpyxl import Workbook, load_workbook
 from job_pipeline import boards, cli, edits, file_lock, link_check, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.companies import load_sources, parse_checklist
+from job_pipeline.company_book import CompanyBook
 from job_pipeline.db import JobDB
 from job_pipeline.match import Target
 from job_pipeline.models import Company, Job
@@ -3819,3 +3820,91 @@ def test_a_ui_run_on_its_own_ai_builds_with_the_agent_its_own_ai_signs_in(signed
     out = cli._on_own_key(argv, signed_in)
     assert out[out.index("--llm") + 1] == llm_flag
     assert ("--model" in out) == (llm_flag == "claude")  # a model named for the other agent goes
+
+
+# --- an account's own boards, kept in its survey folder, never in the shared sources.yaml ---
+
+
+def keep_board(paths, name, board, where="sources.yaml"):
+    """Give an account its own board for name, as its rescan (sources.yaml) or adding the
+    company by link (companies.json) keeps it."""
+    entry = {"source": "greenhouse", "board": board}
+    if where == "sources.yaml":
+        paths.onboarding.mkdir(parents=True, exist_ok=True)
+        (paths.onboarding / where).write_text(json.dumps({name: entry}), encoding="utf-8")
+    else:
+        CompanyBook(paths.onboarding).add(name, source=entry)
+
+
+@pytest.mark.parametrize("where", ["sources.yaml", "companies.json"])
+@pytest.mark.parametrize("by", ["--account", "the ui"])
+def test_a_scan_of_an_accounts_companies_uses_its_own_boards(
+    project, scanner, monkeypatch, capsys, where, by
+):
+    scanner.matches["Globex"] = [Job("Globex", "Analyst", "https://globex/1")]
+    pat = make_account(project, "pat@example.com", [])
+    sam = make_account(project, "sam@example.com", [])
+    keep_board(pat, "Globex", "globex", where)
+    for paths in (pat, sam):
+        picks = [{"name": "Globex", "selected": True}]
+        onboarding.Onboarding(paths.onboarding).answer("companies", picks)
+    shared = (project / "sources.yaml").read_bytes()
+
+    def scan(paths, email):
+        if by == "--account":
+            return run(project, "scan", "--account", email, "--survey-companies")
+        with monkeypatch.context() as m:  # the flags and settings the ui's scan runs get
+            for var, value in paths.environ().items():
+                m.setenv(var, value)
+            return run(project, "scan", "--survey", str(paths.onboarding), "--survey-companies")
+
+    assert scan(pat, "pat@example.com") == 0
+    with JobDB(pat.db) as db:
+        assert [r["company"] for r in db.list()] == ["Globex"]
+    assert "No sources.yaml entry" not in capsys.readouterr().out
+    assert scan(sam, "sam@example.com") == 0  # another account never sees the board
+    assert "No sources.yaml entry (skipped): Globex" in capsys.readouterr().out
+    assert (project / "sources.yaml").read_bytes() == shared
+
+
+def test_an_accounts_own_board_wins_over_the_shared_one_under_the_shared_name(tmp_path):
+    pat = make_account(tmp_path, "pat@example.com", [])
+    keep_board(pat, "ACME", "pats-acme")
+    shared = {"Acme": {"source": "none"}, "Zeta": {"source": "greenhouse", "board": "zeta"}}
+    assert CompanyBook(pat.onboarding).with_boards(shared) == {
+        "Acme": {"source": "greenhouse", "board": "pats-acme"},
+        "Zeta": {"source": "greenhouse", "board": "zeta"},
+    }
+    assert shared["Acme"] == {"source": "none"}  # left as it was
+
+
+def test_a_scan_with_no_shared_sources_file_still_says_so(project, capsys):
+    (project / "sources.yaml").unlink()
+    assert run(project, "scan") == 2
+    assert "sources.yaml" in capsys.readouterr().out
+
+
+def test_apply_reads_the_posting_from_the_accounts_own_board(applying):
+    pat = make_account(cli.ROOT, "pat@example.com", [Job("Globex", "Analyst", "https://globex/1")])
+    upload_resume(pat)
+    keep_board(pat, "Globex", "globex")
+    sources = str(applying.tmp / "sources.yaml")
+    assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 0
+    assert applying.built[0].entry == {"source": "greenhouse", "board": "globex"}
+
+
+def test_read_form_opens_the_form_on_the_accounts_own_board(reading, monkeypatch):
+    make_account(cli.ROOT, "sam@example.com", [Job("Globex", "Analyst", "https://globex/1")])
+    pat = make_account(cli.ROOT, "pat@example.com", [Job("Globex", "Analyst", "https://globex/1")])
+    keep_board(pat, "Globex", "globex")
+    entries = []
+
+    def apply_url(row, entry):
+        entries.append(entry)
+        return row["url"]
+
+    monkeypatch.setattr(cli.posting, "apply_url", apply_url)
+    sources = str(reading.tmp / "sources.yaml")
+    for email in ("pat@example.com", "sam@example.com"):
+        assert cli.main(["read-form", "1", "--account", email, "--sources", sources]) == 0
+    assert entries == [{"source": "greenhouse", "board": "globex"}, None]

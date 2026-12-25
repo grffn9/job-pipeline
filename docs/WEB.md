@@ -528,6 +528,10 @@ postings; a careers site the AI reads instead needs a public link) and only then
 `### Added in Setup`, and scanned. Each company's row on the priorities screen says which board
 was found and how many jobs it gave, or why none was found.
 
+A board found by adding or rescanning one company on the Companies tab is kept with the account
+instead. Its scans, applies and form reads use it too, as do commands given `--account`; other
+accounts never see it.
+
 Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
 any answer after that, or commute tiers drafted later, updates them):
 

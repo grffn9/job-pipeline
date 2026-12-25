@@ -1957,13 +1957,7 @@ class Workspace:
         base = {
             str(k): dict(v) for k, v in (self.sources() or {}).items() if isinstance(v, Mapping)
         }
-        own = self.book.sources_map() if self.book is not None else {}
-        if not own:
-            return base
-        by_lower = {k.lower(): k for k in base}
-        for name, entry in own.items():
-            base[by_lower.get(name.lower(), name)] = dict(entry)
-        return base
+        return self.book.with_boards(base) if self.book is not None else base
 
     def prerender(self, ids: list[int]) -> None:
         """Render the PDF of each .docx in these jobs' packets now, so the review's first open
