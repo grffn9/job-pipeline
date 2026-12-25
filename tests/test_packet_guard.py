@@ -144,7 +144,7 @@ def test_approve_waits_for_a_run_on_the_packet(packet, held):
     ("route", "pieces"),
     [
         ("generate", {"resume": RESUME, "letter": LETTER, "answers": apply.ANSWERS}),
-        ("tailor", {"resume": RESUME, "letter": LETTER}),
+        ("tailor", {"resume": RESUME, "letter": LETTER, "answers": apply.ANSWERS}),
         ("revise", {"resume": RESUME}),
         ("questions", {"answers": apply.ANSWERS}),
     ],
