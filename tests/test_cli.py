@@ -10,7 +10,17 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import boards, cli, edits, file_lock, link_check, llm, onboarding, router
+from job_pipeline import (
+    agent_fill,
+    boards,
+    cli,
+    edits,
+    file_lock,
+    link_check,
+    llm,
+    onboarding,
+    router,
+)
 from job_pipeline.comp import Pay
 from job_pipeline.companies import load_sources, parse_checklist
 from job_pipeline.company_book import CompanyBook
@@ -3095,15 +3105,14 @@ def test_apply_agent_fill_stops_when_the_person_says_so(blocked, capsys):
     assert len(shows(blocked)) == 1 and len(blocked.agent_runs) == 1
 
 
-def test_apply_agent_fill_does_not_hand_over_a_browser_that_did_not_start(several, capsys):
-    from job_pipeline import agent_fill
-
+@pytest.mark.parametrize("blocker", agent_fill.NOT_CLEARABLE)
+def test_apply_agent_fill_does_not_hand_over_what_a_person_cannot_clear(several, capsys, blocker):
     ready(several, 3, "3_Acme_AIEngineer")
-    several.stopped["77"] = [agent_fill.NO_TOOLS]
+    several.stopped["77"] = [blocker]
     assert run_apply(several, "3", "--agent-fill") == 1
     assert shows(several) == [] and len(several.agent_runs) == 1
     out = capsys.readouterr().out
-    assert agent_fill.NO_TOOLS in out and "filled in visible browser" not in out
+    assert blocker in out and "filled in visible browser" not in out
 
 
 def test_apply_agent_fill_gives_up_after_handing_over_a_few_times(blocked, capsys):
