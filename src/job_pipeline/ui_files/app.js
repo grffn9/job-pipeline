@@ -1711,7 +1711,8 @@ function openColumnMenu(key, e) {
   const shown = state.shown;
   const at = shown.findIndex((c) => c.key === key);
   const hidden = state.columns.filter((c) => state.hidden.has(c.key));
-  const item = (text, disabled, act) =>
+  // An action redraws the header: the keyboard goes to focusKey's sort button, not the hidden menu.
+  const item = (text, disabled, act, focusKey = key) =>
     el("button", {
       type: "button",
       role: "menuitem",
@@ -1721,11 +1722,13 @@ function openColumnMenu(key, e) {
       onclick: () => {
         closeColumnMenu();
         act();
+        focusHeader(focusKey);
       },
     });
   const sep = () => el("div", { class: "column-menu-sep", role: "separator" });
+  const neighbour = shown[at + 1] || shown[at - 1]; // none when it is the only one: Hide is off
   const items = [
-    item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true)),
+    item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true), neighbour?.key),
     item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
     item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
   ];
@@ -1747,11 +1750,13 @@ function closeColumnMenu(back = false) {
   menu.hidden = true;
   const key = columnMenuFor;
   columnMenuFor = null;
-  if (back && key !== null) {
-    const th = $("#grid thead").querySelector(`th[data-key="${key}"]`);
-    const sort = th && th.querySelector("button.sort");
-    if (sort) sort.focus();
-  }
+  if (back && key !== null) focusHeader(key);
+}
+
+// Put the keyboard on a column's sort button, or on the table when that column isn't shown.
+function focusHeader(key) {
+  const sort = $("#grid thead").querySelector(`th[data-key="${key}"]`)?.querySelector("button.sort");
+  (sort || $("#grid-wrap")).focus();
 }
 
 function setHidden(keys, hide) {
@@ -1790,7 +1795,7 @@ function openCellMenu(cell, td, e) {
     tabindex: "-1",
     text: "Let scans update this again",
     onclick: () => {
-      closeCellMenu(false);
+      closeCellMenu(true);
       unmarkEdited(job, col, fields);
     },
   });
