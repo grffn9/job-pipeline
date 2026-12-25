@@ -792,6 +792,7 @@ NOTES = "notes.md"
 REVISIONS = "old-revisions"
 MAX_VERSIONS = 10  # versions kept per piece: the oldest is deleted when a newer one is kept
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
+NO_DRAFT = "(no draft: write this one yourself)"  # under a question answers.md has none for
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
 QUESTIONS_FILE = f"{WORK}/questions.json"  # where a run that can ask saves its questions
 # The documents this packet's last build checked (with the prompt and reply that made each),
@@ -2263,7 +2264,7 @@ class _Job:
             if about := _line(f.description):
                 lines += [f"Help text: {about}", ""]
             if not draft:
-                lines += ["(no draft: write this one yourself)", ""]
+                lines += [NO_DRAFT, ""]
                 continue
             fence = "```"
             while fence in draft:

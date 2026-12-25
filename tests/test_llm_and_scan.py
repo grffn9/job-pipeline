@@ -28,6 +28,9 @@ class FakeBackend:
 def test_extract_json_tolerates_prose_and_fences():
     assert llm.extract_json('Sure! ```json\n[{"a": 1}]\n``` done') == [{"a": 1}]
     assert llm.extract_json('result: {"x": [1, 2]} trailing') == {"x": [1, 2]}
+    code = {"answer": 'Run:\n```json\n{"a": 1}\n```\nor ```{}``` inline.'}  # fences in a value
+    for reply in ("%s", "\n%s\n", "```json\n%s\n```", "Sure! ```\n%s\n``` done"):
+        assert llm.extract_json(reply % json.dumps(code)) == code
     with pytest.raises(llm.LLMError):
         llm.extract_json("no json here")
 
