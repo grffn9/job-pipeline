@@ -24,7 +24,12 @@ def test_title_and_company_are_trimmed_and_never_blank(key):
 
 def test_a_date_is_stored_as_iso_and_blank_clears_it():
     assert read("deadline", "12/01/2026") == "2026-12-01"
+    for text in ("Sept 30, 2026", "Sept. 30, 2026", "September 30th, 2026", "sep 30 2026"):
+        assert read("deadline", text) == "2026-09-30"
     assert read("deadline", "") is None
+    for text in ("September 31st, 2026", "Septic 30, 2026", "Sept 30"):
+        with pytest.raises(EditError, match="Not a date for deadline"):
+            read("deadline", text)
     with pytest.raises(EditError, match="Not a date for deadline"):
         read("deadline", "soon")
 
