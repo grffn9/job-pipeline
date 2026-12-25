@@ -81,6 +81,12 @@
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs opens
   }
 
+  // Read the jobs table again, in the background: more jobs were saved, or the answers it is
+  // ranked by changed.
+  function reloadJobs() {
+    if (window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+  }
+
   function applyVariants(view) {
     survey.variants = view.title_variants || survey.variants;
     if ("variants_drafting" in view) survey.variantsDrafting = view.variants_drafting;
@@ -1368,7 +1374,7 @@
     const jobs = pulledJobs(pull);
     const more = survey.pulledJobs !== null && jobs > survey.pulledJobs;
     survey.pulledJobs = jobs;
-    if (more && window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+    if (more) reloadJobs();
   }
 
   // Poll a running pull until it ends, on any screen or tab: its panel is redrawn while it is
@@ -1935,7 +1941,7 @@
     survey.busy = true;
     try {
       applyView(await api("/api/onboarding/use-answers", {}));
-      if (window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+      reloadJobs();
     } catch (e) {
       survey.profileSync = { ...(survey.profileSync || {}), error: `Couldn't use your answers: ${e.message}` };
     }
@@ -2135,11 +2141,12 @@
       applyView(view);
       if (survey.complete && !survey.editing && window.jobPipeline) {
         // The last question set the profile up and the company list is saved, so the server
-        // can now run the real scan. It continues in the background. The jobs view is read
-        // again for the answers now saved (Download my data has something to take).
+        // can now run the real scan. It continues in the background.
         window.jobPipeline.scanSelected().catch(() => {});
-        if (window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
       }
+      // The jobs view is read again for the answers now saved: a new ranking, and Download my
+      // data has something to take.
+      if (survey.complete) reloadJobs();
       survey.busy = false;
       if (survey.editing) closeEditor();
       else advance();
@@ -2157,6 +2164,7 @@
     survey.busy = true;
     try {
       applyView(await api("/api/onboarding/skip", { step: step.id }));
+      if (survey.complete) reloadJobs();
       survey.busy = false;
       if (survey.editing) closeEditor();
       else advance();

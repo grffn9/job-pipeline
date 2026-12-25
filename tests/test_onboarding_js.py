@@ -538,6 +538,33 @@ def test_a_skippable_answer_can_be_skipped_from_its_editor():
     assert question("cover_letter") not in shown["text"]
 
 
+SAVE_TITLES = ["click:Edit Job titles", "submit"]
+SKIP_LETTER = ["click:Edit Cover letter style", "click:Skip: use a standard style"]
+
+
+@pytest.mark.parametrize("actions", [SAVE_TITLES, SKIP_LETTER])
+def test_an_answer_changed_on_the_profile_reloads_the_jobs_table(actions):
+    assert run_survey(DONE, actions[:1])["reloads"] == 0  # opening the editor changes nothing
+    shown = run_survey(DONE, actions)
+    assert shown["reloads"] == 1  # ranked again by the new answers
+    assert shown["scans"] == 0
+
+
+@pytest.mark.parametrize(("actions", "path"), [(SAVE_TITLES, "answer"), (SKIP_LETTER, "skip")])
+def test_a_change_the_server_refused_leaves_the_jobs_table_alone(actions, path):
+    refused = {f"POST /api/onboarding/{path}": {"fails": "try later"}}
+    shown = run_survey(DONE | refused, actions)
+    assert "try later" in shown["error"]
+    assert shown["reloads"] == 0
+
+
+def test_an_answer_saved_or_skipped_during_setup_does_not_reload_the_jobs_table():
+    before = {i: ["x"] for i in IDS[: IDS.index("cover_letter")]}
+    views = {"*": survey_view(before, at="cover_letter")}
+    assert run_survey(views, [SKIP_LETTER[1]])["reloads"] == 0
+    assert run_survey({"*": survey_view({}, at="titles")}, ["submit"])["reloads"] == 0
+
+
 def test_an_unneeded_question_left_unanswered_is_answered_in_place():
     answers = {k: v for k, v in ALL_ANSWERED.items() if k != "causes"}
     view = survey_view(answers, at=None, complete=True)
