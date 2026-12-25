@@ -4,7 +4,8 @@
 //    fake_timers?: bool, connected?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
 // path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again;
-// {"fails": message} refuses the request with that error.
+// {"fails": message} refuses the request with that error; {"held": view} answers view only at a
+// "release" action.
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, and "set:<id>=<value>" types value into the input with that id.
@@ -134,6 +135,7 @@ async function main() {
     : setTimeout;
   const cancel = fakeTimers ? (id) => (pending.delete(id) ? undefined : clearTimeout(id)) : clearTimeout;
   const served = {};
+  const held = []; // requests waiting for a "release" action
   const calls = [];
   const posted = [];
   let scans = 0;
@@ -147,6 +149,10 @@ async function main() {
     if (view && Array.isArray(view.sequence)) {
       const n = (served[found] = (served[found] || 0) + 1);
       view = view.sequence[Math.min(n, view.sequence.length) - 1];
+    }
+    if (view && view.held) {
+      await new Promise((r) => held.push(r));
+      view = view.held;
     }
     return { ok: true, json: async () => view };
   };
@@ -180,6 +186,8 @@ async function main() {
       const due = [...pending.values()];
       pending.clear();
       for (const fn of due) fn();
+    } else if (action === "release") {
+      for (const answer of held.splice(0)) answer();
     } else if (action === "timer") {
       const [id, fn] = [...pending][0] || [];
       pending.delete(id);

@@ -10,6 +10,8 @@
 (() => {
   const PULL_POLL = 1200;
   const COMMUTE_POLL = 3000;
+  const MISSIONS_PATH = "/api/onboarding/missions"; // GET how rating the jobs against new causes stands
+  const MISSIONS_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
   const VARIANTS_PATH = "/api/onboarding/variants"; // GET them; POST .../add, /remove or /draft
@@ -44,6 +46,10 @@
     commute: null, // the commute tiers around the saved home: {state, home, sizes, error}
     commuteBox: null,
     commuteTimer: null,
+    commuteAsked: 0, // counts the requests about it: only the latest one's answer is shown
+    missions: null, // rating the stored jobs against new causes: {state, rated}
+    missionsSeen: 0, // counts its answers: a poll asked before the last one is out of date
+    missionsTimer: null,
     variants: {}, // the other ways each job title is written: {title: [variant]}
     variantsDrafting: false, // the AI is drafting some in the background
     variantsBusy: "", // the title whose list the AI is drafting again
@@ -78,6 +84,7 @@
       letterDrafted: !!view.letter_drafted,
     });
     applyVariants(view);
+    if (view.mission_rating) sawMissions(view.mission_rating);
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs opens
   }
 
@@ -85,6 +92,33 @@
   // ranked by changed.
   function reloadJobs() {
     if (window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+  }
+
+  // Newer word of the rating of stored jobs against new causes: once it ends with new scores the
+  // jobs table is read again. While it runs, on any screen or tab, look again until it ends.
+  function sawMissions(rating) {
+    const before = survey.missions;
+    survey.missions = rating;
+    survey.missionsSeen += 1;
+    if (before && before.state === "running" && rating.state === "done" && rating.rated) reloadJobs();
+    pollMissions();
+  }
+
+  function pollMissions() {
+    clearTimeout(survey.missionsTimer);
+    if (survey.missions.state !== "running") return;
+    survey.missionsTimer = setTimeout(async () => {
+      const seen = survey.missionsSeen;
+      let view = null;
+      try {
+        view = await api(MISSIONS_PATH);
+      } catch {
+        // the server may be restarting; try again next time
+      }
+      if (seen !== survey.missionsSeen) return; // causes saved meanwhile started their own wait
+      if (view) sawMissions(view.mission_rating);
+      else pollMissions();
+    }, MISSIONS_POLL);
   }
 
   function applyVariants(view) {
@@ -1476,42 +1510,50 @@
     fill(box, shown);
   }
 
+  // Ask the server about the commute tiers (with a body: to draft them again) and show its
+  // answer, or what failed(error) makes of a failed request, unless something newer was asked
+  // meanwhile. Tiers that became ready since the last answer rank the jobs, so the Jobs tab
+  // reloads; the first answer only sets where they stand, as in sawPull.
+  async function askCommute(failed, body) {
+    clearTimeout(survey.commuteTimer);
+    const asked = ++survey.commuteAsked;
+    const before = survey.commute;
+    let now;
+    try {
+      now = await api("/api/onboarding/commute", body);
+    } catch (e) {
+      now = failed(e);
+    }
+    if (asked !== survey.commuteAsked) return;
+    survey.commute = now;
+    const wasReady = before && before.state === "ready" && before.home === now.home;
+    if (before && now.state === "ready" && !wasReady) reloadJobs();
+    drawCommute();
+    pollCommute();
+  }
+
+  // Poll a running draft until it ends, on any screen or tab: its panel is redrawn while it is
+  // shown, and the Jobs tab is ranked by the tiers once they are ready.
   function pollCommute() {
     clearTimeout(survey.commuteTimer);
     if (!survey.commute || survey.commute.state !== "drafting") return;
-    survey.commuteTimer = setTimeout(async () => {
-      if (!survey.commuteBox || !survey.commuteBox.isConnected) return; // left the screen
-      try {
-        survey.commute = await api("/api/onboarding/commute");
-      } catch {
-        // the server may be restarting; try again next time
-      }
-      drawCommute();
-      pollCommute();
-    }, COMMUTE_POLL);
+    // After a failed request the server may be restarting: try again next time.
+    survey.commuteTimer = setTimeout(() => askCommute(() => survey.commute), COMMUTE_POLL);
   }
 
-  async function showCommute() {
-    try {
-      survey.commute = await api("/api/onboarding/commute");
-    } catch (e) {
-      survey.commute = { state: "error", home: "", error: e.message };
-    }
-    drawCommute();
-    pollCommute();
+  function showCommute() {
+    return askCommute((e) =>
+      survey.commute && survey.commute.state === "drafting"
+        ? survey.commute // still being waited for: the next poll asks again
+        : { state: "error", home: "", error: e.message },
+    );
   }
 
   async function redraftCommute() {
     const before = survey.commute || {};
     survey.commute = { ...before, state: "drafting", error: "" };
     drawCommute();
-    try {
-      survey.commute = await api("/api/onboarding/commute", {});
-    } catch (e) {
-      survey.commute = { ...before, state: "failed", error: e.message };
-    }
-    drawCommute();
-    pollCommute();
+    await askCommute((e) => ({ ...before, state: "failed", error: e.message }), {});
   }
 
   // --- the summary ---
@@ -2087,8 +2129,7 @@
     const progress = $("#survey-progress");
     if (progress) progress.hidden = atProfile; // no question count on the profile page
     clearTimeout(survey.pickTimer); // a pick only ever submits the screen it was made on
-    clearTimeout(survey.commuteTimer); // a running pull's poll carries on: it feeds the Jobs tab
-    survey.pullBox = null;
+    survey.pullBox = null; // a running pull's or commute draft's poll carries on: it feeds the Jobs tab
     survey.commuteBox = null;
     clearTimeout(survey.variantsTimer);
     survey.variantsBox = null;

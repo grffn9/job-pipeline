@@ -759,6 +759,115 @@ def test_no_commute_status_shows_before_there_is_a_home():
     assert "ommute tiers" not in shown["text"]
 
 
+# --- work that changes the ranking after the answer was saved ---
+
+COMMUTE = "/api/onboarding/commute"
+MISSIONS = "/api/onboarding/missions"
+READY = commute("ready", sizes={"A": 4})
+
+
+def asked(shown: dict, path: str) -> int:
+    return [c["path"] for c in shown["calls"]].count(path)
+
+
+def drafting_tiers(*sequence: dict, actions: list[str]) -> dict:
+    views = DONE | {COMMUTE: {"sequence": list(sequence)}}
+    return run_survey(views, actions, fake_timers=True, connected=True)
+
+
+def test_the_jobs_table_reloads_once_when_the_commute_tiers_are_drafted():
+    drafts = [commute("drafting"), commute("drafting"), READY]
+    assert drafting_tiers(*drafts, actions=["wait"])["reloads"] == 0  # still drafting
+    shown = drafting_tiers(*drafts, actions=["wait"] * 5)
+    assert shown["reloads"] == 1
+    assert asked(shown, COMMUTE) == 3  # nothing left to wait for: no more polls
+
+
+def test_tiers_drafted_before_the_page_opened_are_neither_reloaded_nor_polled():
+    shown = drafting_tiers(READY, actions=["wait"] * 3)
+    assert (shown["reloads"], asked(shown, COMMUTE)) == (0, 1)
+
+
+def test_a_failed_commute_draft_ends_the_polling_without_a_reload():
+    failed = commute("failed", error="over quota")
+    shown = drafting_tiers(commute("drafting"), failed, actions=["wait"] * 3)
+    assert (shown["reloads"], asked(shown, COMMUTE)) == (0, 2)
+    assert "over quota" in shown["text"]
+
+
+def test_a_commute_draft_is_followed_after_its_screen_is_left():
+    before = {i: ["x"] for i in IDS[: IDS.index("personal")]} | {"personal": BASICS}
+    views = {
+        "*": survey_view(before, at="personal"),
+        COMMUTE: {"sequence": [commute("drafting"), READY]},
+    }
+    shown = run_survey(views, ["submit", "wait", "wait"], fake_timers=True, connected=True)
+    assert shown["question"] != question("personal")
+    assert (shown["reloads"], asked(shown, COMMUTE)) == (1, 2)
+
+
+def test_a_late_answer_about_the_old_home_does_not_end_the_wait_for_the_new_one():
+    denver = {"home": "Denver, CO"}
+    shown = drafting_tiers(
+        commute("drafting"),
+        {"held": commute("failed", error="too slow")},  # asked before the new home was saved
+        commute("drafting", **denver),
+        commute("ready", **denver),
+        actions=["wait", *SAVE_TITLES, "release", "wait"],
+    )
+    assert "too slow" not in shown["text"]
+    assert shown["reloads"] == 2  # the save's own, and the new home's tiers
+
+
+SAVE_CAUSES = ["click:Edit Causes", "submit"]
+
+
+def rating(state: str, rated: int = 0) -> dict:
+    return {"mission_rating": {"state": state, "rated": rated}}
+
+
+def saving_causes(*sequence: dict, actions: list[str]) -> dict:
+    views = DONE | {
+        "POST /api/onboarding/answer": DONE["*"] | rating("running"),
+        MISSIONS: {"sequence": list(sequence)},
+    }
+    return run_survey(views, [*SAVE_CAUSES, *actions], fake_timers=True, connected=True)
+
+
+def test_the_jobs_table_reloads_once_when_the_jobs_are_rated_against_new_causes():
+    ratings = [rating("running"), rating("done", 3)]
+    assert saving_causes(*ratings, actions=["wait"])["reloads"] == 1  # the save's own reload
+    shown = saving_causes(*ratings, actions=["wait"] * 4)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (2, 2)
+
+
+@pytest.mark.parametrize("ended", [rating("failed"), rating("done", 0), rating("idle")])
+def test_a_rating_that_changed_nothing_ends_the_polling_without_a_reload(ended):
+    shown = saving_causes(ended, actions=["wait"] * 3)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (1, 1)
+
+
+def test_a_rating_still_running_when_the_page_opens_is_followed_to_its_end():
+    views = DONE | {"/api/onboarding": DONE["*"] | rating("running"), MISSIONS: rating("done", 1)}
+    shown = run_survey(views, ["wait", "wait"], fake_timers=True)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (1, 1)
+
+
+def test_ratings_are_not_polled_when_none_is_running():
+    views = DONE | {"/api/onboarding": DONE["*"] | rating("done", 2)}
+    shown = run_survey(views, ["wait", "wait"], fake_timers=True)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (0, 0)
+
+
+def test_a_late_rating_answer_does_not_end_the_wait_for_newer_causes():
+    shown = saving_causes(
+        {"held": rating("failed")},
+        rating("done", 2),
+        actions=["wait", *SAVE_CAUSES, "release", "wait"],
+    )
+    assert shown["reloads"] == 3  # each save's own, and the newer causes' ratings
+
+
 TYPE_LABELS = dict(onboarding.COMPANY_TYPES)
 TYPE_ORDER = [value for value, _ in onboarding.COMPANY_TYPES]
 BEFORE_TYPES = {i: ["x"] for i in IDS[: IDS.index("company_types")]}

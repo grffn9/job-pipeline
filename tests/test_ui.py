@@ -2781,6 +2781,34 @@ def test_a_failed_rerating_keeps_the_old_scores_and_the_next_save_tries_again(si
     assert rate.calls
 
 
+MISSIONS = "/api/onboarding/missions"
+
+
+@pytest.mark.parametrize("error, ended", [(None, "done"), ("all LLM backends failed", "failed")])
+def test_the_page_is_told_when_a_rerating_runs_and_how_it_ended(site, error, ended):
+    held = []
+    site.app.background = held.append
+    site.app.rate_mission = FakeRater(error=error)
+    assert call(site, "GET", MISSIONS)[2] == {"mission_rating": {"state": "idle", "rated": 0}}
+    body = {"step": "causes", "value": "Clean energy"}
+    running = {"state": "running", "rated": 0}
+    assert post(site, "/api/onboarding/answer", body)[2]["mission_rating"] == running
+    assert call(site, "GET", MISSIONS)[2] == {"mission_rating": running}
+    assert call(site, "GET", "/api/onboarding")[2]["mission_rating"] == running
+    held.pop()()
+    rated = sum(score == 4 for score, _ in missions(site).values())
+    assert bool(rated) is (error is None)
+    now = {"state": ended, "rated": rated}
+    assert call(site, "GET", MISSIONS)[2] == {"mission_rating": now}
+
+
+def test_a_rerating_the_ai_gave_no_scores_for_says_none_were_rated(site):
+    site.app.rate_mission = lambda jobs, causes, own_ai: None  # llm.rate_mission's failed calls
+    save_causes(site, "Clean energy")
+    ended = {"state": "done", "rated": 0}
+    assert call(site, "GET", MISSIONS)[2] == {"mission_rating": ended}
+
+
 def test_causes_saved_during_a_rerating_are_rated_against_by_the_same_run(site):
     held = []
     site.app.background = held.append
@@ -8076,6 +8104,25 @@ def test_a_date_that_cant_be_read_shows_the_error_and_saves_nothing(site, browse
 def reload_jobs(page) -> None:
     """Redraw the table from the server, as a finished scan, run or pull does at any time."""
     page.evaluate("() => window.jobPipeline.loadJobs()")
+
+
+@pytest.mark.parametrize("step, value, cell", [
+    ("personal", BASICS | {"city": "Lowell"}, "td.c-where"),
+    ("causes", "Clean energy", "td.c-mission"),
+])  # fmt: skip
+def test_the_table_shows_background_ranking_work_once_it_ends(site, browser, step, value, cell):
+    set_up_profile(site)
+    held = []
+    site.app.background = held.append
+    site.app.rate_mission = FakeRater(score=5)
+    post(site, "/api/onboarding/answer", {"step": step, "value": value})
+    page = open_page(browser, site)
+    page.wait_for_selector(f"#grid {cell}", state="attached")
+    column = "cell => [...document.querySelectorAll(`#grid ${cell}`)].map((c) => c.textContent)"
+    before = page.evaluate(f"cell => ({column})(cell).join()", cell)
+    (work,) = held
+    work()  # the person is on the Jobs tab, and presses nothing
+    page.wait_for_function(f"([cell, was]) => ({column})(cell).join() !== was", arg=[cell, before])
 
 
 def test_a_table_reload_keeps_a_cell_that_is_being_edited_open(site, browser):
