@@ -3391,9 +3391,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._commute(store)
 
     def _commute(self, store: survey.Onboarding) -> dict:
-        """Where the commute tiers around the saved home stand: none (no home yet), drafting,
-        ready (with each tier's size), failed (with why), idle (not drafted for this home) or
-        unavailable (this account can't use the AI that drafts them)."""
+        """Where the commute tiers around the saved home stand: none (no home yet), drafting
+        (with the sizes of the tiers used until it ends, if any), ready (with each tier's size,
+        and why when drafting them again failed), failed (with why and no tiers),
+        idle (not drafted for this home) or unavailable (this account can't use the AI that
+        drafts them)."""
         place = survey.home(store.answers())
         shown = {"state": "none", "home": place, "sizes": {}, "error": ""}
         if not place:
@@ -3402,11 +3404,13 @@ class Handler(BaseHTTPRequestHandler):
             drafting = (str(store.folder), place) in self.app._drafting
         saved = store.commute() or {}
         tiers = saved.get("tiers")
+        kept = saved.get("home") == place and isinstance(tiers, dict) and tiers
+        if kept:
+            shown["sizes"] = {str(n): len(ps) for n, ps in tiers.items() if isinstance(ps, list)}
         if drafting:
             return shown | {"state": "drafting"}
-        if saved.get("home") == place and isinstance(tiers, dict) and tiers:
-            sizes = {str(n): len(ps) for n, ps in tiers.items() if isinstance(ps, list)}
-            return shown | {"state": "ready", "sizes": sizes}
+        if kept:
+            return shown | {"state": "ready", "error": str(saved.get("error") or "")}
         if saved.get("home") == place and saved.get("error"):
             return shown | {"state": "failed", "error": str(saved["error"])}
         if reason := self._no_ai("Drafting commute tiers"):
