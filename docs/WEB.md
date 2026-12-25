@@ -559,7 +559,9 @@ any answer after that, or commute tiers drafted later, updates them):
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values (old → new)
 and offers **Use my answers instead**, which replaces them in your own files and re-ranks the
-Jobs table. Values the survey wrote earlier are updated freely. To do the same from the command
+Jobs table. Values the survey wrote earlier are updated freely, until you change them in the
+file. (Versions before this rule didn't record which values were yours, so after updating, a
+value already in those files is kept as yours the first time a new answer would change it.) To do the same from the command
 line:
 
 ```sh

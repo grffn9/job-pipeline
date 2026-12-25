@@ -1485,8 +1485,10 @@ class Onboarding:
             return self._shown(data)
 
     def synced(self) -> dict:
-        """What the survey last wrote into prefs.yaml and the applicant profile:
-        {"prefs": {key: value}, "applicant": {dotted key: value}} (from_survey.sync)."""
+        """What the survey itself wrote into prefs.yaml and the applicant profile, never a value
+        the person wrote: {"wrote": {"prefs": {key: value}, "applicant": {key: value}}}, keys
+        dotted when nested (from_survey.sync). Earlier versions saved both files' values without
+        "wrote", the person's own among them."""
         with self._lock:
             return self._read()["synced"]
 
