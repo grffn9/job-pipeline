@@ -408,3 +408,18 @@ def pytest_runtest_makereport(item, call):
         name = re.sub(r"[^\w.-]+", "_", item.nodeid)
         for path in tracer.save(TRACE_DIR / name):
             report.sections.append(("Playwright trace", f"{path}  (view: playwright show-trace)"))
+
+
+@pytest.fixture
+def make_link():
+    """make_link(link, target): a symbolic link, or a skip where this account can't make one
+    (Windows without the privilege)."""
+
+    def make(link: Path, target: Path) -> Path:
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks can't be made here")
+        return link
+
+    return make

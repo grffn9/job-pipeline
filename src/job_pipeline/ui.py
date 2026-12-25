@@ -300,7 +300,7 @@ def own_files(folder: Path) -> list[Path]:
     folder = Path(folder)
     if not folder.is_dir():
         return []
-    found = [p for p in folder.iterdir() if p.is_file() and not p.is_symlink()]
+    found = [p for p in folder.iterdir() if apply.plain_file(p)]
     return sorted((p for p in found if not p.name.startswith(".")), key=lambda p: p.name)
 
 
@@ -550,7 +550,7 @@ def pdf_file(docx: str) -> str:
 def review_checks(folder: Path) -> list[str]:
     """What notes.md's "Review before you submit" lists, one item each; [] for none."""
     try:
-        notes = (Path(folder) / apply.NOTES).read_text(encoding="utf-8")
+        notes = apply.read_plain(Path(folder) / apply.NOTES)
     except (OSError, ValueError):
         return []
     _, found, rest = notes.partition("## Review before you submit\n")
@@ -4094,7 +4094,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._need_agent("Revising your documents", setup_required=True)
         _, folder = self._packet(job_id)
-        if not (folder / apply.piece_file(folder, piece)).is_file():
+        if not apply.plain_file(folder / apply.piece_file(folder, piece)):
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"
             )
@@ -4138,7 +4138,7 @@ class Handler(BaseHTTPRequestHandler):
         self._need_agent("Adding to your documents", setup_required=True)
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
-        if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
+        if piece != "answers" and apply.plain_file(folder / apply.piece_file(folder, piece)):
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
             )

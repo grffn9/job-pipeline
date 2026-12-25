@@ -282,11 +282,13 @@ def _need_unsent(packet_dir: Path, row: Mapping) -> None:
 
 
 def _pieces(packet_dir: Path, pieces: Iterable[str] = REVISABLE) -> dict[str, bytes | None]:
-    """What each piece of the packet holds now; None for one it lacks."""
+    """What each piece of the packet holds now; None for one it lacks (or whose file isn't a
+    plain one: apply.plain_file)."""
     found: dict[str, bytes | None] = {}
     for piece in pieces:
+        path = packet_dir / apply.piece_file(packet_dir, piece)
         try:
-            found[piece] = (packet_dir / apply.piece_file(packet_dir, piece)).read_bytes()
+            found[piece] = path.read_bytes() if apply.plain_file(path) else None
         except FileNotFoundError:
             found[piece] = None
     return found
@@ -1071,7 +1073,7 @@ def _generate(
                 [
                     p.name
                     for p in packet_dir.glob("*_Cover_Letter.docx")
-                    if p.is_file() and not p.is_symlink() and not p.name.startswith("~$")
+                    if apply.plain_file(p) and not p.name.startswith("~$")
                 ]
                 if no_letter
                 else []
@@ -1344,7 +1346,7 @@ def revise_packet(
         person = _person_name(root)
         target_name = apply.piece_file(packet_dir, piece, person)
         target_path = packet_dir / target_name
-        if not target_path.is_file():
+        if not apply.plain_file(target_path):
             raise _NoPacket(f"packet has no {piece} to revise")
 
         if piece == "answers":
