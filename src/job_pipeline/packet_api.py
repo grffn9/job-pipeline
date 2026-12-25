@@ -50,8 +50,7 @@ from xml.sax.saxutils import escape
 from . import apply, onboarding, pages, prompts, redact
 from .db import DBError, JobDB, JobNotFound, NoDatabase
 from .llm import AI_SETUP_REQUIRED, NO_AI, AISetupRequired, LLMError, extract_json
-from .previews import ApprovalRequired, Previews
-from .previews import parse_answers as previews_parse_answers
+from .previews import ApprovalRequired, Previews, answer_sections
 
 __all__ = [
     "APPROVAL_REQUIRED",
@@ -451,12 +450,16 @@ def _write_docx(path: Path, text: str) -> None:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
+    _write_bytes_atomic(path, text.replace("\n", os.linesep).encode("utf-8"))
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
     os.close(fd)
     part = Path(tmp_name)
     try:
-        part.write_text(text, encoding="utf-8")
+        part.write_bytes(data)
         part.replace(path)
     finally:
         part.unlink(missing_ok=True)
@@ -488,7 +491,7 @@ def _coerce_doc_text(value: object) -> str:
 
 
 def _format_answers_md(raw_answers: object) -> str:
-    """Format AI-generated answers into answers.md compatible with previews.parse_answers."""
+    """Format AI-generated answers into answers.md that previews.answer_sections reads back."""
     entries: list[dict] = []
     if isinstance(raw_answers, list):
         for idx, item in enumerate(raw_answers, start=1):
@@ -520,13 +523,50 @@ def _format_answers_md(raw_answers: object) -> str:
         if item["help_text"]:
             lines.append(f"Help text: {item['help_text']}")
         lines.append("")
-        lines.append("```text")
+        fence = "```"
+        while fence in item["answer"]:  # a draft's own code block can't close it
+            fence += "`"
+        lines.append(f"{fence}text")
         lines.append(item["answer"])
-        lines.append("```")
+        lines.append(fence)
         lines.append("")
         lines.append(f"Length: {words} words")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks).rstrip() + "\n"
+
+
+def _with_answers(current: bytes, sections: list[dict], answered: list[dict]) -> bytes:
+    """answers.md's bytes with the answered entries in it: one with a section (a question that
+    was there without a draft) in that section's place, the rest numbered on at the end. Every
+    other byte stays as it was; what is written takes the file's own line endings."""
+    newline = b"\r\n" if b"\r\n" in current else b"\n"
+
+    def block(entries: list[dict]) -> bytes:
+        text = _format_answers_md(entries).replace("\r\n", "\n")
+        return text.encode("utf-8", "replace").replace(b"\n", newline)
+
+    lines = current.splitlines(keepends=True)
+    added = [e for e in answered if e["section"] is None]
+    filled = [e for e in answered if e["section"] is not None]
+    for entry in sorted(filled, key=lambda e: e["section"]["start"], reverse=True):
+        section = entry["section"]
+        gap = [newline] if section["end"] < len(lines) else []
+        lines[section["start"] : section["end"]] = [
+            block([{**entry, "number": section["number"]}]),
+            *gap,
+        ]
+    text = b"".join(lines)
+    if not added:
+        return text
+    if text.strip():
+        if not text.endswith((b"\n", b"\r")):
+            text += newline
+        last = sections[-1] if sections else None
+        if last and last["unclosed"] and not any(e["section"] is last for e in filled):
+            text += last["unclosed"].encode() + newline
+        text += newline
+    first = max((s["number"] for s in sections), default=0) + 1
+    return text + block([{**e, "number": n} for n, e in enumerate(added, first)])
 
 
 def _sanitize_preview(data: dict) -> dict:
@@ -1084,8 +1124,8 @@ def answer_questions(
     ones the packet's answers file already holds (and any ``extracted`` the page read from the
     form), a repeat in other case or punctuation counting once; only the new ones are sent to
     the person's AI, and the packet's answers file then holds every answer, the earlier ones
-    unchanged. Replies with the packet's preview and the merged ``questions``. Refused (409)
-    for a posting with a rule on applicants using AI."""
+    byte for byte as they were. Replies with the packet's preview and the merged ``questions``.
+    Refused (409) for a posting with a rule on applicants using AI."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1111,23 +1151,26 @@ def answer_questions(
         _need_free(packet_dir, job_id, working)
         based_on = _pieces(packet_dir, ["answers"])
         answers_path = packet_dir / apply.ANSWERS
-        entries: list[dict] = []
-        if answers_path.is_file():
-            current = answers_path.read_text(encoding="utf-8", errors="replace")
-            entries = [
-                {
-                    "question": item["question"],
-                    "help_text": item["help_text"],
-                    "answer": item["answer"],
-                }
-                for item in previews_parse_answers(current)
-            ]
+        current = based_on["answers"] or b""
+        # bytes, whose lines end only at \n and \r, so a section's lines are the file's own
+        sections = answer_sections(line.decode("utf-8", "replace") for line in current.splitlines())
+        entries: list[dict] = [
+            {
+                "question": _CONTROL_CHARS.sub("", section["question"]),
+                "help_text": _CONTROL_CHARS.sub("", section["help_text"]),
+                # a question with other text under it has the person's own words: it's answered
+                "answer": section["answer"]
+                or "\n".join(line for line in section["other"] if line != apply.NO_DRAFT),
+                "section": section,
+            }
+            for section in sections
+        ]
         seen = {_question_key(e["question"]) for e in entries}
         for text in (*extracted, *custom):
             key = _question_key(text) or text
             if key not in seen:
                 seen.add(key)
-                entries.append({"question": text, "help_text": "", "answer": ""})
+                entries.append({"question": text, "help_text": "", "answer": "", "section": None})
         for number, entry in enumerate(entries, start=1):
             entry["number"] = number
 
@@ -1161,7 +1204,8 @@ def answer_questions(
                 # Clear any approval BEFORE the answers file changes.
                 cache.clear_approval(packet_dir, reason="answers added")
                 with apply.replacing(packet_dir, [apply.ANSWERS]):
-                    _write_text_atomic(answers_path, _format_answers_md(entries))
+                    answered = [e for e in pending if e["answer"].strip()]
+                    _write_bytes_atomic(answers_path, _with_answers(current, sections, answered))
                     if row.get("packet") != packet_dir.name:
                         with _open_db(root) as db:
                             with db.write():
