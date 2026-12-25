@@ -263,6 +263,31 @@ def test_structured_preview_returns_docs_answers_and_safe_job_metadata(tmp_path)
     assert ans["items"][0]["length"] == "6 words"
 
 
+def test_answers_are_shown_with_the_paths_they_were_written_with(tmp_path):
+    packet = _build_packet(tmp_path)
+    question = "Why move /v1/users/list?"
+    help_text = "See /docs/api/users"
+    draft = (
+        "I moved it from /v1/users/list to /v2/users/list.\n"
+        "Its config went from C:\\Users\\Ada Lovelace\\app.toml to /etc/app/app.toml.\n"
+        "<b>Plain</b> text"
+    )
+    written = (
+        f"## 1. {question}\nHelp text: {help_text}\n\n```text\n{draft}\n```\n\nLength: 17 words\n"
+    )
+    (packet / "answers.md").write_text(
+        written.replace("I moved", "I\x00 \x1bmoved"), encoding="utf-8"
+    )
+    job = {"title": "AI Engineer", "notes": "From /srv/app/profiles/acct-123/notes.md"}
+
+    data = previews.Previews(tmp_path / "previews", {}).preview(packet, job=job)
+
+    assert data["answers"]["text"] == written  # as answers.md has it, less control characters
+    [item] = data["answers"]["items"]
+    assert (item["question"], item["help_text"], item["answer"]) == (question, help_text, draft)
+    assert data["job"]["notes"] == "From notes.md"
+
+
 def test_parse_answers_closes_a_fence_only_on_one_as_long_as_it_opened_with():
     text = (
         "## 1. Code?\n\n````text\nBefore\n```python\nrun()\n```\n## 9. not a question\nAfter\n"

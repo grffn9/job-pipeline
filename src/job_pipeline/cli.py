@@ -2353,17 +2353,23 @@ def _ui_workspace(
         can_propose=lambda: ai or credential.saved(),
     )
 
-    def find_for_rescan(company: str) -> dict:
-        current = on_file()
-        if company.lower() in {k.lower() for k in current}:
-            return onboarding.board_finder(current)(company)
-        return rescan_finder(company)
+    def own_boards_first(find: onboarding.Fetch) -> onboarding.Fetch:
+        """find, asked only for a company with no board in on_file(): a Finder reads just the
+        file it saves to, so alone it would look an account's own board up again."""
+
+        def look_up(company: str) -> dict:
+            current = on_file()
+            if company.lower() in {k.lower() for k in current}:
+                return onboarding.board_finder(current)(company)
+            return find(company)
+
+        return look_up
 
     fetch = onboarding.board_scanner(
-        on_file, scan_for_survey, save, find=finder, saving=book.saving
+        on_file, scan_for_survey, save, find=own_boards_first(finder), saving=book.saving
     )
     rescan_fetch = onboarding.board_scanner(
-        on_file, scan_for_survey, save, find=find_for_rescan, saving=book.saving
+        on_file, scan_for_survey, save, find=own_boards_first(rescan_finder), saving=book.saving
     )
     pull = onboarding.Pull(fetch, on_done=book.record_scan, wanted=book.wanted)
     rescans = ui.CompanyScans(
