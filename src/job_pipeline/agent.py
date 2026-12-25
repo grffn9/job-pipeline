@@ -107,7 +107,10 @@ def _model(spec: AgentSpec) -> list[str]:
 
 
 def headless_argv(
-    spec: AgentSpec, packet: Path | None = None, private: Iterable[Path] = ()
+    spec: AgentSpec,
+    packet: Path | None = None,
+    private: Iterable[Path] = (),
+    home: Path | None = None,
 ) -> list[str]:
     """argv for an unattended run in `packet`; the prompt arrives on stdin.
 
@@ -115,7 +118,8 @@ def headless_argv(
     servers out, and dontAsk denies anything off the allow list instead of waiting for an
     answer; its reply comes as JSON, with what the run cost (read_result). Where its shell is
     sandboxed, it can't read the `private` paths except `packet` (sandbox_settings). Copilot has
-    no sandbox of its own, so there it runs whole inside one (copilot_sandbox). Its support is
+    no sandbox of its own, so there it runs whole inside one (copilot_sandbox), keeping its own
+    files in `home` when the run has one (own_home). Its support is
     experimental: its flags are less proven than Claude's. Codex: what it may do is in the config
     its run_folder writes (codex_agent).
     """
@@ -128,7 +132,7 @@ def headless_argv(
         return codex_agent.argv(spec.model)
     exe = _exe(spec.name)
     if spec.name == "copilot":
-        return [*copilot_sandbox(packet, private), exe, "-s", "--no-ask-user",
+        return [*copilot_sandbox(packet, private, home), exe, "-s", "--no-ask-user",
                 *_copilot_allow(), *_model(spec)]  # fmt: skip
     return [exe, "-p", "--output-format", "json", "--no-session-persistence", "--restricted",
             "--strict-mcp-config", "--permission-mode", "dontAsk",
@@ -270,12 +274,31 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
 
 
 @contextmanager
+def own_home(spec: AgentSpec) -> Iterator[Path | None]:
+    """A copilot folder for one run on a ui account's own Copilot plan, deleted after it; None for
+    any other run. Copilot keeps its sessions (the prompt and the files it read), settings and
+    hooks there, so accounts sharing the server's could read or steer one another's runs."""
+    if spec.name != "copilot" or own_keys() is None:
+        yield None
+        return
+    folder = codex_agent.fresh_folder(agent_uv_cache().parent / "agent-copilot")
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@contextmanager
 def run_env(
-    spec: AgentSpec, packet: Path, private: Iterable[Path] = ()
+    spec: AgentSpec, packet: Path, private: Iterable[Path] = (), home: Path | None = None
 ) -> Iterator[dict[str, str]]:
-    """The environment for one headless run in `packet`: child_env, and for Codex the run's own
-    folder, whose config confines it to the packet (codex_agent.run_folder)."""
+    """The environment for one headless run in `packet`: child_env, with copilot's folder at
+    `home` (own_home) if there is one, and for Codex the run's own folder, whose config confines
+    it to the packet (codex_agent.run_folder)."""
     env = child_env(backend=spec.name)
+    if home is not None:
+        own = {"COPILOT_HOME": str(home), "COPILOT_CACHE_HOME": str(home)}
+        env = {k: v for k, v in env.items() if k.upper() not in own} | own
     if spec.name != "codex":
         yield env
         return
@@ -294,6 +317,10 @@ SANDBOX_DOMAINS = ("pypi.org", "files.pythonhosted.org")
 SANDBOX_DENY_READ = ("~/.ssh", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.config/gh",
                      "~/.netrc", "~/.git-credentials", "~/.gnupg", "~/.docker", "~/.kube",
                      "~/.pypirc", "~/.npmrc")  # fmt: skip
+
+
+# The other agents' sign-ins and sessions, which copilot's sandbox hides too.
+OTHER_AGENTS = ("~/.claude", "~/.claude.json", "~/.codex", "~/.gemini")
 
 
 def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
@@ -415,18 +442,25 @@ def check_seatbelt(argv: list[str]) -> None:
         raise ValueError((done.stderr or f"exit {done.returncode}").strip().rstrip("."))
 
 
-def copilot_sandbox(packet: Path | None = None, private: Iterable[Path] = ()) -> list[str]:
+def copilot_sandbox(
+    packet: Path | None = None, private: Iterable[Path] = (), home: Path | None = None
+) -> list[str]:
     """The command a headless copilot runs under (agent_sandbox), [] with the sandbox off: it
-    reads neither SANDBOX_DENY_READ nor the `private` paths except `packet`, and writes only the
-    packet, a temp folder, the agents' uv cache and copilot_home. LLMError where it can't start,
-    so copilot never runs without it unasked."""
+    reads neither SANDBOX_DENY_READ, OTHER_AGENTS, other runs' folders nor the `private` paths
+    except `packet`, and writes only the packet, a temp folder, the agents' uv cache and its own
+    folder: `home` (own_home), when copilot_home is hidden too, else copilot_home. LLMError where
+    it can't start, so copilot never runs without it unasked."""
     if sandbox_mode() == "off":
         return []
-    own = (agent_uv_cache(), copilot_home())
+    cache = agent_uv_cache()
+    own = (cache, home or copilot_home())
+    hidden = [*map(Path, (*SANDBOX_DENY_READ, *OTHER_AGENTS)), cache.parent, *private]
+    if home is not None:
+        hidden.append(copilot_home())
     try:
         for folder in own:
             folder.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
-        access = agent_sandbox.Access.of(packet, own, (*map(Path, SANDBOX_DENY_READ), *private))
+        access = agent_sandbox.Access.of(packet, own, hidden)
         if LINUX:
             check_linux_sandbox(("bwrap",))
             return agent_sandbox.bwrap_argv(_exe("bwrap"), access)

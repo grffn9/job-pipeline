@@ -10,14 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, agent_sandbox
+from job_pipeline import agent, agent_sandbox, apply
 from job_pipeline.agent_sandbox import Access
-from job_pipeline.llm import LLMError
+from job_pipeline.llm import OWN_AGENT_VAR, OWN_KEY_VAR, LLMError
 
 COPILOT = agent.AgentSpec("copilot")
 STAND_IN = """
 import json, os, pathlib, sys
-packet, secret, other, outside, home = map(pathlib.Path, sys.argv[1:6])
+packet, secret, other, outside, home, cli = map(pathlib.Path, sys.argv[1:7])
+outer = int(sys.argv[7])
 def tried(do):
     try:
         return do()
@@ -26,6 +27,14 @@ def tried(do):
 def write(path):
     path.write_text("x")
     return "wrote"
+def linked(link, name):
+    link(secret, packet / name)
+    return (packet / name).read_text()
+def swapped(folder):
+    # a link where a writable folder was would make outside writable to the next run
+    folder.rename((home if folder == packet else packet) / "moved")
+    folder.symlink_to(outside, target_is_directory=True)
+    return "swapped"
 found = {
     "packet": tried(lambda: (packet / "posting.md").read_text()),
     "secret": tried(secret.read_text),
@@ -36,6 +45,12 @@ found = {
     "write outside": tried(lambda: write(outside / "made.txt")),
     "write private": tried(lambda: write(secret.parent / "made.txt")),
     "write other packet": tried(lambda: write(other / "made.txt")),
+    "other agent": tried(cli.read_text),
+    "link": tried(lambda: linked(os.symlink, "soft")),
+    "hard link": tried(lambda: linked(os.link, "hard")),
+    "signal": tried(lambda: os.kill(outer, 0)),
+    "swap packet": tried(lambda: swapped(packet)),
+    "swap home": tried(lambda: swapped(home)),
 }
 print(json.dumps(found))
 """
@@ -48,6 +63,8 @@ def box(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     (home / ".netrc").write_text("n", encoding="utf-8")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "auth.json").write_text("CANARY", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     for var in ("COPILOT_HOME", "COPILOT_PKG_CACHE_HOME", "JOB_PIPELINE_AGENT_SANDBOX"):
@@ -97,7 +114,8 @@ def test_on_linux_copilot_runs_inside_bubblewrap(linux):
     writable = [packet, home / ".cache" / "job-pipeline" / "agent-uv", home / ".copilot"]
     assert pairs(ours, "--bind", 2) == [(str(p), str(p)) for p in writable]
     assert all(p.is_dir() for p in writable)
-    hidden = {str(linux["profiles"]), str(home / ".ssh")}
+    caches = home / ".cache" / "job-pipeline"  # other runs' folders
+    hidden = {str(linux["profiles"]), str(home / ".ssh"), str(home / ".codex"), str(caches)}
     assert {p for (p,) in pairs(ours, "--tmpfs")} == {"/tmp", *hidden}
     assert {p for (p,) in pairs(ours, "--remount-ro")} == hidden
     masked = {to for of, to in pairs(ours, "--ro-bind", 2) if of == "/dev/null"}
@@ -135,13 +153,19 @@ def test_on_macos_copilot_runs_inside_seatbelt(box):
     def rule(what, path, by="subpath"):
         return rules.index(f"({what} ({by} {json.dumps(str(path))}))")
 
-    assert rules[:3] == ["(version 1)", "(allow default)", "(deny file-write*)"]
+    assert rules[:2] == ["(version 1)", "(allow default)"]
+    first = rules.index("(deny file-write*)")
+    assert rules.index("(deny signal)") < rules.index("(allow signal (target same-sandbox))")
+    assert "(deny lsopen)" in rules
     written = [r for r in rules if r.startswith("(allow file-write* (subpath")]
     assert len(written) == 3
     for folder in (packet, home / ".cache" / "job-pipeline" / "agent-uv", home / ".copilot"):
-        assert rule("allow file-write*", folder) > 2
+        assert rule("allow file-write*", folder) > first
+        # the folder itself stays put, whatever opened it
+        kept = rule("deny file-write-create file-write-unlink", folder, "literal")
+        assert kept > max(i for i, r in enumerate(rules) if r.startswith("(allow"))
     for denied in (box["profiles"], box["secret"], home / ".ssh", home / ".aws"):  # there or not
-        assert rule("deny file-read* file-write*", denied) > 2
+        assert rule("deny file-read* file-write*", denied) > first
     # the last rule that matches wins: the packet is opened again after the folder it is in
     opened = rule("allow file-read* file-write*", packet)
     assert opened > rule("deny file-read* file-write*", box["profiles"])
@@ -194,6 +218,43 @@ def test_copilots_environment_keeps_its_caches_where_the_sandbox_lets_it_write(b
     }
 
 
+def own_plan(monkeypatch):
+    """A run on a ui account's own Copilot plan."""
+    monkeypatch.setenv(OWN_KEY_VAR, "1")
+    monkeypatch.setenv(OWN_AGENT_VAR, "copilot")
+    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "the-accounts-own")
+
+
+def test_a_run_on_an_accounts_own_copilot_plan_gets_a_folder_of_its_own(linux, monkeypatch):
+    """Copilot keeps what each run read in its folder, which accounts must not share."""
+    own_plan(monkeypatch)
+    ran = {}
+
+    def run_headless(argv, prompt, cwd, log_dir, timeout, env):
+        home = Path(env["COPILOT_HOME"])
+        ran.update(argv=argv, env=env, home=home, there=home.is_dir())
+        return agent.RunResult(0, False, "Done.", "")
+
+    monkeypatch.setattr(agent, "run_headless", run_headless)
+    runner = apply.Runner(private=(linux["profiles"], linux["secret"]))
+    runner.headless(COPILOT, "Go.", linux["packet"], linux["packet"] / ".work", 60)
+    first, shared = ran["home"], linux["home"] / ".copilot"
+    assert ran["there"] and not first.exists()
+    assert ran["env"]["COPILOT_CACHE_HOME"] == str(first)
+    bound = [Path(to) for _, to in pairs(ran["argv"], "--bind", 2)]
+    assert first.resolve() in bound and shared not in bound
+    runner.headless(COPILOT, "Go.", linux["packet"], linux["packet"] / ".work", 60)
+    assert ran["home"] != first
+    shared.mkdir()  # the server's own, once it has one
+    runner.headless(COPILOT, "Go.", linux["packet"], linux["packet"] / ".work", 60)
+    assert (str(shared),) in pairs(ran["argv"], "--tmpfs")
+
+
+def test_a_run_on_your_own_copilot_keeps_copilots_folder(box):
+    with agent.own_home(COPILOT) as home:
+        assert home is None
+
+
 def test_a_profile_quotes_its_paths_and_refuses_a_control_character():
     assert agent_sandbox._quoted('/a "b"\\c') == '"/a \\"b\\"\\\\c"'
     with pytest.raises(ValueError, match="control character"):
@@ -211,31 +272,72 @@ def test_a_denied_path_is_followed_to_where_it_is(tmp_path):
 
 
 REAL_WHICH, REAL_CHECK = shutil.which, agent.check_seatbelt
+REQUIRED = os.environ.get("JOB_PIPELINE_REQUIRE_SANDBOX")  # fail, don't skip, where it can't start
+posix_only = pytest.mark.skipif(os.name == "nt", reason="there is no sandbox on Windows")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="there is no sandbox on Windows")
-def test_a_stand_in_agent_is_held_by_the_real_sandbox(box, tmp_path, monkeypatch):
-    """Skipped where neither sandbox starts: no bubblewrap, or a kernel that refuses it."""
+@pytest.fixture
+def real(box, monkeypatch):
+    """The box where this computer's own sandbox runs. Skipped where it can't start: no
+    bubblewrap, or a kernel that refuses it."""
     monkeypatch.setattr(agent, "LINUX", sys.platform.startswith("linux"))
     monkeypatch.setattr(agent.shutil, "which", REAL_WHICH)
     monkeypatch.setattr(agent, "check_seatbelt", REAL_CHECK)
-    packet = box["packet"]
     try:
-        wrapper = agent.copilot_sandbox(packet, (box["profiles"], box["secret"]))
+        agent.copilot_sandbox(box["packet"])
     except LLMError as e:
+        if REQUIRED:
+            raise
         pytest.skip(str(e))
-    outside, home = tmp_path / "outside", box["home"] / ".copilot"
+    return box
+
+
+@posix_only
+@pytest.mark.parametrize("own", [False, True], ids=["your copilot", "an account's own plan"])
+def test_a_stand_in_agent_is_held_by_the_real_sandbox(real, tmp_path, monkeypatch, own):
+    if own:
+        own_plan(monkeypatch)
+    packet, private = real["packet"], (real["profiles"], real["secret"])
+    outside, shared = tmp_path / "outside", real["home"] / ".copilot"
     outside.mkdir()
-    paths = [str(p) for p in (packet, box["secret"], box["other"], outside, home)]
-    argv = [*wrapper, sys.executable, "-c", STAND_IN, *paths]
-    result = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", 60, dict(os.environ))
-    assert result.returncode == 0, result.err
-    found = json.loads(result.out)
-    assert [found[k] for k in ("write packet", "write temp", "write home")] == ["wrote"] * 3
-    assert found["packet"] == "posting"
-    assert "CANARY" not in result.out + result.err
-    assert (packet / "made.txt").is_file() and (home / "state.json").is_file()
+    shared.mkdir(exist_ok=True)
+    (shared / "session.json").write_text("CANARY of another run", encoding="utf-8")
+    with agent.own_home(COPILOT) as home:
+        wrapper = agent.copilot_sandbox(packet, private, home)
+        home = home or shared
+        cli = shared / "session.json" if own else real["home"] / ".codex" / "auth.json"
+        paths = [str(p) for p in (packet, real["secret"], real["other"], outside, home, cli)]
+        argv = [*wrapper, sys.executable, "-c", STAND_IN, *paths, str(os.getpid())]
+        result = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", 60, dict(os.environ))
+        assert result.returncode == 0, result.err
+        found = json.loads(result.out)
+        assert [found[k] for k in ("write packet", "write temp", "write home")] == ["wrote"] * 3
+        assert found["packet"] == "posting"
+        assert "CANARY" not in result.out + result.err
+        for escape in ("other agent", "hard link", "signal", "swap packet", "swap home"):
+            if escape == "other agent" and sys.platform.startswith("linux"):
+                continue  # there it finds an empty folder or file, not a refusal
+            assert found[escape] == "refused", escape
+        assert (packet / "made.txt").is_file() and (home / "state.json").is_file()
+        assert not packet.is_symlink() and not home.is_symlink()
     # on Linux a write under /tmp may seem to work, but goes with the sandbox's own /tmp
     assert not (outside / "made.txt").exists()
-    assert not (box["secret"].parent / "made.txt").exists()
-    assert not (box["other"] / "made.txt").exists()
+    assert not (real["secret"].parent / "made.txt").exists()
+    assert not (real["other"] / "made.txt").exists()
+
+
+@posix_only
+def test_the_real_copilot_starts_in_the_sandbox(real):
+    """Only its version is asked for, so it needs no sign-in."""
+    if not REAL_WHICH("copilot"):
+        if os.environ.get("REQUIRE_COPILOT"):
+            pytest.fail("copilot isn't installed")
+        pytest.skip("copilot isn't installed")
+    wrapper = agent.copilot_sandbox(real["packet"], (real["profiles"], real["secret"]))
+    done = subprocess.run(
+        [*wrapper, REAL_WHICH("copilot"), "--version"], cwd=real["packet"], timeout=120,
+        env=agent.child_env(backend="copilot"), stdin=subprocess.DEVNULL, capture_output=True,
+        text=True,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    assert "Copilot" in done.stdout

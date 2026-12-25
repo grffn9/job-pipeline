@@ -1060,11 +1060,12 @@ class Runner:
                 self.spend.check_priced(spec)
             res = gemini_agent.run(spec, prompt, cwd, log_dir, timeout)
         else:
-            argv = agent.headless_argv(spec, packet=cwd, private=self.private)
-            if self.spend is not None:
-                self.spend.check_priced(spec)
-            with agent.run_env(spec, cwd, self.private) as env:
-                res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
+            with agent.own_home(spec) as home:
+                argv = agent.headless_argv(spec, packet=cwd, private=self.private, home=home)
+                if self.spend is not None:
+                    self.spend.check_priced(spec)
+                with agent.run_env(spec, cwd, self.private, home) as env:
+                    res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
         if self.spend is not None:
             self.spend.record(
                 res.cost if res.tokens is None else self.spend.price(spec, res.tokens)

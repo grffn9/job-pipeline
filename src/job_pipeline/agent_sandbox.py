@@ -17,6 +17,8 @@ _BWRAP = ("--unshare-user", "--unshare-pid", "--unshare-ipc", "--die-with-parent
           "--cap-drop", "ALL")  # fmt: skip
 # Files outside the write folders that programs write to as a matter of course.
 _MAC_DEVICES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/stdout", "/dev/stderr")
+# Ways to have a program outside the sandbox act for it: opening a file or app, or a signal.
+_MAC_OUTSIDE = ("(deny lsopen)", "(deny signal)", "(allow signal (target same-sandbox))")
 _MAC_TERMINALS = '(allow file-write* (regex #"^/dev/(ptmx|ttys[0-9]+)$"))'  # a shell of its own
 
 
@@ -90,9 +92,11 @@ def _quoted(path: Path | str) -> str:
 def seatbelt_profile(access: Access) -> str:
     """The Seatbelt profile for access, in which the last rule that matches wins: no writes but
     to the writable folders, no reads of the denied paths (whether they exist yet or not) but of
-    the writable folders inside them. The folders above those may be looked up, not listed."""
+    the writable folders inside them. The folders above those may be looked up, not listed. A
+    writable folder itself can't be moved or deleted: a link left in its place would make
+    wherever that leads writable to the next run. (bubblewrap's are mounts, which can't be.)"""
     writable = access.writable
-    lines = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    lines = ["(version 1)", "(allow default)", *_MAC_OUTSIDE, "(deny file-write*)"]
     lines += [f"(allow file-write* (subpath {_quoted(p)}))" for p in writable]
     lines += [f"(allow file-write* (literal {_quoted(p)}))" for p in _MAC_DEVICES]
     lines.append(_MAC_TERMINALS)
@@ -103,6 +107,8 @@ def seatbelt_profile(access: Access) -> str:
                 above = [p for p in path.parents if p.is_relative_to(denied)]
                 lines += [f"(allow file-read-metadata (literal {_quoted(p)}))" for p in above]
                 lines.append(f"(allow file-read* file-write* (subpath {_quoted(path)}))")
+    kept = "file-write-create file-write-unlink"
+    lines += [f"(deny {kept} (literal {_quoted(p)}))" for p in writable]
     return "\n".join(lines) + "\n"
 
 

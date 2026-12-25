@@ -115,7 +115,7 @@ def test_the_routers_calls_and_the_agents_share_one_budget(tmp_path):
 def test_the_runner_keeps_what_each_headless_run_cost(tmp_path, monkeypatch):
     spend, _ = spend_at(tmp_path)
     costs = iter([0.75, None])
-    monkeypatch.setattr(agent, "headless_argv", lambda spec, packet=None, private=(): ["claude"])
+    monkeypatch.setattr(agent, "headless_argv", lambda *a, **kw: ["claude"])
     monkeypatch.setattr(agent, "child_env", lambda backend="claude": {})
     monkeypatch.setattr(
         agent, "run_headless", lambda *a: RunResult(0, False, "Done.", "", next(costs))
@@ -131,7 +131,7 @@ def codex_runner(tmp_path, monkeypatch, tokens, cap="10"):
     """A Runner on an OpenAI key whose Codex runs are faked, each using these tokens."""
     spend = AgentSpend.for_run(tmp_path / "ledger.jsonl", OPENAI | {OWN_CAP_VAR: cap})
     started = []
-    monkeypatch.setattr(agent, "headless_argv", lambda spec, packet=None, private=(): ["codex"])
+    monkeypatch.setattr(agent, "headless_argv", lambda *a, **kw: ["codex"])
     monkeypatch.setattr(agent, "run_env", lambda *a: contextlib.nullcontext({}))
     monkeypatch.setattr(
         agent,
