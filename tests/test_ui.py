@@ -7892,8 +7892,16 @@ def header_keys(page) -> list[str]:
     )
 
 
+def scroll_to(page, selector: str) -> None:
+    """Scroll a control into view and wait for the scroll's event, which comes with the next
+    frame: a scroll closes an open menu, so one opened before that event would shut at once."""
+    page.locator(selector).scroll_into_view_if_needed()
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 def column_menu(page, key: str) -> list[str]:
     """Right-click a column's header; the column menu's items."""
+    scroll_to(page, f"#grid th[data-key='{key}']")
     page.click(f"#grid th[data-key='{key}']", button="right")
     page.wait_for_selector("#column-menu:not([hidden])")
     return page.eval_on_selector_all(
@@ -8264,6 +8272,7 @@ def test_a_reload_never_takes_the_focus_from_outside_the_table(site, browser):
 
 def key_menu_item(page, menu: str, text: str) -> None:
     """Open a menu from the focused control with Shift+F10, and press its item with that text."""
+    scroll_to(page, ":focus")
     page.keyboard.press("Shift+F10")
     page.wait_for_selector(f"{menu}:not([hidden])")
     page.focus(f"{menu} [role=menuitem]:text-is('{text}')")
