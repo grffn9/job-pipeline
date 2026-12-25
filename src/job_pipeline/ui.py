@@ -1284,7 +1284,7 @@ class CompanyScans:
     asked. Each pulls the company's jobs as the setup survey's pull does (fetch: finds its job
     board when none is on file, scans it and saves the matches). With slots each waits, queued,
     for one of the server's slots; with usage each is recorded as a scan run; on_done(company,
-    outcome) is told how each went."""
+    outcome) is told how each went. keep_only drops the queued ones no longer wanted."""
 
     def __init__(
         self,
@@ -1299,7 +1299,7 @@ class CompanyScans:
         self._on_done = on_done
         self._lock = threading.Condition()
         self._states: dict[str, str] = {}  # norm(company) -> "queued" | "running"
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._queue: deque[str] = deque()
         self._worker: threading.Thread | None = None
 
     def submit(self, names: list[str]) -> list[str]:
@@ -1310,12 +1310,26 @@ class CompanyScans:
                 key = norm(name)
                 if key and key not in self._states:
                     self._states[key] = "queued"
-                    self._queue.put(name)
+                    self._queue.append(name)
                     queued.append(name)
             if queued and self._worker is None:
                 self._worker = threading.Thread(target=self._work, name="ui-rescan", daemon=True)
                 self._worker.start()
+            self._lock.notify_all()
         return queued
+
+    def keep_only(self, wanted: Callable[[], Iterable[str]]) -> None:
+        """Drop each queued company that isn't among wanted() (the ticked ones). It is asked
+        with the queue held, so a company ticked and queued meanwhile is never dropped by an
+        older list. The one being scanned carries on."""
+        with self._lock:
+            if not self._queue:
+                return
+            keys = {norm(name) for name in wanted()}
+            for name in [n for n in self._queue if norm(n) not in keys]:
+                self._queue.remove(name)
+                self._states.pop(norm(name), None)
+            self._lock.notify_all()
 
     def states(self) -> dict[str, str]:
         """The companies queued or scanning, by db.norm of their name."""
@@ -1329,13 +1343,17 @@ class CompanyScans:
 
     def _work(self) -> None:
         while True:
-            name = self._queue.get()
+            with self._lock:
+                self._lock.wait_for(lambda: self._queue)
             with self.slots.hold() if self.slots else _no_limit():
+                with self._lock:  # taken only now: one may be dropped while waiting for the slot
+                    if not self._queue:
+                        continue
+                    name = self._queue.popleft()
+                    self._states[norm(name)] = "running"
                 self._scan(name)
 
     def _scan(self, name: str) -> None:
-        with self._lock:
-            self._states[norm(name)] = "running"
         logged = self.usage.started("scan", companies=[name]) if self.usage else None
         result = survey.fetch_once(self._fetch, name)
         if self.usage:
@@ -2743,6 +2761,7 @@ class Handler(BaseHTTPRequestHandler):
             elif step_id == "causes":
                 self._rerate_missions()
             elif step_id == "companies":
+                self._drop_unticked_scans()
                 self._classify_typed_in(
                     [
                         c["name"]
@@ -3649,6 +3668,13 @@ class Handler(BaseHTTPRequestHandler):
             return out
 
         self._onboarding().update_companies(edit)
+        self._drop_unticked_scans()
+
+    def _drop_unticked_scans(self) -> None:
+        """Drop the queued rescans of companies just removed from the list or unticked."""
+        scans = self._ws().company_scans
+        if scans is not None:
+            scans.keep_only(self._onboarding().selected_companies)
 
     def _add_company(self, body) -> dict:
         """Add a company by name or career URL (mapping ATS boards via boards.py), ticked by
@@ -3707,6 +3733,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "selected": true or false}')
         listed = self._listed(name)
         toggled = self._ws().book.toggle(str(listed["name"]), selected)
+        self._drop_unticked_scans()
         return self._companies() | {"company": toggled}
 
     def _company_notes(self, body) -> dict:

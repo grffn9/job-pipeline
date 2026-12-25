@@ -219,11 +219,30 @@ class CompanyBook:
 
     def record_scan(self, name: str, outcome: Mapping) -> None:
         """Keep how a company's last scan went (a pull's outcome) and when it ended, with the
-        jobs it left out for their link (left_out, kept only when there are some)."""
+        jobs it left out for their link (left_out, kept only when there are some). Nothing is
+        kept for a company taken off the list while it was scanned."""
         scan = {k: outcome.get(k) for k in SCAN_KEYS} | {"at": self.clock()}
         if left_out := onboarding_left_out(outcome.get("left_out")):
             scan["left_out"] = left_out
-        self._change(name, lambda entry: entry.update(scan=scan))
+        with self._changing():  # a removal forgets the company after this, or was seen here
+            if self._taken_off(name):
+                return
+            companies = self._read()
+            companies.setdefault(norm(name), _blank())["scan"] = scan
+            self._write(companies)
+
+    @contextmanager
+    def saving(self, name: str) -> Iterator[bool]:
+        """Hold off forgetting any company while a scan's jobs are saved; False when this one
+        was taken off the list, so they shouldn't be. A removal changes the list, forgets the
+        company, then deletes its jobs, so it also deletes those saved here just before it.
+        Nothing inside may use the book."""
+        with self._lock:
+            yield not self._taken_off(name)
+
+    def _taken_off(self, name: str) -> bool:
+        """Whether there is a company list and this company isn't on it."""
+        return bool(self._listed()) and self._find(name) is None
 
     def culture_score(self, name: str, keep_days: float = culture.COMPANY_KEEP_DAYS) -> int | None:
         """The company's culture score (llm.company_culture) when it was read less than

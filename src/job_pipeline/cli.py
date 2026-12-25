@@ -2335,8 +2335,12 @@ def _ui_workspace(
             return onboarding.board_finder(current)(company)
         return rescan_finder(company)
 
-    fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=finder)
-    rescan_fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=find_for_rescan)
+    fetch = onboarding.board_scanner(
+        on_file, scan_for_survey, save, find=finder, saving=book.saving
+    )
+    rescan_fetch = onboarding.board_scanner(
+        on_file, scan_for_survey, save, find=find_for_rescan, saving=book.saving
+    )
     pull = onboarding.Pull(fetch, on_done=book.record_scan)
     rescans = ui.CompanyScans(
         rescan_fetch, slots=limits.slots, usage=usage, on_done=book.record_scan

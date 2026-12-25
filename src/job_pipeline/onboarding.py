@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
@@ -1828,6 +1828,7 @@ def board_scanner(
     scan: Callable[[Company], object],
     save: Callable[[list[Job]], object],
     find: Fetch | None = None,
+    saving: Callable[[str], AbstractContextManager[bool]] = lambda company: nullcontext(True),
 ) -> Fetch:
     """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
     either skipping a company with none), scan it (scan(company) answers like
@@ -1835,7 +1836,9 @@ def board_scanner(
     the outcome's left_out lists), and save the matches. sources may be a function that reads
     sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the row then
     says what was found. The company keeps its sources.yaml name, as a scan of the checklist
-    would. A scan's error is that company's failure; one that raises fails too."""
+    would. A scan's error is that company's failure; one that raises fails too. The matches are
+    saved within saving(company) (CompanyBook.saving), and not at all when it gives False: the
+    company was removed while it was scanned."""
 
     def on_file() -> Mapping[str, Mapping]:
         return sources() if callable(sources) else sources
@@ -1856,7 +1859,11 @@ def board_scanner(
         if error:
             return {"state": "failed", "source": found["source"], "jobs": None, "message": error}
         matches = list(getattr(result, "matches", None) or [])
-        save(matches)
+        with saving(company) as listed:
+            if not listed:
+                return {"state": "skipped", "source": found["source"], "jobs": None,
+                        "message": "no longer on your list"}  # fmt: skip
+            save(matches)
         message = _jobs(len(matches))
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
