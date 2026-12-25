@@ -1643,6 +1643,19 @@ def test_the_experiences_and_their_files_are_copied_into_the_sources(tmp_path):
     assert (dest / poster["file"]).read_bytes() == PNG
 
 
+def test_an_experiences_skills_are_written_into_the_sources(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    trade = {"title": "Electrical apprentice", "description": "Wired panels."}
+    store.answer("experiences", [trade | {"skills": ["conduit bending", "PLC wiring"]}, INTERN])
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    listed, unlisted = context["experiences"]
+    assert listed["skills"] == ["conduit bending", "PLC wiring"]
+    assert "skills" not in unlisted  # only an experience that has some
+
+
 def test_an_attachment_no_saved_experience_lists_is_never_copied(tmp_path):
     folder = tmp_path / "survey"
     store, paper, poster = experienced(folder)
