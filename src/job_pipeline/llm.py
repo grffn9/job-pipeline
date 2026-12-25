@@ -46,7 +46,10 @@ TARGET_ROLES = (
 
 
 class LLMError(RuntimeError):
-    pass
+    """An AI call that failed. used is what it cost all the same, when its provider said
+    (an ai_adapters.Reply), so the router counts it toward the caps."""
+
+    used = None
 
 
 CLEARANCES = ("active", "obtainable", "none", "unclear")

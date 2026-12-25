@@ -79,7 +79,8 @@ or for an hour when it gives none, and the task moves to another account. A limi
 searching the web pauses only that account's web searches, since search can have its own
 quota (the Gemini API's free tier, for one); its plain calls keep running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
 caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
-web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
+web searches job-pipeline's own calls use, failed calls that report them included, or from the
+cost OpenRouter says it billed (not spend from other apps). An account at its cap is
 skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine
 shares, the ui and the scans it starts included: `runs/ai-usage.jsonl`, or
 `JOB_PIPELINE_AI_LEDGER`. It holds numbers only, never a prompt. `job-pipeline models` lists each
