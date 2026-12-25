@@ -283,7 +283,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   a job's row deletes its interviews and its saved prep, `prep_file.py`, and `JobDB.insert` drops
   any left under a reused id); `interview_prep.py` makes and saves practice
   questions and advice (`interview_prep.json`), from the survey's experiences or, with none saved,
-  its uploaded resume (`resume_text.py`, the resume reader packets share);
+  its uploaded resume (`resume_text.py`, the resume reader packets share; both list the
+  account's `resume/` with `apply.own_files`, which leaves out links in it);
   `interview_api.py` is the section's request handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
   payloads in its docstring and `ENDPOINTS`, which `ui.py` routes (`Handler._interviews`, over
   `Workspace.account_folder()`, closed until the profile is set up like the job routes); its prep

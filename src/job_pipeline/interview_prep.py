@@ -94,16 +94,6 @@ def _uploaded_resume(survey: Path) -> str:
     return resume_text.uploaded(survey)[:BACKGROUND_CHARS]
 
 
-def _own_files(folder: Path, *, deep: bool = False) -> list[Path]:
-    """The files in folder (and, with deep, in the folders under it) that really are inside it:
-    a link an agent left there (or a linked folder) could lead to another account's files."""
-    if not folder.is_dir():
-        return []
-    root = folder.resolve()
-    found = folder.rglob("*") if deep else folder.iterdir()
-    return [p for p in found if apply.plain_file(p) and p.resolve().is_relative_to(root)]
-
-
 def _packet_folder(job: dict, applications: Path) -> Path | None:
     """The job's packet folder, None when it has none. The name stored when it was built comes
     first, whatever the job's status: one made from its title and company is another folder's
@@ -120,7 +110,7 @@ def _saved_posting(packet: Path) -> str:
     """The posting in the packet's job_description.md, "" when there is none. In the stub a build
     leaves for a posting it couldn't read, only what was pasted below its line."""
     path = packet / apply.DESCRIPTION
-    if path not in _own_files(packet):
+    if path not in apply.own_files(packet):
         return ""
     text = _read_text(path)
     if apply.STUB_MARKER in text:
@@ -391,12 +381,12 @@ class InterviewPrep:
     def _background_text(self, packet: Path | None) -> str:
         """The user's own profile (survey answers and resume sources) and the job's packet
         documents, when present."""
-        documents = _own_files(packet) if packet else []
+        documents = apply.own_files(packet) if packet else []
         parts = {
             "Profile": survey_background.read(self.paths.onboarding, BACKGROUND_CHARS),
             "Uploaded resume": _uploaded_resume(self.paths.onboarding),
             "Resume files": _folder_text(
-                _own_files(self.paths.resume, deep=True), BACKGROUND_CHARS
+                apply.own_files(self.paths.resume, deep=True), BACKGROUND_CHARS
             ),
             "Application packet": _folder_text(
                 (p for p in documents if p.name != apply.DESCRIPTION), BACKGROUND_CHARS

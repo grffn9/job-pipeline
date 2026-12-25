@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import zipfile
 from http import HTTPStatus
 from pathlib import Path
@@ -653,6 +654,45 @@ def test_an_unreadable_uploaded_resume_is_left_out(tmp_path):
     (survey.folder / "resume.docx").write_bytes(b"not a document")
     prompt = _generate_prompt(folder, job_id)
     assert "Fired 200 pieces." in prompt and "not a document" not in prompt
+
+
+def test_a_link_in_the_resume_folder_is_left_out(tmp_path, make_link):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("Someone else's history.", encoding="utf-8")
+    make_link(folder / "resume" / "linked.txt", outside)
+    prompt = _generate_prompt(folder, job_id)
+    assert "Experience: 3 years Python/ML." in prompt
+    assert "Someone else's history." not in prompt
+
+
+def test_files_under_a_linked_resume_subfolder_are_left_out(tmp_path, make_link):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_text("Someone else's history.", encoding="utf-8")
+    link = folder / "resume" / "linked"
+    if sys.platform == "win32":  # a junction needs no privilege, and is_symlink misses it
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        make_link(link, outside)
+    prompt = _generate_prompt(folder, job_id)
+    assert "Experience: 3 years Python/ML." in prompt
+    assert "Someone else's history." not in prompt
+
+
+def test_files_in_resume_subfolders_are_read_through_a_linked_resume_folder(tmp_path, make_link):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    (folder / "resume" / "older").mkdir()
+    (folder / "resume" / "older" / "2019.md").write_text("Ran the kiln.", encoding="utf-8")
+    assert "Ran the kiln." in _generate_prompt(folder, job_id)
+    # the folder itself may be a link: where the person keeps their files
+    kept = (folder / "resume").rename(tmp_path / "kept")
+    make_link(folder / "resume", kept)
+    prompt = _generate_prompt(folder, job_id)
+    assert "Ran the kiln." in prompt and "Experience: 3 years Python/ML." in prompt
 
 
 @pytest.mark.parametrize("piece", ["resume", "answers"])

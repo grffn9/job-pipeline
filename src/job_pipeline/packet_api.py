@@ -461,15 +461,13 @@ def _facts(answers: Mapping[str, object], profile: Mapping[str, object]) -> str:
 
 def _resume_texts(folder: Path) -> str:
     """The text of the survey's uploaded resume and of the files in resume/, sharing one limit;
-    a file that can't be read is left out."""
+    a file that can't be read, or is reached through a link in resume/, is left out."""
     texts = [resume_text.uploaded(folder / "onboarding")]
-    resume_dir = folder / "resume"
-    if resume_dir.is_dir():
-        texts += [
-            resume_text.labelled(path.name, path)
-            for path in sorted(resume_dir.rglob("*"))
-            if path.is_file() and path.suffix.lower() in (".docx", ".md", ".txt")
-        ]
+    texts += [
+        resume_text.labelled(path.name, path)
+        for path in sorted(apply.own_files(folder / "resume", deep=True))
+        if path.suffix.lower() in (".docx", ".md", ".txt")
+    ]
     texts = [t for t in texts if t]
     room = _BACKGROUND_CHARS - 2 * len(texts)
     return "\n\n".join(t for t in survey_background.shared(texts, room) if t)
