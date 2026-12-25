@@ -7921,8 +7921,16 @@ def header_keys(page) -> list[str]:
     )
 
 
+def scroll_to(page, selector: str) -> None:
+    """Scroll a control into view and wait for the scroll's event, which comes with the next
+    frame: a scroll closes an open menu, so one opened before that event would shut at once."""
+    page.locator(selector).scroll_into_view_if_needed()
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 def column_menu(page, key: str) -> list[str]:
     """Right-click a column's header; the column menu's items."""
+    scroll_to(page, f"#grid th[data-key='{key}']")
     page.click(f"#grid th[data-key='{key}']", button="right")
     page.wait_for_selector("#column-menu:not([hidden])")
     return page.eval_on_selector_all(
@@ -8289,6 +8297,71 @@ def test_a_reload_never_takes_the_focus_from_outside_the_table(site, browser):
     page.focus("#search")
     reload_jobs(page)
     assert holds_focus(page, "#search")
+
+
+def key_menu_item(page, menu: str, text: str) -> None:
+    """Open a menu from the focused control with Shift+F10, and press its item with that text."""
+    scroll_to(page, ":focus")
+    page.keyboard.press("Shift+F10")
+    page.wait_for_selector(f"{menu}:not([hidden])")
+    page.focus(f"{menu} [role=menuitem]:text-is('{text}')")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(menu, state="hidden")
+
+
+def sort_button(key: str) -> str:
+    return f"#grid th[data-key='{key}'] button.sort"
+
+
+@pytest.mark.parametrize("item, at", [("Move left", 1), ("Move right", 3)])
+def test_moving_a_column_from_its_menu_keeps_the_focus_on_it(site, browser, item, at):
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    page.focus(sort_button(key))
+    key_menu_item(page, "#column-menu", item)
+    assert header_keys(page)[at] == key
+    assert holds_focus(page, sort_button(key))
+
+
+def test_hiding_a_column_from_its_menu_moves_the_focus_to_its_neighbour(site, browser):
+    page = jobs_page(site, browser)
+    *_, before, last = header_keys(page)
+    first, second = header_keys(page)[:2]
+    for key, neighbour in ((first, second), (last, before)):  # the next one, else the one before
+        page.focus(sort_button(key))
+        key_menu_item(page, "#column-menu", f"Hide {page.inner_text(sort_button(key))}")
+        assert key not in header_keys(page)
+        assert holds_focus(page, sort_button(neighbour))
+
+
+def test_showing_columns_from_a_menu_returns_the_focus_to_its_column(site, browser):
+    page = jobs_page(site, browser)
+    every = header_keys(page)
+    button = sort_button("title")
+    for item in ("Show Company", "Show all columns", "Reset columns"):
+        column_item(page, "company", "Hide Company")
+        column_item(page, "notes", "Hide Notes")
+        page.focus(button)
+        key_menu_item(page, "#column-menu", item)
+        assert "company" in header_keys(page)
+        assert holds_focus(page, button)
+        if "notes" not in header_keys(page):
+            column_item(page, "title", "Show Notes")
+    assert header_keys(page) == every
+
+
+def test_the_cell_menus_action_returns_the_focus_to_the_table(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-pay"
+    page.dblclick(cell)
+    page.fill(f"{cell} input", "$150,000/year")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"{cell}.corrected")
+    page.focus("#grid-wrap")
+    key_menu_item(page, "#cell-menu", "Let scans update this again")
+    assert holds_focus(page, "#grid-wrap")  # at once, not only when the server has answered
+    page.wait_for_selector(f"{cell}:not(.corrected)")
+    assert holds_focus(page, "#grid-wrap")
 
 
 def test_a_table_reload_keeps_the_focus_in_a_dropdown_editor(site, browser):
