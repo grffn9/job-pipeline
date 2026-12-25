@@ -950,9 +950,20 @@ def test_drafted_commute_tiers_are_kept_beside_the_answers(tmp_path):
     view = store.save_commute("Austin, TX", tiers=tiers)
     assert view["commute"] == {"home": "Austin, TX", "tiers": tiers, "error": ""}
     assert Onboarding(tmp_path).commute() == view["commute"]
-    failed = store.save_commute("Austin, TX", error="no backend can browse")
-    assert failed["commute"] == {"home": "Austin, TX", "tiers": None,
-                                 "error": "no backend can browse"}  # fmt: skip
+
+
+def test_a_failed_redraft_keeps_the_tiers_of_the_same_home_only(tmp_path):
+    store = Onboarding(tmp_path)
+    tiers = {"A": ["Austin, TX"], "B": ["Waco, TX"]}
+    store.save_commute("Austin, TX", tiers=tiers)
+    for place in ("Austin, TX", "austin, tx"):  # the same home, typed another way
+        for _ in range(2):  # a second failure keeps them too
+            failed = store.save_commute(place, error="over quota")
+            assert failed["commute"] == {"home": place, "tiers": tiers, "error": "over quota"}
+    moved = store.save_commute("Denver, CO", error="over quota")
+    assert moved["commute"] == {"home": "Denver, CO", "tiers": None, "error": "over quota"}
+    again = store.save_commute("Denver, CO", tiers={"A": ["Denver, CO"]})
+    assert again["commute"]["error"] == ""
 
 
 def test_ai_drafted_titles_are_kept_per_field(tmp_path):

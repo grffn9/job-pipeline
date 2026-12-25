@@ -1413,19 +1413,24 @@ class Onboarding:
         error: str = "",
         current_only: bool = False,
     ) -> dict:
-        """Keep the commute tiers drafted around place (or why drafting them failed).
+        """Keep the commute tiers drafted around place, or why drafting them failed, beside
+        the tiers an earlier draft gave the same home.
         current_only: change nothing when place is no longer the answered home, which the
         person may have corrected while the draft ran."""
         with self._lock:
             data = self._read()
             if current_only and home(data["answers"]) != place:
                 return self._shown(data)
+            earlier = data["commute"] or {}
+            if error and _place_key(str(earlier.get("home", ""))) == _place_key(place):
+                tiers = tiers or earlier.get("tiers")
             data["commute"] = {"home": place, "tiers": tiers, "error": error}
             self._write(data)
             return self._shown(data)
 
     def commute(self) -> dict | None:
-        """The last commute draft: {"home", "tiers", "error"}, or None."""
+        """The last commute draft: {"home", "tiers", "error"}, or None. With both tiers and an
+        error, drafting them again failed and the tiers are the earlier ones."""
         with self._lock:
             return self._read()["commute"]
 

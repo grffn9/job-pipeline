@@ -5854,6 +5854,35 @@ def test_try_again_redrafts_tiers_already_drafted(site):
     assert site.commute.calls == ["Boston, MA 02108", "Boston, MA 02108"]
 
 
+def test_a_failed_redraft_keeps_the_tiers_and_says_why(site):
+    with JobDB(site.db_path) as db:
+        db.add(
+            [Job("Loom", "ML Engineer", "", location="Lowell, MA", category="AI/ML")], "2026-11-30"
+        )
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    ready = call(site, "GET", "/api/onboarding/commute")[2]
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    assert post(site, "/api/onboarding/commute", {})[0] == 202
+    failed = call(site, "GET", "/api/onboarding/commute")[2]
+    assert failed == ready | {"error": "no backend can browse"}
+    rows = {r["company"]: r for r in call(site, "GET", "/api/jobs")[2]["jobs"]}
+    assert rows["Loom"]["where"] == "Lowell, MA (B)"  # still ranked by them
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": DENVER})
+    moved = call(site, "GET", "/api/onboarding/commute")[2]
+    assert (moved["state"], moved["home"], moved["sizes"]) == ("failed", "Denver, CO", {})
+
+
+def test_a_redraft_under_way_shows_the_tiers_used_until_it_ends(site):
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    held = []
+    site.app.background = held.append
+    drafting = post(site, "/api/onboarding/commute", {})[2]
+    assert drafting["state"] == "drafting" and drafting["sizes"] == {"A": 2, "B": 1, "C": 0}
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": DENVER})
+    moved = call(site, "GET", "/api/onboarding/commute")[2]
+    assert moved["state"] == "drafting" and moved["sizes"] == {}  # none for the new home yet
+
+
 def test_a_commute_draft_already_running_is_not_started_again(site):
     held = []
     site.app.background = held.append
