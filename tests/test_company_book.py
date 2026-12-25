@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -53,6 +54,22 @@ def test_a_scan_keeps_the_jobs_it_left_out_for_their_link_until_the_next(tmp_pat
     assert CompanyBook(tmp_path).entry("Acme")["scan"]["left_out"] == gone
     book.record_scan("Acme", {"state": "done", "jobs": 1, "message": "1 job"})
     assert "left_out" not in book.entry("Acme")["scan"]
+
+
+def test_removing_a_company_waits_for_what_is_being_saved_for_it(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.survey.answer("companies", [{"name": "Acme"}, {"name": "Zeta"}])
+    remover = threading.Thread(target=book.remove, args=("Acme",))
+    with book.saving("ACME") as listed:
+        assert listed
+        remover.start()
+        remover.join(0.2)
+        assert remover.is_alive()  # so it goes on to delete what was saved
+    remover.join(10)
+    with book.saving("Acme") as listed:
+        assert not listed
+    with book.saving("Zeta") as listed:
+        assert listed
 
 
 def test_forgetting_a_company_drops_its_notes_and_scan(tmp_path):
