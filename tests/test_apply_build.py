@@ -18,12 +18,12 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, apply, codex_agent, gemini_agent, posting
+from job_pipeline import agent, apply, cli, codex_agent, gemini_agent, posting
 from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.agent_spend import AgentSpend
 from job_pipeline.ai_usage import Ledger
-from job_pipeline.db import DBError, JobDB
+from job_pipeline.db import DBError, JobDB, started
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding
@@ -1273,6 +1273,65 @@ def test_a_posting_read_from_the_link_is_refreshed_but_survives_a_dead_page(env)
     env.posting = Posting(PAGE, None, "page")
     assert env.build(rebuild=True)[0].status == "built"
     assert PAGE in path.read_text(encoding="utf-8")
+
+
+def add_pasted(env, monkeypatch, text=PASTED, title="ML Enginer"):
+    """Enter a job with `job-pipeline add` and a pasted posting; its row."""
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(env.resume))
+    monkeypatch.setenv("JOB_PIPELINE_APPLICATIONS", str(env.apps))
+    monkeypatch.setattr(agent.shutil, "which", lambda name: str(env.tmp / "bin" / name))
+    (env.tmp / "sources.yaml").write_text("{}\n", encoding="utf-8")
+    (env.tmp / "pasted.txt").write_text(text, encoding="utf-8")
+    args = ["add", "https://beta.example/jobs/2", "--company", "Beta", "--title", title,
+            "--posting-file", str(env.tmp / "pasted.txt"), "--llm", "none", "--no-apply",
+            "--db", str(env.db_path), "--sources", str(env.tmp / "sources.yaml")]  # fmt: skip
+    assert cli.main(args) == 0
+    with JobDB(env.db_path, create=False) as db:
+        return max(db.list(), key=lambda r: r["id"])
+
+
+@pytest.mark.parametrize("fix", [{"title": "ML Engineer"}, {"company": "Gamma"}])
+def test_a_pasted_posting_is_built_from_after_a_correction(env, monkeypatch, fix):
+    row = add_pasted(env, monkeypatch)
+    assert not started(row)  # a scan may still update it
+    with JobDB(env.db_path, create=False) as db:
+        db.update(row["id"], **fix)
+    env.posting = Posting("", None, "")  # the page can't be read
+    out, _ = env.build(job_id=row["id"])
+    assert out.status == "built", out.message
+    text = (env.apps / env.row(row["id"])["packet"] / "job_description.md").read_text("utf-8")
+    assert PASTED in text
+
+
+def test_a_posting_pasted_into_a_builds_stub_is_kept_after_a_correction(env):
+    env.posting = Posting("", None, "")
+    assert env.build()[0].status == "failed"
+    stub = env.folder() / "job_description.md"
+    stub.write_text(stub.read_text(encoding="utf-8") + PASTED, encoding="utf-8")
+    with JobDB(env.db_path, create=False) as db:
+        db.update(1, title="Platform Engineer")
+    assert not started(env.row())
+    out, _ = env.build()
+    assert out.status == "built", out.message
+    assert PASTED in stub.read_text(encoding="utf-8")
+
+
+def test_a_reused_id_never_picks_up_the_deleted_jobs_posting(env, monkeypatch):
+    old = add_pasted(env, monkeypatch)
+    with JobDB(env.db_path, create=False) as db:
+        db.remove_company("Beta")
+        db.add([Job("Delta", "Data Engineer", "https://delta/1")], "2026-11-20")
+        new = max(db.list(), key=lambda r: r["id"])
+        assert new["id"] == old["id"]
+        db.update(new["id"], title="Data Analyst")
+    env.posting = Posting("", None, "")
+    out, _ = env.build(job_id=new["id"])
+    assert out.status == "failed" and "paste it into" in out.message
+
+
+def test_a_saved_posting_folder_that_isnt_a_plain_name_is_ignored(env):
+    for name in ("..", "../other", "a/b"):
+        assert apply.packet_for({**env.row(), "posting_folder": name}) == "1_Acme_MLEngineer"
 
 
 # --- essay answers (--essays) ---

@@ -178,12 +178,12 @@ def columns_for(titles: Sequence[str] = ()) -> list[dict]:
 
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
 # whether it was removed (a shown row never is), the classifier's old reasons, the places
-# and ways of working that the Location column sums up, and the hash of the causes the
-# mission score was rated against.
+# and ways of working that the Location column sums up, the hash of the causes the mission
+# score was rated against, and the folder a posting was saved in before any build.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
     "locations", "countries", "workplace", "mission_causes", "stage",
-    "_interviewed",
+    "posting_folder", "_interviewed",
 )  # fmt: skip
 
 

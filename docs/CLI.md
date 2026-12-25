@@ -105,7 +105,8 @@ Build application packet now? [Y/n]:
 - **Posting.** It reads the link. If the page can't be read, is too short or isn't a posting
   (many career sites need JavaScript), it asks you to paste the posting and end with a line
   saying `END`. Press Enter to skip it, or use `--posting-file PATH`. A pasted posting is saved
-  as the packet's `job_description.md`, and `apply` keeps it.
+  as the packet's `job_description.md`, and `apply` keeps it, also after you correct the job's
+  title or company.
 - **Job boards.** A Greenhouse, Lever, Ashby or Workable posting link is read from that board,
   with no `sources.yaml` entry needed. Its title and location become the draft's defaults, and
   `apply` also reads its application form for essay questions and AI rules. A company-site link with `gh_jid` or
@@ -168,6 +169,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
+| `posting_folder` | the folder there that holds a posting saved before any build (by `add`, or a stub `apply` left for you to paste into), so correcting `title` or `company` doesn't lose it; the first build uses that folder |
 | `removed` | the day you removed the job (`remove`, or the ui's Remove button); empty while it shows. Scans leave removed jobs out |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 

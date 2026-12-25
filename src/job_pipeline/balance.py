@@ -12,11 +12,31 @@ from __future__ import annotations
 import re
 
 _ON_CALL = r"on[-\s]?call"
-# Phrases that say a thing is absent ("no on-call", "no travel required"), taken out of the text
-# before the signals against balance are looked for, so they don't count as the thing itself.
+# A negation and the space before what it negates. It stays on one line, so the "No" that answers
+# one field ("Remote: No") doesn't negate the next line's.
+_NOT = r"(?:no|without|zero|never|(?:not|\w+n['’]t)\s+(?:require|involve))[^\S\n]+"
+_TRAVEL = (
+    r"(?:(?:required|extensive|frequent|significant|regular|heavy|overnight|business)\s+)?travel"
+)
+_WEEKENDS = (
+    r"(?:nights\s+(?:and|&)\s+weekends|work(?:ing)?\s+weekends"
+    r"|(?:(?:evening|night|holiday)\s+(?:or|and)\s+)?weekend\s+work)"
+)
+_THING = rf"(?:{_ON_CALL}|{_TRAVEL}|{_WEEKENDS})"
+# 0%, but not the start of a range ("0% - 25%").
+_NONE_PERCENT = r"0\s?%(?!\s*(?:[-–—]|to\b|up\s+to\b)\s*\d)"
+# Phrases that say a thing is absent ("no on-call", "travel required: none", "0% travel"), taken
+# out of the text before the signals against balance are looked for, so they don't count as the
+# thing itself. The negation must sit right before the thing: "no remote work; 50% travel" and
+# "not only weekdays but weekend work" still count.
 _ABSENT = re.compile(
-    rf"\b(?:no|without|zero|never)\s+(?:{_ON_CALL}|travel)\b"
-    rf"|\b(?:{_ON_CALL}|travel)\s+(?:is\s+)?not\s+required\b",
+    rf"\b{_NOT}{_THING}(?:\s+n?or\s+{_THING})*\b"
+    rf"|\b{_THING}\s+(?:is\s+)?not\s+required\b"
+    # "No" is the whole answer, not the start of "no more than 25%".
+    r"|\b(?:travel|weekend\s+work)\s+(?:is\s+)?required\s*"
+    rf"(?:[:?(–—-]\s*none\b|[:?]\s*no\b(?!\s+(?-i:[a-z]))|[:?(–—-]?\s*{_NONE_PERCENT})"
+    rf"|\btravel\s+(?:of\s+)?(?:up\s+to\s+)?{_NONE_PERCENT}"
+    r"|(?<![\d.,])0\s?%\s+travel\b",
     re.IGNORECASE,
 )
 # Each signal, in score order, and the phrases that state it.
@@ -60,7 +80,7 @@ MIN_SCORE = -len(AGAINST)
 def found(text: str | None) -> tuple[list[str], list[str]]:
     """The signals for (FOR, in order) and against (AGAINST, in order) balance the text states."""
     text = text or ""
-    present = _ABSENT.sub(" ", text)
+    present = _ABSENT.sub(" | ", text)  # the bar keeps the words either side apart
     return (
         [name for name, pattern in _FOR.items() if pattern.search(text)],
         [name for name, pattern in _AGAINST.items() if pattern.search(present)],
