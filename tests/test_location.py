@@ -779,3 +779,59 @@ def test_judge_tier_town_ending_in_a_state_name(location, bucket):
         filter_countries=frozenset({"US"}),
     )
     assert judge([location], prefs).bucket == bucket
+
+
+# "New York" is a state after a town, though it is a well-known city too.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Albany, New York", ("Albany", "NY", "US")),
+        ("Albany, New York, United States", ("Albany", "NY", "US")),
+        ("US, Albany, New York", ("Albany", "NY", "US")),
+        ("Albany New York USA", ("Albany", "NY", "US")),
+        ("ALBANY, NEW YORK", ("ALBANY", "NY", "US")),
+        ("Port Washington, New York", ("Port Washington", "NY", "US")),
+        ("Poland, New York", ("Poland", "NY", "US")),
+    ],
+)
+def test_parse_new_york_after_a_town_is_its_state(text, expected):
+    assert where(text) == [expected]
+
+
+# In a list with a well-known city or another place's state or country, it is the city.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("New York, NY", ("New York", "NY", "US")),
+        ("New York, New York, USA", ("New York", "NY", "US")),
+        ("Boston, New York", ("Boston", "MA", "US")),
+        ("Boston, Cambridge, New York", ("Boston", "MA", "US")),
+        ("Boston Massachusetts, New York", ("Boston", "MA", "US")),
+        ("London, New York", ("London", "", "GB")),
+        ("London, United Kingdom, New York", ("London", "", "GB")),
+        ("Hoboken, New York, New Jersey", ("Hoboken", "NJ", "US")),
+        ("Hoboken, New York, Boston", ("Hoboken", "", "")),
+    ],
+)
+def test_parse_new_york_in_a_list_of_places_is_not_a_state(text, expected):
+    assert where(text) == [expected]
+
+
+def test_parse_new_york_state_is_shared_by_alternatives():
+    assert where("Albany or Buffalo, New York") == [
+        ("Albany", "NY", "US"),
+        ("Buffalo", "NY", "US"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "location,bucket",
+    [
+        ("Port Washington, New York", "tier:Near"),
+        ("Port Washington, New York, United States", "tier:Near"),
+        ("Port Washington, Wisconsin", "other"),
+    ],
+)
+def test_judge_tier_town_with_new_york_spelled_out(location, bucket):
+    prefs = Prefs(commute=(("Near", ("Port Washington, NY",)),))
+    assert judge([location], prefs).bucket == bucket

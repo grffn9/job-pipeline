@@ -138,9 +138,9 @@ class BackendSpec:
         return self.price_input, self.price_output
 
     def cost(self, used) -> float:
-        """USD for what a call used (a Reply or Answers; plain text costs nothing known): what
-        the provider said it billed, else priced from the table, on an account's own key at
-        own_rates."""
+        """USD for what a call used (a Reply or Answers; plain text or None costs nothing
+        known): what the provider said it billed, else priced from the table, on an account's own
+        key at own_rates."""
         billed = getattr(used, "usd", None)
         if billed is not None:
             return billed
@@ -630,6 +630,7 @@ class Router:
                 if chosen is None:
                     raise LLMError(f"{d.label} picked {str(choice)[:60]!r}, not a candidate")
             except LLMError as e:
+                self._record(d, e.used)
                 with self._lock:
                     self.failures[d.id] = self.failures.get(d.id, 0) + 1
                     if isinstance(e, MissingError):
@@ -668,6 +669,7 @@ class Router:
                 extract_json(out)  # only accept answers we can parse, as Chain does
                 return ai_adapters.Recalled(out) if recalled else out
             except LLMError as e:
+                self._record(b, e.used)  # a failed call may be billed too
                 with self._lock:
                     self.failures[b.id] = self.failures.get(b.id, 0) + 1
                     if isinstance(e, MissingError):
