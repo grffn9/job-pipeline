@@ -139,6 +139,9 @@ jobs:
       # Ubuntu refuses unprivileged user namespaces, which bubblewrap needs.
       - if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Ubuntu's profile for bubblewrap refuses the second namespace Claude Code starts inside it.
+      - if: runner.os == 'Linux'
+        run: sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
       - run: uv run pytest -rs tests/test_claude_sandbox.py
         env:
           REQUIRE_CLAUDE: "1" # fail, don't skip, if claude isn't there
