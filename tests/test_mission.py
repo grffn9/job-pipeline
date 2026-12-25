@@ -141,6 +141,18 @@ def test_an_added_jobs_saved_posting_is_read(jobs):
     assert jobs.row("acme")["mission_causes"] == llm.causes_key(NEW)
 
 
+def test_an_added_jobs_saved_posting_is_read_after_a_correction(jobs):
+    jobs.save(rated("acme"))
+    path = apply.save_posting(jobs.row("acme"), "We track disease outbreaks.", jobs.apps)
+    with jobs.open() as db:
+        job_id = jobs.row("acme")["id"]
+        db.set_posting_folder(job_id, path.parent.name)
+        db.update(job_id, title="ML Engineer")
+    rate = Rater()
+    jobs.rerate(rate)
+    assert "We track disease outbreaks." in rate.seen["acme"]
+
+
 def test_a_posting_that_links_out_of_the_applications_folder_is_not_read(jobs, tmp_path):
     jobs.save(rated("acme"))
     (tmp_path / "private.txt").write_text("not a posting", encoding="utf-8")

@@ -1143,11 +1143,13 @@ def _own_copy(text: str) -> str | None:
 
 
 def packet_for(row: dict) -> str:
-    """The packet folder name for a job: a ready job's stored packet when it is a plain
-    folder name, else a new one from its id, company and title."""
-    stored = str(row.get("packet") or "")
-    if row.get("status") == "ready" and stored and Path(stored).name == stored != "..":
-        return stored
+    """The packet folder name for a job: a ready job's stored packet, else the folder its
+    posting was saved in before any build (the title or company may have changed since), each
+    only when it is a plain folder name, else a new one from its id, company and title."""
+    packet = row.get("packet") if row.get("status") == "ready" else ""
+    for stored in (str(packet or ""), str(row.get("posting_folder") or "")):
+        if stored and Path(stored).name == stored != "..":
+            return stored
     return packet_name(row["id"], row.get("company") or "", row.get("title") or "")
 
 
@@ -1171,7 +1173,8 @@ def save_posting(
 ) -> Path:
     """Save a job's posting in its packet folder before any build, for `job-pipeline add`: text
     you pasted is kept by every later build; with fetched, it is job-pipeline's own copy of the
-    page, refreshed when the page still reads. Returns the file's path."""
+    page, refreshed when the page still reads. Returns the file's path; the caller records its
+    folder on the job (JobDB.set_posting_folder)."""
     ensure_root(applications)
     folder = applications / packet_for(row)
     folder.mkdir(exist_ok=True)
@@ -2074,6 +2077,10 @@ class _Job:
             header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
             again = f"then run `job-pipeline apply {self.id}` again. -->"
             _write_plain(path, f"{header}{STUB_MARKER}, {again}\n")
+            try:  # so what is pasted into it is found if the title or company changes
+                self.db.set_posting_folder(self.id, self.name)
+            except DBError:
+                pass  # the paste is still found while they stay as they are
         raise _Failed(
             f"couldn't read the posting: paste it into {path} and run "
             f"`job-pipeline apply {self.id}` again"

@@ -275,6 +275,18 @@ def test_the_packets_saved_posting_is_sent_once_and_not_read_again(tmp_path):
     assert "Posting text:\nSeeking a kiln lead" in prompt
 
 
+def test_a_saved_posting_is_found_after_the_title_is_corrected(tmp_path):
+    job_id = _tracked(tmp_path)
+    folder = _description(tmp_path, f"{job_id}_Acme_Potter", "Seeking a kiln lead").name
+    with InterviewStore(tmp_path) as store:
+        store.db.set_posting_folder(job_id, folder)
+        store.db.update(job_id, title="Kiln Lead")
+    prompt = _prompt(
+        InterviewPrep.in_folder(tmp_path), job_id, read_posting=lambda row: pytest.fail("read")
+    )
+    assert "Posting text:\nSeeking a kiln lead" in prompt
+
+
 @pytest.mark.parametrize("below", ["", "Pasted: lead our studio"])
 def test_an_unread_packet_posting_is_read_again_unless_pasted_below_the_stub(tmp_path, below):
     job_id = _tracked(tmp_path)
