@@ -126,6 +126,10 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
         return None
     if any(not SLUG_RE.fullmatch(seg) or ".." in seg for seg in tail[1:]):
         return None
+    # The apply page and its steps (/apply/applyManually) sit below the posting's own path, whose
+    # first part after "job" is never the apply page.
+    if "apply" in tail[2:]:
+        tail = tail[: tail.index("apply", 2)]
     ext_path = "/" + "/".join(tail)
     return params, f"wd:{params['tenant']}:{ext_path}"
 

@@ -99,6 +99,25 @@ def test_a_board_link_names_its_board_and_job(url, source, params, job_id):
     assert parse_link(url) == Link(source, params, job_id)
 
 
+WORKDAY = "https://acme.wd5.myworkdayjobs.com"
+
+
+@pytest.mark.parametrize("site", ["Careers", "en-US/Careers"])
+@pytest.mark.parametrize("posting_path", ["job/Boston/ML-Engineer_R1", "details/ML-Engineer_R1"])
+@pytest.mark.parametrize("tail", ["", "/", "/apply", "/apply/", "/apply/applyManually?source=x"])
+def test_a_workday_apply_page_names_its_posting(site, posting_path, tail):
+    assert parse_link(f"{WORKDAY}/{site}/{posting_path}{tail}") == Link(
+        "workday",
+        {"host": "acme.wd5.myworkdayjobs.com", "tenant": "acme", "site": "Careers"},
+        f"wd:acme:/{posting_path}",
+    )
+
+
+def test_a_workday_place_named_apply_is_kept():
+    link = parse_link(f"{WORKDAY}/Careers/job/Apply/ML-Engineer_R1/apply")
+    assert link.job_id == "wd:acme:/job/Apply/ML-Engineer_R1"
+
+
 @pytest.mark.parametrize(
     "url",
     [
