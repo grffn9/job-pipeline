@@ -1,6 +1,6 @@
 import pytest
 
-from job_pipeline import edits
+from job_pipeline import edits, manual
 from job_pipeline.edits import EditError, read
 from job_pipeline.models import CATEGORIES
 
@@ -24,7 +24,12 @@ def test_title_and_company_are_trimmed_and_never_blank(key):
 
 def test_a_date_is_stored_as_iso_and_blank_clears_it():
     assert read("deadline", "12/01/2026") == "2026-12-01"
+    for text in ("Sept 30, 2026", "Sept. 30, 2026", "September 30th, 2026", "sep 30 2026"):
+        assert read("deadline", text) == "2026-09-30"
     assert read("deadline", "") is None
+    for text in ("September 31st, 2026", "Septic 30, 2026", "Sept 30"):
+        with pytest.raises(EditError, match="Not a date for deadline"):
+            read("deadline", text)
     with pytest.raises(EditError, match="Not a date for deadline"):
         read("deadline", "soon")
 
@@ -43,6 +48,35 @@ def test_a_link_must_be_a_web_address_or_blank():
             read("url", bad)
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://www.linkedin.com/jobs/view/123",
+        "https://uk.indeed.com/viewjob?jk=999",
+        "https://www.glassdoor.com/job-listing/ml-engineer-acme-JV_IC1154532.htm",
+    ],
+)
+def test_a_job_board_link_is_refused_with_add_jobs_wording(link):
+    with pytest.raises(manual.EntryError) as adding:
+        manual.clean_link(link)
+    with pytest.raises(EditError) as editing:
+        read("url", link)
+    assert "aggregator" in str(editing.value)
+    assert str(editing.value) == str(adding.value)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://careers.acme.example/jobs/42",
+        "https://boards.greenhouse.io/acme/jobs/42",
+        "https://jobs.lever.co/acme/42?source=linkedin.com",
+    ],
+)
+def test_a_company_or_ats_link_is_accepted(link):
+    assert read("url", link) == link
+
+
 def test_pay_is_read_from_the_way_people_write_it():
     pay = read("pay", "$120,000–$150,000 USD/year + equity")
     assert (pay["min"], pay["max"], pay["currency"], pay["interval"]) == (
@@ -53,6 +87,29 @@ def test_pay_is_read_from_the_way_people_write_it():
     assert read("pay", "") is None  # unknown
     with pytest.raises(EditError, match="pay range"):
         read("pay", "competitive")
+
+
+@pytest.mark.parametrize(
+    "text, low, high",
+    [
+        ("$14/hour", 14, 14),
+        ("$7.25 per hour", 7.25, 7.25),
+        ("$0.50/hour", 0.5, 0.5),
+        ("$2.13 - $5/hr", 2.13, 5),
+        ("$1,200/hour", 1200, 1200),
+    ],
+)
+def test_any_positive_hourly_pay_can_be_typed(text, low, high):
+    pay = read("pay", text)
+    assert (pay["min"], pay["max"], pay["interval"]) == (low, high, "hour")
+
+
+@pytest.mark.parametrize(
+    "text", ["$0/hour", "$20 - $15/hour", "$12,000/year", f"${'9' * 400}/hour"]
+)
+def test_typed_pay_that_is_not_a_usable_amount_is_refused(text):
+    with pytest.raises(EditError, match="pay range"):
+        read("pay", text)
 
 
 @pytest.mark.parametrize(

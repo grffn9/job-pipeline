@@ -5,7 +5,7 @@ import json
 import re
 
 from .. import comp, forms
-from ..http import FetchError, get_json, get_text
+from ..http import FetchError, get_json, get_text, html_to_text
 from ..models import Job
 from . import SLUG_RE, UUID_RE, Source
 
@@ -20,7 +20,10 @@ def _api(params: dict) -> str:
 def _job(j: dict, site: str) -> Job:
     """A posting as the board lists it (the listing and a posting's own endpoint agree)."""
     cats = j.get("categories") or {}
-    lists = "\n".join(f"{x.get('text', '')}\n{x.get('content', '')}" for x in j.get("lists") or [])
+    # Unlike the *Plain fields around them, each list's content is HTML (<li> items).
+    lists = "\n".join(
+        f"{x.get('text') or ''}\n{html_to_text(x.get('content'))}" for x in j.get("lists") or []
+    )
     desc = "\n".join(p for p in (j.get("descriptionPlain"), lists, j.get("additionalPlain")) if p)
     everywhere = [x for x in cats.get("allLocations") or [] if x]
     loc = cats.get("location") or ", ".join(everywhere)
@@ -53,7 +56,9 @@ def read_one(
     asked its form from the apply page. (None, None) when the board no longer has it."""
     try:
         data = get_json(f"{_api(params)}/{job.job_id.rsplit(':', 1)[-1]}", {"mode": "json"})
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return None, None
     if not isinstance(data, dict) or not data.get("id"):
         return None, None

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import forms
+from . import browser_proxy, forms
 from .applicant import Applicant
 from .location import spell_out_state
 
@@ -86,13 +86,35 @@ _LEGAL_RE = re.compile(
     r"non-?compete|non-?solicit\w*|signature|e-?sign\w*|initials|export control\w*|itar|"
     r"government official|conflict of interest|confirm\w*|withh[eo]ld\w*|declar\w*)\b"
 )
-_AUTHORIZED_RE = re.compile(
-    r"\b(authori[sz]ed|eligible|entitled|permitted|legally able|right) to work\b|"
-    r"\bwork (authori[sz]ation|permit)\b"
+_AUTHORIZED = (
+    r"\b(?:(?:authori[sz]ed|eligible|entitled|permitted|legally able|right) to work|"
+    r"work (?:authori[sz]ation|permit))\b"
+)
+_AUTHORIZED_RE = re.compile(_AUTHORIZED)
+# Whether the person needs a permit or authorization, which the profile's "authorized" doesn't
+# say. Needing sponsorship "for a work permit" is a sponsorship question instead.
+_NEEDS_PERMIT_RE = re.compile(
+    r"\byou(?:r|rself)?\b[^.?!;]*\b(?:need(?:s|ing)?|requir(?:e|es|ing)|required to)\b"
+    rf"(?:(?!\bsponsor)[^.?!;])*?{_AUTHORIZED}|"
+    r"\b(?:is|will|would)(?: an?| any)? work (?:authori[sz]ation|permit) (?:be )?"
+    r"(?:needed|required)\b"
 )
 _SPONSORSHIP_RE = re.compile(r"\bsponsor\w*")
 # Authorized "without the need for sponsorship": one answer that both of the profile's decide.
+# "Can you work" or "able to work" without it asks the same; anything between "work" and
+# "without" must be a place, so "work onsite without sponsorship" doesn't count.
 _WITHOUT_SPONSORSHIP_RE = re.compile(r"\b(without|with no|no need (for|of))\b[^,;]*\bsponsor")
+_ABLE_TO_WORK_RE = re.compile(
+    r"\b(?:can you|able to) (?:legally |lawfully |currently )*work "
+    r"(?:legally |lawfully )?(?:(?:in|within|for|here)\b[^,;]*)?(?:without|with no|no need)\b"
+)
+# A "without sponsorship" question whose Yes means something else: asked in the negative, or
+# with a second question about what the person needs.
+_UNCLEAR_WITHOUT_RE = re.compile(
+    r"\b(?:unable|cannot|can['\u2019]t|"
+    r"not (?:\w+ )?(?:able|authori[sz]ed|eligible|entitled|permitted))\b|"
+    r"\b(?:do|will|would) you\b(?:(?!\bwith(?:out| no)\b|\bno\b)[^.?!;])*\b(?:need|require)\b"
+)
 # Willing to move for the job: "relocate", "relocating", or open/willing to "relocation".
 _RELOCATE_RE = re.compile(
     r"\brelocat(e|ing)\b|\b(willing|open|able|prepared|happy|interested)\b.*\brelocation\b"
@@ -165,16 +187,24 @@ def _link_kinds(question: str) -> str:
 
 def _answer(question: str, person: Applicant) -> tuple[str, str]:
     """A choice question's (option, why left): the work-authorization or willing-to-relocate
-    answer the profile states, or ("", why) for anything else. Authorized "without the need
-    for sponsorship" is Yes only when the person is authorized and won't need sponsorship."""
+    answer the profile states, or ("", why) for anything else. Authorized or able to work
+    "without the need for sponsorship" is Yes only when the person is authorized and won't
+    need sponsorship."""
     authorized = bool(_AUTHORIZED_RE.search(question))
     sponsorship = bool(_SPONSORSHIP_RE.search(question))
     relocate = bool(_RELOCATE_RE.search(question))
     if relocate and (authorized or sponsorship):
         return "", "two questions in one (relocation and work authorization): yours to answer"
-    if authorized and sponsorship:
-        if not _WITHOUT_SPONSORSHIP_RE.search(question):
-            return "", "two questions in one (authorization and sponsorship): yours to answer"
+    if authorized and _NEEDS_PERMIT_RE.search(question):
+        return "", f"whether you need a work permit or authorization: {YOURS}"
+    without = bool(_WITHOUT_SPONSORSHIP_RE.search(question))
+    if authorized and sponsorship and not without:
+        return "", "two questions in one (authorization and sponsorship): yours to answer"
+    if without:
+        if _UNCLEAR_WITHOUT_RE.search(question) or not (
+            authorized or _ABLE_TO_WORK_RE.search(question)
+        ):
+            return "", f"working without sponsorship: {YOURS}"
         if person.authorized is None or person.sponsorship is None:
             return "", f"work authorization: {NOT_STATED}"
         return ("Yes" if person.authorized and not person.sponsorship else "No"), ""
@@ -378,18 +408,143 @@ _SNAPSHOT = """() => {
     codes: all('input[autocomplete="one-time-code"]').length,
   };
 }"""
+# document.open(), and a write to a page that has loaded, take every listener off the document's
+# window but keep the window. This has them call relisten(document) to put those back, before
+# anything is written.
+_ON_REWRITE = """relisten => {
+  const { open, write } = Document.prototype;
+  Document.prototype.open = function (...args) {
+    const opened = open.apply(this, args);
+    relisten(this);
+    return opened;
+  };
+  for (const name of ['write', 'writeln']) {
+    const native = Document.prototype[name];
+    Document.prototype[name] = function (...args) {
+      // writing nothing opens a loaded document, so relisten is done before the page's scripts run
+      write.call(this);
+      relisten(this);
+      return native.apply(this, args);
+    };
+  }
+}"""
 # While job-pipeline fills, block every form submission (a yes/no button of type submit, an Enter
-# in a text box): the person submits, once they have the browser.
-_GUARD = """on => {
+# in a text box), on a page that rewrites itself too: the person submits, once they have the
+# browser.
+_GUARD = (
+    """on => {
   if (!window.__jobPipelineGuard) {
-    const guard = { on: true };
-    window.__jobPipelineGuard = guard;
-    window.addEventListener('submit', e => {
+    const stop = e => {
       if (guard.on) { e.preventDefault(); e.stopImmediatePropagation(); }
-    }, true);
+    };
+    const guard = { on: true, listen: () => window.addEventListener('submit', stop, true) };
+    window.__jobPipelineGuard = guard;
+    guard.listen();
+    // the document may be a frame's, whose window has no guard
+    ("""
+    + _ON_REWRITE
+    + """)(doc => { try { doc.defaultView.__jobPipelineGuard.listen(); } catch {} });
   }
   window.__jobPipelineGuard.on = on;
 }"""
+)
+# --agent-fill's block on submitting (Shared.no_submit), in every document of the browser from
+# before its own scripts run. A form's submit event is stopped before the page hears it, so a
+# script that sends from it doesn't either; form.submit() makes no such event, and nor does the
+# window hear one from inside a shadow root (where web components draw their forms). Navigation
+# events catch any other form a page posts. A page that sends from a script of its own, with no
+# form submitted, looks no different from one saving or uploading, so there it is the press on a
+# button that is stopped, when its name is plainly a final submit (FINAL). Every event of the
+# press is, as a page may act on any of them; docs/APPLY.md lists the names. A page that rewrites
+# itself gets its window's listeners back (_ON_REWRITE); the rest of the block outlives that.
+_BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
+_NO_SUBMIT = (
+    r"""(_, on) => {
+  const key = Symbol.for('jobPipelineNoSubmit');
+  if (window[key]) { window[key].on = on; return; }
+  const state = { on };
+  Object.defineProperty(window, key, { value: state });
+  // the page may have taken the name away
+  const tell = () => { try { window.__jobPipelineBlocked(); } catch {} };
+  const stop = e => {
+    if (!state.on) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    tell();
+  };
+  const FINAL = new RegExp('^(submit( now)?'
+    + '|(submit|send)( (my|your|the|this))?( job)? application( now)?)$');
+  const BUTTON = 'button, [role~=button i], input:is([type=submit], [type=button], [type=image])';
+  const shown = n => {  // the text n shows, a component's own and what is slotted into it
+    if (n.nodeType === 3) return n.data;
+    if (n.nodeType !== 1 || n.matches('script, style, svg, [aria-hidden=true i]')) return '';
+    const { display, visibility } = getComputedStyle(n);
+    if (display === 'none' || visibility === 'hidden') return '';
+    if (n.matches('img')) return ` ${n.alt} `;
+    const slotted = n.matches('slot') ? n.assignedNodes({ flatten: true }) : [];
+    const inside = slotted.length ? slotted : [...(n.shadowRoot || n).childNodes];
+    const text = inside.map(shown).join('');
+    return display === 'inline' && !n.matches('br') || display === 'contents' ? text : ` ${text} `;
+  };
+  const names = b => {
+    const ids = (b.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const labels = ids.map(id => b.getRootNode().getElementById?.(id)?.textContent || '');
+    const input = b.matches('input');
+    const own = !input ? shown(b)
+      : b.type === 'image' ? b.alt || 'Submit'
+      : b.hasAttribute('value') ? b.value : b.type === 'submit' ? 'Submit' : '';
+    const all = [labels.join(' '), b.getAttribute('aria-label') || '', own];
+    return all.some(name => name.trim()) ? all : [b.title];
+  };
+  const final = b => names(b).some(
+    name => FINAL.test(name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()));
+  const press = e => {
+    if (!state.on || (e.type.startsWith('key') && e.key !== 'Enter' && e.key !== ' ')) return;
+    if (!e.composedPath().some(n => n.nodeType === 1 && n.matches(BUTTON) && final(n))) return;
+    e.stopImmediatePropagation();
+    // these two do what the button does, and each press has one of them
+    if (e.type !== 'click' && e.type !== 'keydown') return;
+    e.preventDefault();
+    if (!e.repeat) tell();
+  };
+  const PRESSES = ['pointerdown', 'mousedown', 'touchstart', 'pointerup', 'mouseup', 'touchend',
+    'click', 'dblclick', 'keydown', 'keypress', 'keyup'];
+  const watch = root => {
+    root.addEventListener('submit', stop, true);
+    for (const type of PRESSES) root.addEventListener(type, press, true);
+  };
+  // a shadow root written in the page's HTML, before anything in it can be pressed
+  const shadows = e => {
+    for (const n of e.composedPath()) if (n instanceof ShadowRoot) watch(n);
+  };
+  state.listen = () => {  // adds nothing that is still there, so a try is told of once
+    watch(window);
+    for (const type of ['click', 'keydown']) window.addEventListener(type, shadows, true);
+  };
+  state.listen();
+  // the document may be a frame's, whose window has a block of its own
+  ("""
+    + _ON_REWRITE
+    + r""")(doc => { try { doc.defaultView[key].listen(); } catch {} });
+  const attach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (...args) {
+    const root = attach.apply(this, args);
+    watch(root);
+    return root;
+  };
+  const submit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function () {
+    if (state.on) tell();
+    else submit.call(this);
+  };
+  if (window.navigation)
+    window.navigation.addEventListener('navigate', e => {
+      if (state.on && e.formData && e.cancelable) { e.preventDefault(); tell(); }
+    });
+}"""
+)
+_LISTEN_MS = 100
+_FRAME_MS = 5_000  # for one frame of an open page to take the block, or drop it
 _LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)
   || (e.closest('label') && e.closest('label').innerText)
   || e.value || e.getAttribute('aria-label') || '').trim()"""
@@ -619,11 +774,16 @@ def _settle(page: Any) -> None:
 
 
 def _launch(
-    p: Any, profile: Path, channel: str | None, headless: bool, args: Sequence[str] = ()
+    p: Any,
+    profile: Path,
+    channel: str | None,
+    headless: bool,
+    args: Sequence[str] = (),
+    proxy: str | None = None,
 ) -> Any:
     """A persistent browser context in profile: channel if given (chrome, msedge, chromium),
     else the first of Chrome, Edge and Playwright's own Chromium that starts. args are extra
-    browser switches."""
+    browser switches, and proxy the browser_proxy every request goes through."""
     names = [channel.lower()] if channel else list(_DEFAULT_CHANNELS)
     unknown = [n for n in names if n not in _CHANNELS]
     if unknown:
@@ -641,6 +801,7 @@ def _launch(
                 no_viewport=not headless,
                 accept_downloads=False,
                 args=list(args),
+                proxy={"server": proxy, "bypass": browser_proxy.BYPASS} if proxy else None,
             )
         except Exception as e:  # noqa: BLE001 - try the next browser
             problems.append(f"{name}: {_first_line(e)}")
@@ -774,12 +935,63 @@ def _debug_endpoint(text: str) -> str | None:
 
 @dataclass
 class Shared:
-    """The one browser several --agent-fill runs fill their forms in, each in its own tab. Each
+    """The one browser --agent-fill's runs fill their forms in, each in its own tab. Each
     run's Playwright MCP attaches at endpoint and only detaches when its agent ends, so the
     filled forms stay open."""
 
     endpoint: str
     context: Any
+    blocked: int = 0  # the tries at submitting a form the last no_submit stopped
+    still_blocked: int = 0  # the tabs it couldn't be lifted in
+
+    def listen(self) -> None:
+        """Take in, for a moment, what the browser has to tell this process. Call it over and
+        over while another process works in the browser: Playwright waits to be heard, and
+        otherwise the fourth tab or so opened there never loads."""
+        try:
+            self.context.pages[0].wait_for_timeout(_LISTEN_MS)
+        except Exception:  # noqa: BLE001 - that tab was closed, or the browser
+            time.sleep(_LISTEN_MS / 1000)
+
+    def _count(self, source: Any) -> None:
+        self.blocked += 1
+
+    def _set_block(self, on: bool) -> int:
+        """Turn the block on or off in every document open now; how many tabs it couldn't be."""
+        failed = 0
+        for page in self.context.pages:
+            for frame in page.frames:
+                try:
+                    frame.locator(":root").evaluate(_NO_SUBMIT, on, timeout=_FRAME_MS)
+                except Exception:  # noqa: BLE001 - it closed, or its page hangs
+                    if not page.is_closed() and not frame.is_detached():
+                        failed += 1
+                        break
+        return failed
+
+    @contextmanager
+    def no_submit(self) -> Iterator[None]:
+        """Block submitting a form (_NO_SUBMIT) in every tab, open now or opened since, while the
+        with block runs; after it the same pages submit, without loading again. blocked counts
+        what it stopped. FillError, before the with block runs, when it can't be turned on."""
+        from playwright.sync_api import Error as PlaywrightError
+
+        self.blocked = self.still_blocked = 0
+        try:
+            script = self.context.add_init_script(f"({_NO_SUBMIT})(null, true)")
+        except PlaywrightError as e:  # the person closed the browser
+            raise FillError(f"couldn't block submitting in the browser: {_first_line(e)}") from None
+        try:
+            if failed := self._set_block(True):
+                raise FillError(f"couldn't block submitting in {failed} of the browser's tabs")
+            yield
+        finally:
+            try:
+                script.close()
+                self.listen()  # hear of the agent's last tab and the last try
+                self.still_blocked = self._set_block(False)
+            except PlaywrightError:  # the person closed the browser
+                pass
 
     def show(self, url: str, until: Callable[[Any], None]) -> None:
         """hold, in a tab of this browser: open url for the person, call until(page), then close
@@ -808,14 +1020,16 @@ def shared(
     *, profile_dir: Path, channel: str | None = None, headless: bool = False
 ) -> Iterator[Shared]:
     """A browser on profile_dir that other processes on this computer can attach to while the
-    block runs; it closes after. FillError when no browser can start."""
+    block runs; it closes after. It opens public sites only (browser_proxy), for the person too.
+    FillError when no browser can start."""
     check()
     from playwright.sync_api import sync_playwright
 
     port_file = profile_dir / _PORT_FILE
     port_file.unlink(missing_ok=True)  # an earlier browser's
-    with sync_playwright() as p:
-        context = _launch(p, profile_dir, channel, headless, ["--remote-debugging-port=0"])
+    args = ["--remote-debugging-port=0", *browser_proxy.BROWSER_ARGS]
+    with browser_proxy.running() as proxy, sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless, args, proxy)
         try:
             page = context.pages[0] if context.pages else context.new_page()
             deadline = time.monotonic() + _PORT_MS / 1000
@@ -829,7 +1043,9 @@ def shared(
                     page.wait_for_timeout(_POLL_MS)
             if endpoint is None:
                 raise FillError("the browser didn't open a port for the browser agent")
-            yield Shared(endpoint, context)
+            browser = Shared(endpoint, context)
+            context.expose_binding(_BLOCKED, browser._count)
+            yield browser
         finally:
             try:
                 context.close()

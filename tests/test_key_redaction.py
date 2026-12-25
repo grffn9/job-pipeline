@@ -291,19 +291,11 @@ def test_the_bridges_web_searches_never_name_the_key(model_backends_on, quoting,
         assert_no_key(str(failed(run, spec_for(adapter, quoting), "p", True)))
 
 
-def test_a_call_through_model_backends_never_names_the_key(model_backends_on, quoting, tmp_path):
+def test_a_call_through_model_backends_never_names_the_key(model_backends_on, quoting):
     quoting.status = 429
-    ledger = tmp_path / "mb.db"
-    token = ai_adapters.LEDGER_PATH.set(ledger)
-    try:
-        error = failed(ai_adapters.run_openai, spec_for("openai", quoting), "p", False)
-    finally:
-        ai_adapters.LEDGER_PATH.reset(token)
+    error = failed(ai_adapters.run_openai, spec_for("openai", quoting), "p", False)
     assert isinstance(error, ai_adapters.LimitError) and "[key]" in str(error)
     assert_no_key(str(error))
-    stored = b"".join(p.read_bytes() for p in tmp_path.glob("mb.db*")).decode("latin-1")
-    assert "has been suspended" in stored
-    assert_no_key(stored)
 
 
 @pytest.mark.parametrize(
@@ -394,7 +386,7 @@ def interrupted_run(tmp_path, monkeypatch, before: str = "") -> list[str]:
     logs = tmp_path / "logs"
     said = [logs / "agent.out.log", logs / "agent.err.log"]
 
-    def interrupted(proc, timeout):
+    def interrupted(proc, timeout, idle=None):
         while not all(KEY in log.read_text(encoding="utf-8") for log in said):
             assert proc.poll() is None
             time.sleep(0.02)
@@ -882,7 +874,7 @@ def test_files_with_no_key_in_them_are_not_written_again(tmp_path):
     book = CompanyBook(store.folder, survey=store)
     book.record_scan("Acme", {"state": "failed", "message": "HTTP 500: try again"})
     ai_usage.Ledger(folder / "runs" / "ai-usage.jsonl").pause("acct", 600, "HTTP 429: wait")
-    files = [p for p in folder.rglob("*") if p.is_file()]
+    files = [p for p in folder.rglob("*") if p.is_file() and p.suffix != ".lock"]
     before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files}
     start_clean_up(tmp_path)
     assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files} == before

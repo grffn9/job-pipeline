@@ -31,6 +31,7 @@ import shutil
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +50,8 @@ from . import (  # noqa: F401  (verifies TLS with the OS trust store, as every f
     plans_agent,
 )
 from .db import DBError, JobDB
+from .file_lock import locked
+from .file_retry import retrying
 from .llm import (
     API_KEY_VARS,
     NO_CAP,
@@ -135,6 +138,7 @@ class Paths:
             "JOB_PIPELINE_BROWSER_PROFILE": str(self.browser_profile),
             "JOB_PIPELINE_RUNS": str(self.runs),
             "JOB_PIPELINE_RESUME_DIR": str(self.resume),
+            "JOB_PIPELINE_RESUME_LINKS": "0",  # a link there could lead outside its files
             "JOB_PIPELINE_ONBOARDING": str(self.onboarding),
         }
 
@@ -416,6 +420,8 @@ GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
 REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
+REFRESH_FILE = "ai-refresh"  # names the lock a refresh holds; no such file is written
+REFRESH_WAIT = 75  # seconds to wait for another's refresh: past the bridge's own time limit
 # The order the agent that builds packets signs in by: a plan before per-token billing.
 AGENT_ORDER = (CLAUDE, PLANS, ANTHROPIC, OPENROUTER, COPILOT, OPENAI, GEMINI)
 # What the browser agent signs in with: it is Claude Code, whatever builds the packets.
@@ -613,7 +619,7 @@ class Credential:
         fernet = self._need_fernet("read your AI keys")
         try:
             if self.path.is_file():
-                data = json.loads(fernet.decrypt(self.path.read_bytes()))
+                data = json.loads(fernet.decrypt(retrying(self.path.read_bytes)))
                 if not isinstance(data, dict):
                     raise ValueError("not a mapping")
                 return data
@@ -686,7 +692,8 @@ class Credential:
         return checked
 
     def validate(self, provider_id: str) -> bool:
-        """Re-validate an already connected provider's saved credential without returning it.
+        """Re-validate an already connected provider's saved credential without returning it, an
+        expiring GitHub token refreshed first.
         True when accepted, False when unreachable; CredentialError when missing or refused."""
         wanted = provider(provider_id)
         if wanted.id == CLAUDE:
@@ -698,7 +705,18 @@ class Credential:
                         f"{wanted.label} sign-in is no longer active: sign in again"
                     )
             return True
-        return check_key(self.key(wanted.id), wanted.id)
+        key = self.key(wanted.id)
+        if wanted.id != COPILOT:
+            return check_key(key, wanted.id)
+        try:
+            return check_key(self._fresh_github_token(self._read()) or key, wanted.id)
+        except CredentialError:
+            expires = self._github_expiry(self._read())
+            if not expires or time.time() < expires:
+                raise
+            raise CredentialError(
+                f"your {wanted.label} sign-in has expired and couldn't be refreshed: sign in again"
+            ) from None
 
     def _store(
         self, provider_id: str, key: str, meta: dict | None = None, *, replacing: str | None = None
@@ -974,23 +992,57 @@ class Credential:
         self._store(pending["provider"], token, _expiry(got))
         return {"state": "connected", "checked": checked}
 
-    def _fresh_github_token(self, data: dict) -> str:
-        """The Copilot token in data, refreshed first when it expires within REFRESH_EARLY and
-        the server's GitHub App has the secret to refresh it with."""
-        token = str(data.get(COPILOT) or "")
+    def _github_expiry(self, data: dict) -> float:
+        """When the Copilot token in data runs out, or 0.0 for one that doesn't."""
         meta = (data.get(META) or {}).get(COPILOT) or {}
-        expires = float(meta.get("expires_at") or 0)
+        return float(meta.get("expires_at") or 0)
+
+    def _refresh_due(self, data: dict) -> bool:
+        """Whether the Copilot token in data expires within REFRESH_EARLY and can be refreshed:
+        the server's GitHub App has the secret for it."""
+        expires = self._github_expiry(data)
         if not expires or time.time() < expires - REFRESH_EARLY:
+            return False
+        if self.github is None or not self.github.client_secret:
+            return False  # runs out: its runs say to sign in again
+        return bool(data[META][COPILOT].get("refresh_token"))
+
+    @property
+    def refresh_path(self) -> Path:
+        """What a refresh of the GitHub token locks. Not the key file: the account can still
+        change its keys while GitHub answers."""
+        return self.path.with_name(REFRESH_FILE)
+
+    def _fresh_github_token(self, data: dict) -> str:
+        """The Copilot token in data, refreshed first when that is due (_refresh_due). A refresh
+        token works once, so one thread of one process refreshes at a time, and whoever waited
+        for it takes the token it saved."""
+        token = str(data.get(COPILOT) or "")
+        if not self._refresh_due(data):
             return token
-        if self.github is None or not self.github.client_secret or not meta.get("refresh_token"):
-            return token  # runs out: its runs say to sign in again
+        with ExitStack() as held:
+            try:
+                held.enter_context(locked(self.refresh_path, wait=REFRESH_WAIT))
+            except OSError:  # still taken, or a folder that couldn't keep the new token either
+                return str(self._read_local_or_empty().get(COPILOT) or token)
+            data = self._read_local_or_empty()
+            saved = str(data.get(COPILOT) or "")
+            if not saved:  # disconnected meanwhile
+                return token
+            return self._refresh_github_token(data) if self._refresh_due(data) else saved
+
+    def _refresh_github_token(self, data: dict) -> str:
+        """Refresh the Copilot token in data with GitHub and save the new one; the one in data
+        when that fails. Only for the holder of refresh_path's lock."""
+        token = str(data[COPILOT])
+        meta = data[META][COPILOT]
         if model_backends.available():
             try:
                 refreshed = model_backends.refresh_github(
                     {
                         "accessToken": token,
                         "refreshToken": meta["refresh_token"],
-                        "expiresAt": expires * 1000,
+                        "expiresAt": self._github_expiry(data) * 1000,
                     },
                     self.github.client_id,
                     self.github.client_secret,
@@ -1027,7 +1079,7 @@ class Credential:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as out:
             out.write(data)
-        os.replace(part, path)
+        retrying(lambda: os.replace(part, path))
 
     def start_oauth(self, provider_id: str, callback: str) -> str:
         """Begin connecting a provider by signing in: the link to send the person to, which

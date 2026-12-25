@@ -6,14 +6,15 @@ browser it can start isn't installed."""
 import re
 import threading
 
+import browsers
 import pytest
-from test_ui_sign_in import OWNER, PASSWORD, workspace
+from test_ui_sign_in import OWNER, PASSWORD, wait_for, workspace
 
 from job_pipeline import ui
 from job_pipeline.auth.users import UserStore
 
 pytest.importorskip("playwright.sync_api")
-from playwright.sync_api import Error, expect, sync_playwright  # noqa: E402
+from playwright.sync_api import expect, sync_playwright  # noqa: E402
 
 
 @pytest.fixture
@@ -42,10 +43,7 @@ def server(tmp_path):
 @pytest.fixture
 def browser():
     with sync_playwright() as p:
-        try:
-            b = p.chromium.launch()
-        except Error as e:
-            pytest.skip(f"no browser Playwright can start: {e}")
+        b = browsers.launch(p)
         yield b
         b.close()
 
@@ -143,6 +141,9 @@ def test_signing_in_after_an_ai_sign_in_carries_on_to_finish_it(server, browser)
     page.goto(server + "/signin#signup")
     sign_up(page, "Owner", OWNER)
     expect(page).to_have_url(server + "/")
+    # Leave the app first: still loading, it would meet a 401 once the cookie is gone and go to
+    # /signin itself, cutting off the navigation below.
+    page.goto("about:blank")
     page.context.clear_cookies()  # signed out meanwhile
     page.goto(server + "/?ai_connect=openrouter&code=c1&state=s1")
     expect(page).to_have_url(server + "/signin?ai_connect=openrouter&code=c1&state=s1")
@@ -153,6 +154,73 @@ def test_signing_in_after_an_ai_sign_in_carries_on_to_finish_it(server, browser)
         form.get_by_role("button", name="Sign in").click()
     expect(page).to_have_url(server + "/")
     assert finish.value.post_data_json == {"code": "c1", "state": "s1"}
+
+
+def test_the_sign_in_form_works_before_the_page_knows_who_is_signed_in(server, browser):
+    page = browser.new_page()
+    held = []  # the page's "still signed in?" check, never answered
+    page.route("**/api/auth/me", lambda route: held.append(route), times=1)
+    page.goto(server + "/signin?ai_connect=openrouter&code=c1&state=s1")
+    form = page.locator("#form-signin")
+    form.get_by_label("Email").fill(OWNER)
+    form.get_by_label("Password").fill("wrong password!")
+    form.get_by_role("button", name="Sign in").click()
+    expect(page.locator("#auth-error")).to_contain_text("don't match")
+    assert held
+    assert "password" not in page.url  # the browser's own submit would put it there
+
+
+def submit_without_the_script(page, form_id):
+    """Fill in every field of a form whose script never loaded and submit it both ways a person
+    can, by its button and by Enter; what the browser asked the server for because of it."""
+    form = page.locator(f"#{form_id}")
+    # only the script shows the page's other forms: show this one as if it had
+    form.evaluate("""form => {
+        for (let el = form; el; el = el.parentElement) el.hidden = false;
+    }""")
+    inputs = form.locator("input")
+    for i in range(inputs.count()):
+        inputs.nth(i).fill(f"secret{i}@example.com")
+    asked = []
+    page.on("request", lambda r: asked.append(f"{r.method} {r.url} {r.post_data}"))
+    form.locator("button[type=submit]").click()
+    page.wait_for_timeout(300)  # a submit's navigation would have started by now
+    if form.count():
+        inputs.last.press("Enter")
+        page.wait_for_timeout(300)
+    return asked
+
+
+@pytest.mark.parametrize("form_id", ["form-signin", "form-signup", "form-reset", "form-forgot"])
+def test_sign_in_fields_stay_put_when_the_script_does_not_load(server, browser, form_id):
+    page = browser.new_page()
+    page.route("**/signin.js", lambda route: route.abort())
+    page.goto(server + "/signin")
+    assert submit_without_the_script(page, form_id) == []
+    assert page.url == server + "/signin"
+    expect(page.locator("#script-note")).to_be_visible()
+    expect(page.locator("#script-note")).to_contain_text("Reload the page")
+
+
+def test_account_fields_stay_put_when_the_script_does_not_load(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin#signup")
+    expect(page.locator("#script-note")).to_have_attribute(
+        "hidden", ""
+    )  # the script loaded: nothing to say
+    sign_up(page, "Owner", OWNER)
+    expect(page).to_have_url(server + "/")
+    page.goto(server + "/account")
+    expect(page.locator("#me-email")).to_have_text(OWNER)
+    expect(page.locator("#script-note")).to_have_attribute("hidden", "")
+    page.route("**/account.js", lambda route: route.abort())
+    for form_id in ("password-form", "invite-form"):
+        page.goto("about:blank")
+        page.goto(server + "/account")
+        assert submit_without_the_script(page, form_id) == []
+        assert page.url == server + "/account"
+        expect(page.locator("#script-note")).to_be_visible()
+        expect(page.locator("#script-note")).to_contain_text("Reload the page")
 
 
 def test_emailed_links_in_a_browser(tmp_path, browser):
@@ -207,7 +275,7 @@ def test_emailed_links_in_a_browser(tmp_path, browser):
         page.locator("#form-forgot").get_by_label("Email").fill(OWNER)
         page.get_by_role("button", name="Email me a reset link").click()
         expect(page.locator("#forgot-done")).to_be_visible()
-        assert sent[-1][:2] == ("forgotten", OWNER)
+        wait_for(lambda: sent[-1][:2] == ("forgotten", OWNER))
 
         other = browser.new_page()
         other.goto(f"{url}/signin#reset={sent[-1][2]}")

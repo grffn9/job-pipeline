@@ -4,7 +4,8 @@ Each handler takes the signed-in account's own folder (``profiles/<key>/``) and 
 payload dict, and returns ``(status, body)``: an ``HTTPStatus`` and a JSON-safe dict.
 They read and write only inside that account's folder: its ``jobs.db``, ``applications/``,
 ``runs/previews/`` (cached PDFs, approval records, and exported zip archives), and its own
-background sources (``applicant.yaml``, ``onboarding/answers.json``, ``resume/``).
+background sources (``applicant.yaml``, the survey's answers and uploaded resume in
+``onboarding/``, ``resume/``), never what the person wants in a job (companies, priorities).
 
 AI-powered handlers (``generate_packet``, ``revise_packet``) take the user's BYO-AI caller
 (``ai(prompt, web=False, task=...) -> str``) and ``ai_configured() -> bool``. Without AI,
@@ -19,6 +20,11 @@ can never read or tailor another's. ``tailor_packet`` (and ``generate_packet`` g
 a packet's answers file already holds. Every call sends uploaded and posting text as untrusted
 data through the router's tool-free ``read_posting`` task, and nothing here logs a prompt.
 
+The handlers that write a packet, and ``approve_packet``, share its folder with ``apply``: they
+answer 409 and change nothing while a run is queued for the job (``working``) or holds the
+packet's ``.lock``, which they take themselves for the write only, never while the AI answers
+(``_writing``). A piece they replace is kept for undo (``apply.replacing``).
+
 Error responses strip server filesystem paths via ``redact.paths``, and preview text is
 returned as plain data, never HTML.
 
@@ -29,23 +35,33 @@ from __future__ import annotations
 
 import base64
 import binascii
-import io
 import logging
 import os
 import re
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-from . import apply, onboarding, pages, prompts, redact
+import yaml
+
+from . import (
+    apply,
+    from_survey,
+    onboarding,
+    pages,
+    prompts,
+    redact,
+    resume_text,
+    survey_background,
+)
 from .db import DBError, JobDB, JobNotFound, NoDatabase
 from .llm import AI_SETUP_REQUIRED, NO_AI, AISetupRequired, LLMError, extract_json
-from .previews import ApprovalRequired, Previews
-from .previews import parse_answers as previews_parse_answers
+from .previews import ApprovalRequired, Previews, answer_sections
 
 __all__ = [
     "APPROVAL_REQUIRED",
@@ -78,6 +94,7 @@ REVISABLE = ("resume", "letter", "answers")
 
 Result = tuple[HTTPStatus, dict]
 AiCaller = Callable[..., str]
+Working = Callable[[int], bool]  # whether a run is queued for or working on a job id
 
 _DOCX_CONTENT_TYPES = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -101,18 +118,20 @@ _DOCX_SECT = (
     '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>'
     '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>'
 )
-_BACKGROUND_CHARS = 8_000
+_BACKGROUND_CHARS = 8_000  # each of the experiences and the resume files
+_FACTS_CHARS = 2_000
 _POSTING_CHARS = 12_000
 _UPLOAD_CHARS = 30_000
 _QUESTION_CHARS = 600
 _MAX_QUESTIONS = 20
-_MAX_PDF_PAGES = 30
+# The statuses a packet may be built over; any other means the person has moved past it.
+_BUILDABLE = ("new", "ready", "skipped")
 TASK = "read_posting"  # the router's untrusted, tool-free task: text is only read, never acted on
 UPLOAD_DIR = "uploads"
 UPLOAD_EXTENSIONS = (".docx", ".pdf", ".txt")
 UPLOAD_LIMIT = onboarding.UPLOAD_LIMIT
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHARS = resume_text.CONTROL_CHARS
 
 
 class PacketError(RuntimeError):
@@ -240,6 +259,89 @@ def _require_packet(folder: Path, job_id: int) -> tuple[dict, Path]:
     return row, packet_dir
 
 
+def _packet_dir_for(root: Path, row: Mapping) -> Path:
+    packet_dir = _resolve_packet_dir(root, row)
+    return packet_dir if packet_dir is not None else _applications_dir(root) / apply.packet_for(row)
+
+
+def _refuse_working(job_id: int) -> _Refusal:
+    return _Refusal(
+        HTTPStatus.CONFLICT,
+        f"a run is working on #{job_id}'s packet: try again once it's done",
+    )
+
+
+def _need_free(packet_dir: Path, job_id: int, working: Working | None) -> None:
+    """Refuse (409) while a run is queued for or working on the packet: checked before the AI
+    is asked, so a refusal costs nothing, and again by _writing."""
+    if (working is not None and working(job_id)) or (packet_dir / apply.LOCK).exists():
+        raise _refuse_working(job_id)
+
+
+def _need_unsent(packet_dir: Path, row: Mapping) -> None:
+    """Refuse (409) to build over the packet of a job the person has already applied to."""
+    status = row.get("status") or "new"
+    if status not in _BUILDABLE and any(b is not None for b in _pieces(packet_dir).values()):
+        raise _Refusal(
+            HTTPStatus.CONFLICT,
+            f"#{row['id']} is marked {status}, so its documents stay as they are",
+        )
+
+
+def _pieces(packet_dir: Path, pieces: Iterable[str] = REVISABLE) -> dict[str, bytes | None]:
+    """What each piece of the packet holds now; None for one it lacks (or whose file isn't a
+    plain one: apply.plain_file)."""
+    found: dict[str, bytes | None] = {}
+    for piece in pieces:
+        path = packet_dir / apply.piece_file(packet_dir, piece)
+        try:
+            found[piece] = path.read_bytes() if apply.plain_file(path) else None
+        except FileNotFoundError:
+            found[piece] = None
+    return found
+
+
+@contextmanager
+def _writing(
+    root: Path,
+    job_id: int,
+    packet_dir: Path,
+    working: Working | None,
+    based_on: Mapping[str, bytes | None],
+) -> Iterator[dict]:
+    """Hold the packet's .lock for a short write, giving the job's row as it is now. Refuses
+    (409), changing nothing, when a run is on the packet, or when a piece in based_on (_pieces,
+    read before the AI was asked) has changed since: a run came and went meanwhile."""
+    made = not packet_dir.exists()
+    packet_dir.mkdir(parents=True, exist_ok=True)
+    lock = packet_dir / apply.LOCK
+    try:
+        if why := apply._claim(lock):
+            raise _Refusal(HTTPStatus.CONFLICT, why)
+        try:
+            if working is not None and working(job_id):
+                raise _refuse_working(job_id)
+            with _open_db(root) as db:
+                row = db.get(job_id)
+            if (
+                _packet_dir_for(root, row).name != packet_dir.name
+                or _pieces(packet_dir, based_on) != based_on
+            ):
+                raise _Refusal(
+                    HTTPStatus.CONFLICT,
+                    f"#{job_id}'s packet changed meanwhile, so nothing was replaced: try again",
+                )
+            yield row
+        finally:
+            lock.unlink(missing_ok=True)
+    finally:
+        if made:
+            try:
+                packet_dir.rmdir()  # only when nothing was written
+            except OSError:
+                pass
+
+
 def _handle(work: Callable[[], Result]) -> Result:
     """Run work, turning raised domain errors into path-free HTTPStatus results."""
     try:
@@ -293,43 +395,82 @@ def _person_name(folder: Path) -> str:
 
 
 def _read_background(folder: Path) -> str:
-    """Collect plain-text background exclusively from this user's profiles/<key>/ folder."""
-    parts: list[str] = []
-    app_path = folder / "applicant.yaml"
-    if app_path.is_file():
-        try:
-            parts.append(
-                f"[applicant.yaml]\n{app_path.read_text(encoding='utf-8', errors='replace')}"
-            )
-        except OSError:
-            pass
-    answers_path = folder / "onboarding" / "answers.json"
-    if answers_path.is_file():
-        try:
-            parts.append(
-                f"[onboarding/answers.json]\n"
-                f"{answers_path.read_text(encoding='utf-8', errors='replace')}"
-            )
-        except OSError:
-            pass
-    resume_dir = folder / "resume"
-    if resume_dir.is_dir():
-        for path in sorted(resume_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            suffix = path.suffix.lower()
-            try:
-                if suffix == ".docx":
-                    text = apply.docx_text(path)
-                elif suffix in (".md", ".txt"):
-                    text = path.read_text(encoding="utf-8-sig", errors="replace")
-                else:
-                    continue
-            except (OSError, ValueError):
-                continue
-            if text.strip():
-                parts.append(f"[{path.name}]\n{text.strip()}")
-    return "\n\n".join(parts)[:_BACKGROUND_CHARS]
+    """Who the person is, for a prompt, only from this user's profiles/<key>/ folder: their
+    education, skills and experiences, then their resumes' text, then their contact details.
+    Each part has its own limit, so none crowds out another."""
+    try:
+        answers = onboarding.Onboarding(folder / "onboarding").answers()
+    except (onboarding.OnboardingError, OSError):
+        answers = {}
+    profile = _profile_values(folder / "applicant.yaml")
+    history = profile.get("work_history")
+    if not answers.get("experiences") and isinstance(history, list):
+        entries = [e if isinstance(e, Mapping) else {"title": str(e)} for e in history if e]
+        answers = {**answers, "experiences": entries}
+    parts = {
+        "Education, skills and experiences": survey_background.from_answers(
+            answers, _BACKGROUND_CHARS
+        ),
+        "Resume files (where they differ from the experiences above, follow the experiences)": (
+            _resume_texts(folder)
+        ),
+        "Contact details and other facts": _facts(answers, profile),
+    }
+    return "\n\n".join(f"[{label}]\n{text}" for label, text in parts.items() if text)
+
+
+def _profile_values(path: Path) -> dict[str, object]:
+    """What applicant.yaml states, by dotted key ("links.github"), read without
+    applicant.load's checks so one bad value doesn't lose the rest; {} when it can't be read."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    values: dict[str, object] = {}
+    for key, value in data.items() if isinstance(data, Mapping) else ():
+        if isinstance(value, Mapping):
+            values.update({f"{key}.{k}": v for k, v in value.items()})
+        else:
+            values[str(key)] = value
+    return {k: v for k, v in values.items() if v not in (None, "", [])}
+
+
+def _facts(answers: Mapping[str, object], profile: Mapping[str, object]) -> str:
+    """The contact details and other short facts as "key: value" lines: the survey's, with the
+    profile file's own values winning, then the skills and credentials only that file lists."""
+    values = {**from_survey.applicant_values(dict(answers)), **profile}
+    known = {
+        s.casefold()
+        for s in (*onboarding.skills_answered(dict(answers)), *onboarding.credentials(answers))
+    }
+    facts: list[str] = []
+    lists: list[str] = []
+    for key, value in values.items():
+        if key == "work_history":  # among the experiences
+            continue
+        if key in ("skills", "certifications", "licenses"):
+            items = value.split(",") if isinstance(value, str) else value
+            names = [str(i).strip() for i in items] if isinstance(items, list | tuple) else []
+            if text := ", ".join(n for n in names if n and n.casefold() not in known):
+                lists.append(f"{key}: {text}")
+        else:
+            text = ("yes" if value else "no") if isinstance(value, bool) else str(value).strip()
+            facts.append(f"{key}: {text}")
+    return "\n".join([*facts, *lists])[:_FACTS_CHARS].strip()
+
+
+def _resume_texts(folder: Path) -> str:
+    """The text of the survey's uploaded resume and of the files in resume/, sharing one limit;
+    a file that can't be read, or is reached through a link in resume/, is left out."""
+    texts = [resume_text.uploaded(folder / "onboarding")]
+    texts += [
+        resume_text.labelled(path.name, path)
+        for path in sorted(apply.own_files(folder / "resume", deep=True))
+        if path.suffix.lower() in (".docx", ".md", ".txt")
+    ]
+    texts = [t for t in texts if t]
+    room = _BACKGROUND_CHARS - 2 * len(texts)
+    return "\n\n".join(t for t in survey_background.shared(texts, room) if t)
 
 
 def _write_docx(path: Path, text: str) -> None:
@@ -361,12 +502,16 @@ def _write_docx(path: Path, text: str) -> None:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
+    _write_bytes_atomic(path, text.replace("\n", os.linesep).encode("utf-8"))
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
     os.close(fd)
     part = Path(tmp_name)
     try:
-        part.write_text(text, encoding="utf-8")
+        part.write_bytes(data)
         part.replace(path)
     finally:
         part.unlink(missing_ok=True)
@@ -397,8 +542,16 @@ def _coerce_doc_text(value: object) -> str:
     return ""
 
 
+def _fenced(answer: str) -> list[str]:
+    """An answer's lines in answers.md, inside a fence its own code blocks can't close."""
+    fence = "```"
+    while fence in answer:
+        fence += "`"
+    return [f"{fence}text", answer, fence]
+
+
 def _format_answers_md(raw_answers: object) -> str:
-    """Format AI-generated answers into answers.md compatible with previews.parse_answers."""
+    """Format AI-generated answers into answers.md that previews.answer_sections reads back."""
     entries: list[dict] = []
     if isinstance(raw_answers, list):
         for idx, item in enumerate(raw_answers, start=1):
@@ -430,13 +583,127 @@ def _format_answers_md(raw_answers: object) -> str:
         if item["help_text"]:
             lines.append(f"Help text: {item['help_text']}")
         lines.append("")
-        lines.append("```text")
-        lines.append(item["answer"])
-        lines.append("```")
+        lines += _fenced(item["answer"])
         lines.append("")
         lines.append(f"Length: {words} words")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks).rstrip() + "\n"
+
+
+def _with_answers(current: bytes, sections: list[dict], answered: list[dict]) -> bytes:
+    """answers.md's bytes with the answered entries in it: one with a section (a question that
+    was there without a draft) in that section's place, the rest numbered on at the end. Every
+    other byte stays as it was; what is written takes the file's own line endings."""
+    newline = b"\r\n" if b"\r\n" in current else b"\n"
+
+    def block(entries: list[dict]) -> bytes:
+        text = _format_answers_md(entries).replace("\r\n", "\n")
+        return text.encode("utf-8", "replace").replace(b"\n", newline)
+
+    lines = current.splitlines(keepends=True)
+    added = [e for e in answered if e["section"] is None]
+    filled = [e for e in answered if e["section"] is not None]
+    for entry in sorted(filled, key=lambda e: e["section"]["start"], reverse=True):
+        section = entry["section"]
+        gap = [newline] if section["end"] < len(lines) else []
+        lines[section["start"] : section["end"]] = [
+            block([{**entry, "number": section["number"]}]),
+            *gap,
+        ]
+    text = b"".join(lines)
+    if not added:
+        return text
+    if text.strip():
+        if not text.endswith((b"\n", b"\r")):
+            text += newline
+        last = sections[-1] if sections else None
+        if last and last["unclosed"] and not any(e["section"] is last for e in filled):
+            text += last["unclosed"].encode() + newline
+        text += newline
+    first = max((s["number"] for s in sections), default=0) + 1
+    return text + block([{**e, "number": n} for n, e in enumerate(added, first)])
+
+
+def _answer_lines(current: bytes) -> list[str]:
+    """answers.md's lines as text. Split as bytes, whose lines end only at \\n and \\r, so a
+    section's line numbers are the file's own."""
+    return [line.decode("utf-8", "replace") for line in current.splitlines()]
+
+
+def _current_answer(lines: list[str], section: dict) -> str:
+    """The answer a section holds: its fenced draft (all of one cut short by its own code
+    block), else the lines typed in under the question."""
+    if not section["fenced"]:
+        return "\n".join(section["other"])
+    start, end = section["fenced"]
+    return "\n".join(lines[start + 1 : end if section["unclosed"] else end - 1])
+
+
+def _same_answer(one: str, other: str) -> bool:
+    """Whether two answers read the same: line endings and spaces at a line's end aside."""
+    a, b = ([line.rstrip() for line in s.strip().splitlines()] for s in (one, other))
+    return a == b
+
+
+_COUNTED = re.compile(r"^(\s*Length:\s*)\d+(?= (words|characters)\b)")
+_OF_LIMIT = re.compile(r"^\s*Length: \d+ of (\d+) (words|characters)\b")
+
+
+def _recounted(line: str, answer: str) -> str:
+    """A section's "Length:" line for a new answer, keeping the limit it states."""
+    if m := _OF_LIMIT.match(line):
+        return f"Length: {apply.answer_length(answer, (int(m[1]), m[2]))[0]}"
+    return _COUNTED.sub(
+        lambda m: f"{m[1]}{len(answer.split()) if m[2] == 'words' else len(answer)}", line
+    )
+
+
+def _with_revisions(current: bytes, revised: list[tuple[dict, str]]) -> bytes:
+    """answers.md's bytes with each revised answer in place of the one its section holds, and
+    the section's length counted again. Every other byte stays as it was, the section's help
+    text and any notes beside its draft too; new lines take the file's own endings."""
+    newline = b"\r\n" if b"\r\n" in current else b"\n"
+    lines = current.splitlines(keepends=True)
+
+    def encoded(text: str) -> bytes:
+        return text.encode("utf-8", "replace").replace(b"\n", newline)
+
+    # from the last section up, so the line numbers of those above stay right
+    for section, answer in sorted(revised, key=lambda r: r[0]["start"], reverse=True):
+        at = section["length_at"]
+        if at is not None:
+            old = lines[at]
+            text = old.rstrip(b"\r\n")
+            count = _recounted(text.decode("utf-8", "replace"), answer)
+            if count != text.decode("utf-8", "replace"):
+                lines[at] = encoded(count) + old[len(text) :]
+        new = _fenced(answer)
+        if at is None and (section["unclosed"] or not section["fenced"]):
+            new += ["", f"Length: {len(answer.split())} words"]
+        block = [encoded(line) + newline for line in new]
+        if section["fenced"]:
+            start, end = section["fenced"]
+        else:
+            others = section["other_at"]
+            if others:
+                start, end = others[0], others[-1] + 1
+            else:  # nothing under the question yet: after the last line it has
+                start = section["end"]
+                while not lines[start - 1].strip():
+                    start -= 1
+                end = start
+            # help text or a length between the typed lines stays, above the draft
+            kept = [lines[i] for i in range(start, end) if lines[i].strip() and i not in others]
+            before = kept[-1] if kept else lines[start - 1]
+            if not before.endswith((b"\n", b"\r")):
+                block.insert(0, newline)
+            if before.strip():
+                block.insert(0, newline)
+            if end < len(lines) and lines[end].strip():
+                block.append(newline)
+            block = kept + block
+        lines[start:end] = block
+    return b"".join(lines)
 
 
 def _sanitize_preview(data: dict) -> dict:
@@ -509,12 +776,6 @@ def _upload_dir(folder: Path) -> Path:
     return folder / UPLOAD_DIR
 
 
-def _shown_name(name: object) -> str:
-    """An uploaded file's name as shown back: its last part only, without control characters."""
-    last = PurePosixPath(str(name or "").replace("\\", "/")).name
-    return _CONTROL_CHARS.sub("", last).strip()[:120]
-
-
 def _upload_bytes(payload: Mapping) -> bytes:
     data = payload.get("data")
     if data is None:
@@ -536,37 +797,11 @@ def _too_big() -> str:
 
 
 def _upload_text(ext: str, data: bytes, shown: str) -> str:
-    """The text of an uploaded resume, read without any tool. A file that isn't what its type
-    says, or has no readable text, is a _BadRequest naming only the file's shown name."""
+    """The text of an uploaded resume; one that can't be read is a _BadRequest."""
     try:
-        if ext == ".txt":
-            if b"\x00" in data:
-                raise ValueError("binary")
-            text = data.decode("utf-8-sig")
-        elif ext == ".docx":
-            if not data.startswith(b"PK\x03\x04"):
-                raise ValueError("not a zip")
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                if z.getinfo("word/document.xml").file_size > 20 * 1024 * 1024:
-                    raise ValueError("too large")
-            text = apply.docx_text(io.BytesIO(data))  # type: ignore[arg-type]
-        else:
-            if not data.startswith(b"%PDF"):
-                raise ValueError("not a PDF")
-            from pypdf import PdfReader
-
-            reader = PdfReader(io.BytesIO(data))
-            if reader.is_encrypted:
-                raise ValueError("encrypted")
-            if len(reader.pages) > _MAX_PDF_PAGES:
-                raise ValueError("too many pages")
-            text = "\n".join((page.extract_text() or "") for page in reader.pages)
-    except Exception:
-        raise _BadRequest(f"'{shown}' isn't a readable {ext} file") from None
-    text = _CONTROL_CHARS.sub("", text).strip()
-    if not text:
-        raise _BadRequest(f"'{shown}' has no text we can read")
-    return text
+        return resume_text.from_bytes(ext, data, shown)
+    except resume_text.Unreadable as e:
+        raise _BadRequest(str(e)) from None
 
 
 def _prune_uploads(root: Path, keep: int = 10) -> None:
@@ -587,7 +822,7 @@ def upload_resume(folder: Path | str, payload: object) -> Result:
     def work() -> Result:
         root = Path(folder)
         body = _payload(payload)
-        shown = _shown_name(body.get("name"))
+        shown = resume_text.shown_name(body.get("name"))
         ext = PurePosixPath(shown).suffix.lower()
         if ext not in UPLOAD_EXTENSIONS:
             raise _Refusal(
@@ -741,6 +976,11 @@ def _build_revise_prompt(
         "letter": '"cover_letter": revised cover letter plain text (string)',
         "answers": '"answers": list of {"number": int, "question": str, "answer": str}',
     }[piece]
+    if piece == "answers":
+        key_hint += (
+            ". List only the answers you change, each whole and with its question's number and "
+            "wording as below; the ones you leave out stay as they are"
+        )
     parts = [
         f"Revise the {piece} for this job application based on the user's revision notes.",
         f"Return ONLY a JSON object with key {key_hint}.",
@@ -763,11 +1003,12 @@ def generate_packet(
     ai: AiCaller | None = None,
     ai_configured: Callable[[], bool] | None = None,
     exporters: Mapping[str, pages.Exporter] | None = None,
+    working: Working | None = None,
 ) -> Result:
     """``POST /api/review/generate``: generate or tailor a packet using the user's BYO-AI.
     With an ``upload_id`` (see ``upload_resume``) the resume and cover letter are tailored from
     that document instead of the profile's own background."""
-    return _generate(folder, payload, ai, ai_configured, exporters, need_upload=False)
+    return _generate(folder, payload, ai, ai_configured, exporters, working, need_upload=False)
 
 
 def tailor_packet(
@@ -777,11 +1018,12 @@ def tailor_packet(
     ai: AiCaller | None = None,
     ai_configured: Callable[[], bool] | None = None,
     exporters: Mapping[str, pages.Exporter] | None = None,
+    working: Working | None = None,
 ) -> Result:
     """``POST /api/review/tailor``: ``{"job_id", "upload_id", ...}`` as ``generate_packet``, but
     the upload is required: the packet's resume and cover letter come from the person's own
     document, and show up in the same preview and approval flow."""
-    return _generate(folder, payload, ai, ai_configured, exporters, need_upload=True)
+    return _generate(folder, payload, ai, ai_configured, exporters, working, need_upload=True)
 
 
 def _generate(
@@ -790,6 +1032,7 @@ def _generate(
     ai: AiCaller | None,
     ai_configured: Callable[[], bool] | None,
     exporters: Mapping[str, pages.Exporter] | None,
+    working: Working | None,
     *,
     need_upload: bool,
 ) -> Result:
@@ -807,6 +1050,10 @@ def _generate(
 
         with _open_db(root) as db:
             row = db.get(job_id)
+        packet_dir = _packet_dir_for(root, row)
+        _need_free(packet_dir, job_id, working)
+        _need_unsent(packet_dir, row)
+        based_on = _pieces(packet_dir)
 
         raw_questions = body.get("questions") or []
         if not isinstance(raw_questions, list):
@@ -853,58 +1100,57 @@ def _generate(
             if include_letter
             else ""
         )
-        explicit_no_questions = "questions" in body and not questions
-        answers_md = (
-            _format_answers_md(parsed.get("answers"))
-            if not row.get("ai_rule") and not explicit_no_questions
-            else ""
-        )
-
-        packet_dir = _resolve_packet_dir(root, row)
-        if packet_dir is None:
-            name = apply.packet_for(row)
-            packet_dir = _applications_dir(root) / name
+        answers_md = "" if row.get("ai_rule") else _format_answers_md(parsed.get("answers"))
+        # Only a piece the request itself left out goes: one the reply lacks, or the job
+        # doesn't ask for, stays as it was.
+        no_letter = include_letter_opt is False
+        no_answers = "questions" in body and not raw_questions
+        if no_answers:
+            answers_md = ""
 
         cache = _previews(root, exporters=exporters)
-        # Clear any existing approval BEFORE modifying or removing any file on disk.
-        if packet_dir.exists() or cache._approval_path(packet_dir).is_file():
-            cache.clear_approval(packet_dir, reason="regenerated")
-
-        packet_dir.mkdir(parents=True, exist_ok=True)
-
         person = _person_name(root)
-        resume_file = apply.piece_file(packet_dir, "resume", person)
-        _write_docx(packet_dir / resume_file, resume_text)
-
-        if letter_text:
+        with _writing(root, job_id, packet_dir, working, based_on) as row:
+            _need_unsent(packet_dir, row)
+            resume_file = apply.piece_file(packet_dir, "resume", person)
             letter_file = apply.piece_file(packet_dir, "letter", person)
-            _write_docx(packet_dir / letter_file, letter_text)
-        else:
-            for stale in packet_dir.glob("*_Cover_Letter.docx"):
-                if stale.is_file() and not stale.is_symlink() and not stale.name.startswith("~$"):
-                    stale.unlink(missing_ok=True)
-
-        if answers_md:
-            _write_text_atomic(packet_dir / "answers.md", answers_md)
-        elif upload_id is None:
-            (packet_dir / "answers.md").unlink(missing_ok=True)
-        # (a tailor run with no questions keeps the answers the packet already has)
-
-        with _open_db(root) as db:
-            if not db.mark_ready(job_id, packet_dir.name, expect=("new", "ready", "skipped")):
-                with db.write():
-                    db.set_fields(job_id, packet=packet_dir.name)
-            updated_row = db.get(job_id)
+            dropped = (
+                [
+                    p.name
+                    for p in packet_dir.glob("*_Cover_Letter.docx")
+                    if apply.plain_file(p) and not p.name.startswith("~$")
+                ]
+                if no_letter
+                else []
+            )
+            if no_answers and upload_id is None:
+                # (a tailor run with no questions keeps the answers the packet already has)
+                dropped.append(apply.ANSWERS)
+            written = [resume_file]
+            if letter_text:
+                written.append(letter_file)
+            if answers_md:
+                written.append(apply.ANSWERS)
+            # Clear any existing approval BEFORE modifying or removing any file on disk.
+            cache.clear_approval(packet_dir, reason="regenerated")
+            with apply.replacing(packet_dir, [*written, *dropped]):
+                _write_docx(packet_dir / resume_file, resume_text)
+                if letter_text:
+                    _write_docx(packet_dir / letter_file, letter_text)
+                if answers_md:
+                    _write_text_atomic(packet_dir / apply.ANSWERS, answers_md)
+                for name in dropped:
+                    (packet_dir / name).unlink(missing_ok=True)
+                with _open_db(root) as db:
+                    if not db.mark_ready(job_id, packet_dir.name, expect=_BUILDABLE):
+                        with db.write():
+                            db.set_fields(job_id, packet=packet_dir.name)
+                    updated_row = db.get(job_id)
 
         preview_data = _sanitize_preview(cache.preview(packet_dir, job=updated_row))
         return HTTPStatus.OK, preview_data
 
     return _handle(work)
-
-
-def _packet_dir_for(root: Path, row: Mapping) -> Path:
-    packet_dir = _resolve_packet_dir(root, row)
-    return packet_dir if packet_dir is not None else _applications_dir(root) / apply.packet_for(row)
 
 
 def _build_questions_prompt(
@@ -942,8 +1188,10 @@ def _build_questions_prompt(
 
 
 def _match_answers(raw: object, pending: list[dict]) -> dict[int, str]:
-    """The model's answers placed on the pending questions: by number, else by the question's
-    wording, else (when it gave one per question) by position."""
+    """The model's answers by the index in pending of the question each is for: the one with
+    its wording, else its number, else (when it gave one per question) its position. The wording
+    comes first since a model that sends back only some answers may number them afresh; an
+    answer that fits several questions is left out."""
     items: list[tuple[object, str, str]] = []
     if isinstance(raw, list):
         for item in raw:
@@ -955,22 +1203,22 @@ def _match_answers(raw: object, pending: list[dict]) -> dict[int, str]:
                 items.append((None, "", item))
     elif isinstance(raw, Mapping):
         items = [(None, str(q), a) for q, a in raw.items()]
-    by_number = {item["number"]: item for item in pending}
-    by_key = {_question_key(item["question"]): item for item in pending}
+    keys = [_question_key(item["question"]) for item in pending]
     found: dict[int, str] = {}
     for position, (number, question, answer) in enumerate(items):
         text = _coerce_doc_text(answer)
         if not text:
             continue
-        target = None
+        key = _question_key(question)
+        worded = [i for i, k in enumerate(keys) if key and k == key]
+        numbered = []
         if isinstance(number, int) and not isinstance(number, bool):
-            target = by_number.get(number)
-        if target is None and question:
-            target = by_key.get(_question_key(question))
-        if target is None and not question and len(items) == len(pending):
-            target = pending[position]
-        if target is not None:
-            found.setdefault(target["number"], text)
+            numbered = [i for i, item in enumerate(pending) if item["number"] == number]
+        fits = [i for i in worded if i in numbered] or worded or numbered
+        if not fits and not question and len(items) == len(pending):
+            fits = [position]
+        if len(fits) == 1:
+            found.setdefault(fits[0], text)
     return found
 
 
@@ -981,14 +1229,15 @@ def answer_questions(
     ai: AiCaller | None = None,
     ai_configured: Callable[[], bool] | None = None,
     exporters: Mapping[str, pages.Exporter] | None = None,
+    working: Working | None = None,
 ) -> Result:
     """``POST /api/review/questions``: ``{"job_id", "questions": [...], "upload_id"?,
     "extracted"?, "posting_text"?, "notes"?}``. The person's own questions are merged with the
     ones the packet's answers file already holds (and any ``extracted`` the page read from the
     form), a repeat in other case or punctuation counting once; only the new ones are sent to
     the person's AI, and the packet's answers file then holds every answer, the earlier ones
-    unchanged. Replies with the packet's preview and the merged ``questions``. Refused (409)
-    for a posting with a rule on applicants using AI."""
+    byte for byte as they were. Replies with the packet's preview and the merged ``questions``.
+    Refused (409) for a posting with a rule on applicants using AI."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1010,30 +1259,34 @@ def answer_questions(
                 "This posting has a rule on applicants using AI, so no answers were drafted.",
                 code="ai_rule",
             )
-        had_packet = _resolve_packet_dir(root, row) is not None
         packet_dir = _packet_dir_for(root, row)
+        _need_free(packet_dir, job_id, working)
+        based_on = _pieces(packet_dir, ["answers"])
         answers_path = packet_dir / apply.ANSWERS
-        entries: list[dict] = []
-        if answers_path.is_file():
-            current = answers_path.read_text(encoding="utf-8", errors="replace")
-            entries = [
-                {
-                    "question": item["question"],
-                    "help_text": item["help_text"],
-                    "answer": item["answer"],
-                }
-                for item in previews_parse_answers(current)
-            ]
+        current = based_on["answers"] or b""
+        sections = answer_sections(_answer_lines(current))
+        entries: list[dict] = [
+            {
+                "question": _CONTROL_CHARS.sub("", section["question"]),
+                "help_text": _CONTROL_CHARS.sub("", section["help_text"]),
+                # a question with other text under it has the person's own words: it's answered
+                "answer": section["answer"]
+                or "\n".join(line for line in section["other"] if line != apply.NO_DRAFT),
+                "section": section,
+            }
+            for section in sections
+        ]
         seen = {_question_key(e["question"]) for e in entries}
         for text in (*extracted, *custom):
             key = _question_key(text) or text
             if key not in seen:
                 seen.add(key)
-                entries.append({"question": text, "help_text": "", "answer": ""})
+                entries.append({"question": text, "help_text": "", "answer": "", "section": None})
         for number, entry in enumerate(entries, start=1):
             entry["number"] = number
 
         background = _read_upload(root, upload_id) if upload_id else _read_background(root)
+        cache = _previews(root, exporters=exporters)
         pending = [e for e in entries if not e["answer"].strip()]
         unanswered: list[str] = []
         if pending:
@@ -1051,26 +1304,24 @@ def answer_questions(
             found = _match_answers(raw, pending)
             if not found:
                 raise PacketError("AI response did not include answers to the questions")
-            for entry in pending:
-                if entry["number"] in found:
-                    entry["answer"] = found[entry["number"]]
+            for i, entry in enumerate(pending):
+                if i in found:
+                    entry["answer"] = found[i]
                 else:
                     unanswered.append(entry["question"])
             entries = [e for e in entries if e["answer"].strip()]
 
-            cache = _previews(root, exporters=exporters)
-            # Clear any approval BEFORE the answers file changes.
-            if packet_dir.exists() or cache._approval_path(packet_dir).is_file():
+            with _writing(root, job_id, packet_dir, working, based_on) as row:
+                # Clear any approval BEFORE the answers file changes.
                 cache.clear_approval(packet_dir, reason="answers added")
-            packet_dir.mkdir(parents=True, exist_ok=True)
-            _write_text_atomic(answers_path, _format_answers_md(entries))
-            with _open_db(root) as db:
-                if not had_packet:
-                    with db.write():
-                        db.set_fields(job_id, packet=packet_dir.name)
-                row = db.get(job_id)
-        else:
-            cache = _previews(root, exporters=exporters)
+                with apply.replacing(packet_dir, [apply.ANSWERS]):
+                    answered = [e for e in pending if e["answer"].strip()]
+                    _write_bytes_atomic(answers_path, _with_answers(current, sections, answered))
+                    if row.get("packet") != packet_dir.name:
+                        with _open_db(root) as db:
+                            with db.write():
+                                db.set_fields(job_id, packet=packet_dir.name)
+                            row = db.get(job_id)
 
         data = _sanitize_preview(cache.preview(packet_dir, job=row))
         return HTTPStatus.OK, {
@@ -1117,8 +1368,11 @@ def revise_packet(
     ai: AiCaller | None = None,
     ai_configured: Callable[[], bool] | None = None,
     exporters: Mapping[str, pages.Exporter] | None = None,
+    working: Working | None = None,
 ) -> Result:
-    """``POST /api/review/revise``: revise a packet piece with user notes; clears prior approval."""
+    """``POST /api/review/revise``: revise a packet piece with user notes; clears prior approval.
+    Of the answers file, only the answers the AI changed are replaced: the rest of it stays byte
+    for byte, and a reply that changes none is an error that leaves the approval alone."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1135,14 +1389,23 @@ def revise_packet(
             return _setup_required()
 
         row, packet_dir = _require_packet(root, job_id)
+        _need_free(packet_dir, job_id, working)
+        based_on = _pieces(packet_dir, [piece])
         person = _person_name(root)
         target_name = apply.piece_file(packet_dir, piece, person)
         target_path = packet_dir / target_name
-        if not target_path.is_file():
+        if not apply.plain_file(target_path):
             raise _NoPacket(f"packet has no {piece} to revise")
 
         if piece == "answers":
-            current_text = target_path.read_text(encoding="utf-8", errors="replace")
+            current = based_on[piece] or b""
+            lines = _answer_lines(current)
+            sections = answer_sections(lines)
+            if not sections:
+                raise _Refusal(
+                    HTTPStatus.CONFLICT, f"{apply.ANSWERS} has no numbered question to revise"
+                )
+            current_text = "\n".join(lines)
         else:
             current_text = apply.docx_text(target_path)
 
@@ -1157,36 +1420,36 @@ def revise_packet(
         if not isinstance(parsed, Mapping):
             raise PacketError("AI response must be a JSON object")
 
-        cache = _previews(root, exporters=exporters)
         if piece == "answers":
-            updated_md = _format_answers_md(parsed.get("answers"))
-            if not updated_md:
+            found = _match_answers(parsed.get("answers"), sections)
+            if not found:
                 raise PacketError("AI response did not include revised answers")
-            # Clear approval BEFORE writing so stale approvals never cover new files.
-            cache.clear_approval(packet_dir, reason="revised")
-            _write_text_atomic(target_path, updated_md)
+            answers = [(sections[i], "\n".join(a.splitlines())) for i, a in found.items()]
+            revised = [
+                (section, answer)
+                for section, answer in answers
+                if not _same_answer(answer, _current_answer(lines, section))
+            ]
+            if not revised:
+                raise PacketError("The AI changed none of the answers: say what to change in them")
         else:
-            keys = (
-                ("resume", "text", "content")
-                if piece == "resume"
-                else (
-                    "cover_letter",
-                    "letter",
-                    "text",
-                    "content",
-                )
-            )
-            updated_text = ""
-            for k in keys:
-                if k in parsed:
-                    updated_text = _coerce_doc_text(parsed[k])
-                    if updated_text:
-                        break
-            if not updated_text:
+            keys = ("resume",) if piece == "resume" else ("cover_letter", "letter")
+            texts = (_coerce_doc_text(parsed.get(k)) for k in (*keys, "text", "content"))
+            updated = next((text for text in texts if text), "")
+            if not updated:
                 raise PacketError(f"AI response did not include revised {piece} content")
+
+        cache = _previews(root, exporters=exporters)
+        with _writing(root, job_id, packet_dir, working, based_on) as row:
+            # the review names an older packet's documents after the applicant as it opens
+            target_path = packet_dir / apply.piece_file(packet_dir, piece, person)
             # Clear approval BEFORE writing so stale approvals never cover new files.
             cache.clear_approval(packet_dir, reason="revised")
-            _write_docx(target_path, updated_text)
+            with apply.replacing(packet_dir, [target_path.name]):
+                if piece == "answers":
+                    _write_bytes_atomic(target_path, _with_revisions(current, revised))
+                else:
+                    _write_docx(target_path, updated)
 
         data = _sanitize_preview(cache.preview(packet_dir, job=row))
         return HTTPStatus.OK, data
@@ -1199,8 +1462,10 @@ def approve_packet(
     payload: object,
     *,
     exporters: Mapping[str, pages.Exporter] | None = None,
+    working: Working | None = None,
 ) -> Result:
-    """``POST /api/review/approve``: explicitly approve a job's current packet."""
+    """``POST /api/review/approve``: explicitly approve a job's current packet; refused (409)
+    while a run is on it, whose half-written packet nobody has read."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1211,7 +1476,8 @@ def approve_packet(
 
         _, packet_dir = _require_packet(root, job_id)
         cache = _previews(root, exporters=exporters)
-        state = cache.approve(packet_dir, approved_by=approved_by, note=note)
+        with _writing(root, job_id, packet_dir, working, {}):
+            state = cache.approve(packet_dir, approved_by=approved_by, note=note)
         return HTTPStatus.OK, {
             "job_id": job_id,
             "packet": packet_dir.name,

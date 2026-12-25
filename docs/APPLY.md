@@ -75,7 +75,8 @@ check-prompts` compares each bundled prompt with the same-named one in your prom
 `--prompts-dir`) and lists which differ (`--diff` shows how): most are copies of the prompt
 library's and must match, while `cover-letter` and `tailor-resume` are adapted to job-pipeline,
 so for those it checks the library's file is unchanged since the adaptation was ported. Both prompts and the agent's CLI are checked before any
-posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`),
+following any links in it (an account's runs, which set `JOB_PIPELINE_RESUME_LINKS=0`, leave them out);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
 survey above). The run says which source it used, and so does each packet's `notes.md`. A
@@ -283,10 +284,11 @@ What it fills:
   States"), and leaves the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
-  states. One that asks "authorized to work without the need for sponsorship?" is answered yes
-  only when you are authorized and won't need sponsorship, and left when either answer is
-  missing; other questions that ask both at once are left. The answers are for the job's
-  country: check them on each form.
+  states. One that asks "authorized to work without the need for sponsorship?" or "can you work
+  without sponsorship?" is answered yes only when you are authorized and won't need
+  sponsorship, and left when either answer is missing; other questions that ask both at once
+  are left, and so is one that asks whether you need a work permit or authorization. The
+  answers are for the job's country: check them on each form.
 - A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
   about relocation assistance or where you live now are left for you.
 
@@ -345,26 +347,37 @@ How it works:
    without the need for sponsorship" question is Yes only when you're authorized and won't need
    sponsorship, and left when either answer is unstated), uploads the packet's resume (and cover
    letter where asked), and enters drafted essay answers.
-4. **Hands over for submission**: The agent never submits the application. The visible browser
-   remains open for you to verify the answers, complete any remaining fields, and submit.
+4. **Hands over for submission**: The agent is told never to submit, and the browser blocks
+   submitting a form while it works (see below for what that can't stop). The visible browser
+   remains open until you close it, for you to verify the answers, complete any remaining fields,
+   and submit. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser on
+   the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
+   127.0.0.1, open only while that browser is, since a browser the agent opened itself would close
+   with its run. Forms the builds couldn't read are read before it opens.
+
+**The agent's report**: After each run the terminal shows what the agent says it filled and what it
+left for you, each line marked `|`, as plain text (terminal codes and invisible characters removed).
+A report over 40 lines is saved as plain text in the packet's `.work/agent_fill/report.txt`, and the
+terminal says so. It is the agent's own account, written after reading a web page, and nothing
+checks it against the form, so still check every field. When it says the resume isn't attached, or
+doesn't say that it is, the form isn't reported as ready to submit and `apply` exits 1; the browser
+still stays open for you to attach the resume and finish.
 
 **Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
 first, then have the agent fill each form in turn, each in its own tab of one browser that stays
 open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
 on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
-was filled cleanly. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser
-on the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
-127.0.0.1, open only while that browser is. Forms the builds couldn't read are read before it opens.
+was filled cleanly.
 
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
 or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,
-it opens the form in a browser on the same browser profile the agent uses (`browser-profile/`,
-or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step yourself in that browser, then
-press Enter in the terminal: the browser closes and the agent runs again from the same profile,
-signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
+it opens the form in a tab of that browser (or, while reading the form, in a browser on the same
+profile, `browser-profile/` or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step
+yourself there, then press Enter in the terminal: that tab or browser closes and the agent runs
+again, signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
 hands over at most three times per fill. The agent itself never signs in, creates an account or
-solves a check, and still stops before Submit. Opening that browser needs Playwright
-(`uv sync --extra fill`); a run with no terminal (from a pipe or the ui) stops as before.
+solves a check, and still stops before Submit. A run with no terminal (from a pipe or the ui)
+doesn't hand over: it reports the step it stopped on.
 The read during a new job's build doesn't hand over itself: when it stops on such a step, the
 build goes on with the form unread (notes.md flags `application form read stopped`), and the fill
 step right after reads the form again first, handing that step to you as above and checking its
@@ -378,9 +391,47 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
 - **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
   tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`,
   `browser_file_upload`, etc.) are allowed.
+- **Reads get fewer tools**: A run that only reads the form (`read-form`, the review's **Read it
+  in a browser**, and the read before a fill or during a build) may use just `browser_navigate`,
+  `browser_snapshot`, `browser_click`, `browser_hover`, `browser_tabs` and `browser_wait_for`.
+  The tools that type, choose from a list, upload or press keys are denied. Clicking stays
+  allowed, since many forms open from an Apply button, so only the agent's instructions keep a
+  read from clicking a checkbox or a button in the form.
 - **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
   `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
+- **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume
+  and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
+- **Public sites only**: Every request the agent's browser makes, redirects, frames and assets
+  included, goes through a small proxy job-pipeline runs on 127.0.0.1 while that browser is open
+  (`browser_proxy.py`). It connects only to public names, on the usual web ports (80 and 443), at
+  the address it checked, and to nothing on this computer or its network; a proxy set for the
+  computer (`HTTPS_PROXY`, or the system's) is still used. When the form's page is refused, the
+  run stops and says the page isn't at a public address, with nothing handed to you to clear, and
+  other parts of a page that are refused just don't load. In the browser that holds the filled
+  forms this lasts until you close it, so a private page doesn't open there for you either. The
+  browser that opens for you to clear a step met while a form is read, and `--fill`'s, are your
+  own and aren't limited.
+- **Submitting is blocked**: While the agent works, the browser itself stops every form from being
+  submitted, in all of its tabs and in frames: a click on the form's button, Enter in a field, and
+  a page script that submits the form or sends it from the form's submit handler. Pressing a
+  button whose name is plainly a final submit (by click, Enter or Space) does nothing either, even
+  where the page would send the application from a script of its own. Those names are "Submit",
+  "Submit application" and "Send application", also with "now" after them; "my", "your", "the",
+  "this" or "job" may come before "application", and capitals, punctuation and icons don't matter.
+  Any other button, such as Apply, Next, Save and continue, Attach or Yes, works. The block is
+  yours too, so wait until the last form is filled; it lifts as each run ends (also while you
+  clear a sign-in), and the same page then submits without loading again. Each blocked try is
+  reported (`the browser blocked 1 try to submit a form`). One may be harmless, since some sites
+  make a Yes/No or Next button a submit button: a form that needs one submitted to reach its next
+  page, or to upload a file, is left there for you. If the block can't be turned on, the agent
+  doesn't run.
+  **What it can't block, and only the agent's instructions prevent**: a page that sends the
+  application from a script of its own (`fetch` or XHR), with no form submitted, in any other way:
+  from a button with another name ("Finish", "Apply", or one not in English), or from something
+  that isn't a button to the browser, such as a link. That looks the same as the page saving a
+  draft or uploading your resume, which has to work. The runs that only read a form use a browser of
+  their own, without the block; they can click but not type, upload or press keys.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
   EEO questions (race, gender, veteran status, disability, pronouns) are never touched.

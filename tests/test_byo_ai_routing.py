@@ -120,6 +120,8 @@ def web(provider, host_ai_env, monkeypatch):
         discovery, "default_adapters", lambda: [discovery.FixtureAdapter("indeed", [hit])]
     )
     monkeypatch.setattr(discovery.http, "get_text", lambda url, *a, **kw: "")
+    # Nor does interview prep read the jobs' made-up postings again.
+    monkeypatch.setattr(ui.posting, "read", lambda row, entry, **kw: ui.posting.Posting())
     connect_a()
     assert cli.main(["ui", "--no-browser"]) == 0
     app = seen[0].app
@@ -226,6 +228,28 @@ def test_packet_generation_for_a_user_with_no_ai_is_the_setup_error(web, provide
     assert_setup_required(status, body)
     assert packet_api.SETUP_REQUIRED == llm.AI_SETUP_REQUIRED
     assert provider.bridge.sent("run") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("/api/review/generate", {}),
+        ("/api/review/tailor", {"upload_id": "a" * 32}),
+        ("/api/review/revise", {"piece": "resume", "notes": "Shorter"}),
+        ("/api/review/questions", {"questions": ["Why now?"]}),
+        ("/api/review/approve", {}),
+    ],
+)
+def test_packet_writes_wait_while_a_run_is_queued_for_the_job(
+    web, provider, monkeypatch, path, extra
+):
+    job_id = web.jobs[A["email"]]
+    assert ask(web, A, "POST", "/api/review/generate", {"job_id": job_id})[0] == 200
+    asked = len(provider.runs)
+    monkeypatch.setattr(web.app.workspace_for(A).runs, "active_ids", lambda: {job_id})
+    status, _, body = ask(web, A, "POST", path, {"job_id": job_id, **extra})
+    assert status == 409 and "a run is working on" in body["error"]
+    assert len(provider.runs) == asked
 
 
 def test_apply_builds_on_user_as_own_key_and_never_the_hosts(web):

@@ -1,5 +1,8 @@
+from datetime import date
+
 import pytest
 
+from job_pipeline.db import parse_date
 from job_pipeline.match import (
     QUERY_LIMIT,
     Target,
@@ -81,6 +84,15 @@ def test_rule_materials_and_deadline():
     assert rule_materials(desc) == ["Resume", "Cover Letter", "Transcript"]
     assert rule_deadline(desc) == "March 3, 2027"
     assert rule_deadline("Start date: June 2027") == ""
+
+
+@pytest.mark.parametrize(
+    "text", ["Sept 30, 2026", "Sept. 30, 2026", "September 30th, 2026", "Sept. 30th 2026"]
+)
+def test_a_posting_s_abbreviated_or_ordinal_deadline_reads_as_its_date(text):
+    found = rule_deadline(f"Apply by {text}. We review applications weekly.")
+    assert found == text
+    assert parse_date(found) == date(2026, 9, 30)
 
 
 @pytest.mark.parametrize(

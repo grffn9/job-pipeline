@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -14,13 +15,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from . import culture, edits, stability
+from . import culture, edits, prep_file, stability
 from .comp import Pay
 from .dedup import group_key
 from .file_retry import retrying
 from .models import Job, category_priority
 
-SCHEMA_VERSION = 17
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 20  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
 STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
@@ -120,6 +123,14 @@ V16_COLUMNS = {"mission_causes": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 17: per-job application stage (applied, screening, interviewing,
 # offer, rejected, withdrawn; "" = not set). Also adds upcoming_interviews and interview_logs.
 V17_COLUMNS = {"stage": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 19: the folder inside the applications folder that holds the job's
+# posting, saved before any packet was built ("" = none). Its name came from the title and
+# company, so this finds it once they change. Unlike packet, it doesn't mark the job started.
+V19_COLUMNS = {"posting_folder": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 20: where the stability signal came from (stability.POSTING or
+# EMPLOYER; "" = no signal, or stored before this was kept), which decides whether a rescan whose
+# posting says nothing may clear it (_rescored).
+V20_COLUMNS = {"stability_from": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -137,7 +148,10 @@ ADDED_COLUMNS = {  # in the order added
     **V15_COLUMNS,
     **V16_COLUMNS,
     **V17_COLUMNS,
+    **V19_COLUMNS,
+    **V20_COLUMNS,
 }
+INTERVIEWS = ("upcoming_interviews", "interview_logs")  # what INTERVIEW_TABLES creates
 INTERVIEW_TABLES = (
     """
     CREATE TABLE IF NOT EXISTS upcoming_interviews (
@@ -208,6 +222,30 @@ def norm(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
 
 
+# strptime's %B and %b follow the machine's locale, so English months are read here instead.
+_MONTHS = (
+    "january february march april may june july august september october november december"
+).split()
+_MONTH_NUMBERS = {
+    **{name: n for n, name in enumerate(_MONTHS, 1)},
+    **{name[:3]: n for n, name in enumerate(_MONTHS, 1)},
+    "sept": 9,
+}
+_WRITTEN_DATE = re.compile(r"([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\s+(\d{4})", re.I)
+
+
+def _written_date(text: str) -> date | None:
+    """A date like "Sept. 30th 2026" (commas already removed); None if it isn't one."""
+    m = _WRITTEN_DATE.fullmatch(text)
+    month = _MONTH_NUMBERS.get(m[1].lower()) if m else None
+    if month is None:
+        return None
+    try:
+        return date(int(m[3]), month, int(m[2]))
+    except ValueError:  # no such day, like September 31
+        return None
+
+
 def parse_date(text) -> date | None:
     """A date from a datetime/date or common text forms; None if it isn't one."""
     if isinstance(text, datetime):
@@ -215,12 +253,12 @@ def parse_date(text) -> date | None:
     if isinstance(text, date):
         return text
     text = str(text or "").strip().replace(",", "")
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%B %d %Y", "%b %d %Y", "%b. %d %Y"):
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
-    return None
+    return _written_date(text)
 
 
 def _iso(value) -> str | None:
@@ -275,8 +313,10 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["mission_causes"] = str(rec.get("mission_causes") or "")
     rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
+    rec["stability_from"] = str(rec.get("stability_from") or "")
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
+    rec["posting_folder"] = rec.get("posting_folder") or ""
     rec["entered"] = rec.get("entered") or ""
     rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
@@ -313,8 +353,14 @@ class AddResult:
 
 def started(rec: dict) -> bool:
     """Whether the person has started on the job: moved its status on from "new" (built,
-    applied, interviewing, or a status of their own) or had its packet built."""
-    return (rec.get("status") or "new") != "new" or bool(rec.get("packet"))
+    applied, interviewing, or a status of their own), had its packet built, gave it a stage,
+    an interview (upcoming, logged, or a date typed on the job) or notes. rec is a row as JobDB
+    gives it, whose _interviewed says whether it has interviews of its own."""
+    return (
+        (rec.get("status") or "new") != "new"
+        or bool(rec.get("_interviewed"))
+        or any(rec.get(k) for k in ("packet", "stage", "interview", "notes"))
+    )
 
 
 def _variant(v: dict) -> dict:
@@ -342,9 +388,29 @@ def _own_extras(job: Job) -> list[str]:
     return [x for x in job.extra_locations if x not in folded]
 
 
+def _rescored(cur: dict, job: Job) -> dict:
+    """The balance and stability changes for a row whose own posting a scan has just read in
+    full: the scores follow what the text now says, even when that is nothing (0), so a signal an
+    older rule misread goes. A stability signal the employer gave stays when only the posting
+    says nothing. One stored before its origin was kept may be the employer's, so it stays too,
+    unless the employer was judged again and is now an unknown."""
+    changes: dict = {}
+    if int(job.balance) != cur["balance"]:
+        changes["balance"] = int(job.balance)
+    signal, origin = stability.read(job.stability), cur["stability_from"]
+    if signal:
+        new = {"stability": signal, "stability_from": job.stability_from}
+    elif origin == stability.POSTING or (not origin and job.stability_from == stability.EMPLOYER):
+        new = {"stability": stability.NO_SIGNAL, "stability_from": ""}
+    else:
+        return changes
+    return changes | {k: v for k, v in new.items() if v != cur[k]}
+
+
 def _merge(cur: dict, job: Job) -> dict:
     """Changes that fold a posting into its existing row: new variants and locations, and the
-    scanned fields the row has no value for. Hand-entered and identifying fields never change."""
+    scanned fields the row has no value for, or whose scores its text no longer supports
+    (_rescored). Hand-entered and identifying fields never change."""
     changes: dict = {}
     variants = [dict(v) for v in cur["variants"]]  # copies: cur stays the "before" state
     by_url = {v.get("url"): v for v in variants if v.get("url")}
@@ -381,7 +447,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "culture": culture.read(job.culture),
         "growth": max(int(job.growth), 0),
         "mission": max(int(job.mission), 0),
-        "balance": int(job.balance),  # 0 = no signal, so a stored lean is never replaced
+        "balance": int(job.balance),
         "stability": stability.read(job.stability),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
@@ -399,7 +465,11 @@ def _merge(cur: dict, job: Job) -> dict:
         and not started(cur)
     ):
         changes |= {"mission": int(job.mission), "mission_causes": job.mission_causes}
+    if "stability" in changes:
+        changes["stability_from"] = job.stability_from
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
+    if job.text_read and own_posting and not started(cur):
+        changes |= _rescored(cur, job)
     if job.form_read and own_posting and not cur.get("form_read") and not started(cur):
         # The form is what the board actually asks for: it replaces materials this scanner
         # guessed from the description, never ones typed in. Only the row's own posting
@@ -411,10 +481,13 @@ def _merge(cur: dict, job: Job) -> dict:
         if cur.get("entered") == ENTERED_SCAN:
             changes["materials"] = ", ".join(job.materials or ["Resume"])
     # A field the person corrected stays as they left it, even blank: they know better. The
-    # causes a corrected mission score was rated against stay with it.
+    # causes a corrected mission score was rated against, and where a corrected stability signal
+    # came from, stay with it.
     edited = set(cur.get("edited") or ())
     if "mission" in edited:
         edited.add("mission_causes")
+    if "stability" in edited:
+        edited.add("stability_from")
     return {k: v for k, v in changes.items() if k not in edited}
 
 
@@ -450,6 +523,8 @@ class JobDB:
             raise DBError(f"Can't open job database {self.path}: {e}") from e
         self.conn.row_factory = sqlite3.Row
         try:
+            # Off unless asked for on each connection: a deleted job takes its interviews along.
+            self.conn.execute("PRAGMA foreign_keys = ON")
             if create:
                 with self.conn:
                     self.conn.executescript(SCHEMA)
@@ -590,7 +665,8 @@ class JobDB:
 
         An older file is first copied to <stem>-<tag>-v<N><suffix> (in backup_dir, else next to
         the database), then gains the new columns. No existing value is rewritten, except the
-        learned_via labels version 14 moves to the entered column (_mark_entered).
+        learned_via labels version 14 moves to the entered column (_mark_entered), and no row
+        is deleted, except the interviews whose job is gone (_drop_orphans, version 18).
         """
         version = self._version()
         if version > SCHEMA_VERSION:
@@ -611,9 +687,21 @@ class JobDB:
         self._add_tables()
         if version < 14:
             self._mark_entered()
+        if version < 18:
+            self._drop_orphans()
         cur = self.conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
         if cur.rowcount == 0:
             self.conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
+
+    def _drop_orphans(self) -> None:
+        """Delete the interviews whose job no longer exists, which deleting a job used to leave
+        behind for the next job given its id. A removed job's row still exists, so its
+        interviews stay."""
+        for table in INTERVIEWS:
+            self.conn.execute(
+                f"DELETE FROM {table} "
+                f"WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = {table}.job_id)"
+            )
 
     def _mark_entered(self) -> None:
         """Fill in the version-14 entered column from the learned_via labels job-pipeline used
@@ -638,6 +726,18 @@ class JobDB:
             )
         return DBError(f"Job database error in {self.path.name}: {e}")
 
+    def _rows(self, query: str, params: Sequence = ()) -> list[dict]:
+        """The jobs a SELECT * finds, decoded, each with _interviewed: whether it has an upcoming
+        or logged interview (see started)."""
+        rows = [_decode(r) for r in self.conn.execute(query, params)]
+        having: set[int] = set()
+        for table in INTERVIEWS if rows else ():
+            if self._has_table(table):
+                having |= {r[0] for r in self.conn.execute(f"SELECT DISTINCT job_id FROM {table}")}
+        for r in rows:
+            r["_interviewed"] = r["id"] in having
+        return rows
+
     def set_fields(self, job_id: int, **fields) -> None:
         """Set columns on one row (no validation of values; callers check them)."""
         unknown = set(fields) - COLUMNS - KEYS
@@ -658,11 +758,10 @@ class JobDB:
         location variant of a role finds it. None if there is none."""
         url = job.url.strip()
         q = "SELECT * FROM jobs WHERE url != '' AND url = ? ORDER BY id LIMIT 1"
-        row = self.conn.execute(q, (url,)).fetchone()
-        if row is not None:
-            return _decode(row)
+        if rows := self._rows(q, (url,)):
+            return rows[0]
         q = "SELECT * FROM jobs WHERE company_key = ? ORDER BY id"
-        rows = [_decode(r) for r in self.conn.execute(q, (norm(job.company),))]
+        rows = self._rows(q, (norm(job.company),))
         key = group_key(job.title, [x for x in (job.location, *job.extra_locations) if x])
         checks = (
             lambda r: bool(url) and any(v.get("url") == url for v in r["variants"]),
@@ -678,10 +777,10 @@ class JobDB:
         url = (url or "").strip()
         if url:
             q = "SELECT * FROM jobs WHERE url = ? ORDER BY id LIMIT 1"
-            if (row := self.conn.execute(q, (url,)).fetchone()) is not None:
-                return _decode(row)
+            if rows := self._rows(q, (url,)):
+                return rows[0]
         q = "SELECT * FROM jobs WHERE company_key = ? ORDER BY id"
-        rows = [_decode(r) for r in self.conn.execute(q, (norm(company),))]
+        rows = self._rows(q, (norm(company),))
         checks = (
             lambda r: bool(url) and any(v.get("url") == url for v in r["variants"]),
             lambda r: bool(norm(title)) and r["title_key"] == norm(title),
@@ -763,11 +862,13 @@ class JobDB:
             mission_causes=job.mission_causes if job.mission > 0 else "",
             balance=int(job.balance),
             stability=stability.read(job.stability),
+            stability_from=job.stability_from if stability.read(job.stability) else "",
             variants=[_variant(v) for v in job.variants],
         )
 
     def insert(self, **rec) -> int:
-        """Insert one row as given (no duplicate check). Returns its id."""
+        """Insert one row as given (no duplicate check). Returns its id, which SQLite may have
+        given to a job deleted since: anything still kept under it is dropped first."""
         rec = {k: v for k, v in rec.items() if not k.startswith("_")}  # drop bookkeeping keys
         unknown = set(rec) - COLUMNS
         if unknown:
@@ -779,7 +880,23 @@ class JobDB:
         cols = ", ".join(rec)
         marks = ", ".join("?" for _ in rec)
         cur = self.conn.execute(f"INSERT INTO jobs ({cols}) VALUES ({marks})", list(rec.values()))
+        self._forget(cur.lastrowid)
         return cur.lastrowid
+
+    def _forget(self, job_id: int) -> None:
+        """Drop the interviews and saved prep a deleted job left under an id now a new job's:
+        ones an older job-pipeline or a database browser deleted took neither along."""
+        for table in INTERVIEWS:
+            if self._has_table(table):
+                self.conn.execute(f"DELETE FROM {table} WHERE job_id = ?", (job_id,))
+        try:
+            prep_file.forget(self._prep, [job_id])
+        except OSError as e:
+            raise DBError(f"Couldn't clear a deleted job's saved interview prep: {e}") from e
+
+    @property
+    def _prep(self) -> Path:
+        return self.path.parent / prep_file.STORE_FILE
 
     def update(self, job_id: int, *, titles: Sequence[str] = (), **fields) -> None:
         """Set any EDITABLE fields on one job, each typed as the person typed it (edits.read):
@@ -860,17 +977,21 @@ class JobDB:
         return False
 
     def remove_company(self, company: str) -> tuple[int, int]:
-        """Delete a company's jobs that are still untouched: new, with no packet. Jobs you have
-        moved on (built, applied, interviewing...) stay, as the record of your applications,
-        and so do the ones you removed (uncounted), so adding the company again doesn't bring
-        them back. The company matches ignoring case and spacing. Returns (deleted, kept)."""
+        """Delete a company's jobs that are still untouched (not started), with their saved
+        interview prep. Jobs you have started on (built, applied, given a stage, an interview or
+        notes...) stay, as the record of your applications, and so do the ones you removed
+        (uncounted), so adding the company again doesn't bring them back. The company matches
+        ignoring case and spacing. Returns (deleted, kept)."""
         key = norm(company)
-        untouched = "company_key = ? AND status = 'new' AND packet = '' AND removed = ''"
         with self.write():
-            deleted = self.conn.execute(f"DELETE FROM jobs WHERE {untouched}", (key,)).rowcount
-            q = "SELECT COUNT(*) FROM jobs WHERE company_key = ? AND removed = ''"
-            kept = self.conn.execute(q, (key,)).fetchone()[0]
-        return deleted, kept
+            rows = self._rows("SELECT * FROM jobs WHERE company_key = ? AND removed = ''", (key,))
+            gone = [r["id"] for r in rows if r["status"] == "new" and not started(r)]
+            self.conn.executemany("DELETE FROM jobs WHERE id = ?", [(i,) for i in gone])
+        try:  # only once the jobs are really gone
+            prep_file.forget(self._prep, gone)
+        except OSError as e:  # insert drops it before another job can get the id
+            log.warning("couldn't delete the interview prep of deleted jobs: %s", e)
+        return len(gone), len(rows) - len(gone)
 
     def remove(self, job_id: int, today: str) -> None:
         """Remove one job: it leaves list() (and so the ui's table and exports) and gives up
@@ -916,6 +1037,13 @@ class JobDB:
         with self.write():
             self.set_fields(job_id, ai_rule=" ".join(str(rule or "").split()))
 
+    def set_posting_folder(self, job_id: int, folder: str) -> None:
+        """Record the folder (its name inside the applications folder) one job's posting was
+        saved in before any build, so it is found once the title or company changes. Its own
+        short write; the job doesn't count as started. JobNotFound if there is no such job."""
+        with self.write():
+            self.set_fields(job_id, posting_folder=folder)
+
     def set_order(self, ids: list[int], keep: Iterable[int] = ()) -> None:
         """Put the jobs in the order the person dragged them into: ids get positions 1, 2, …
         and every other job none (0), so [] goes back to rank order. Each placed job in keep
@@ -944,10 +1072,10 @@ class JobDB:
 
     def get(self, job_id: int) -> dict:
         """One job's row, decoded as list() gives it. JobNotFound if there is none."""
-        row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if row is None:
+        rows = self._rows("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        if not rows:
             raise JobNotFound(f"No job with id {job_id}")
-        return _decode(row)
+        return rows[0]
 
     def list(
         self,
@@ -963,7 +1091,7 @@ class JobDB:
 
         company and category match case-insensitively anywhere in the value; status exactly.
         """
-        rows = [_decode(r) for r in self.conn.execute("SELECT * FROM jobs")]
+        rows = self._rows("SELECT * FROM jobs")
         rows = [r for r in rows if bool(r["removed"]) == removed]
         if company:
             rows = [r for r in rows if norm(company) in r["company_key"]]

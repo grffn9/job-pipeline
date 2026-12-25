@@ -4,10 +4,11 @@ import math
 import sys
 import types
 import urllib.error
+from dataclasses import replace
 
 import pytest
 
-from job_pipeline import ai_adapters, ai_usage, llm, router
+from job_pipeline import ai_adapters, ai_usage, file_lock, llm, router
 from job_pipeline.ai_adapters import Answers, LimitError, MissingError, Reply
 from job_pipeline.router import BackendSpec, Router, Task
 
@@ -543,6 +544,111 @@ def test_no_decision_without_a_key_or_with_one_candidate(keys, monkeypatch):
     assert decider.asked == [] and script.calls == [("a", False)]
 
 
+def switched(backends, decider, provider="openrouter", script=None):
+    """A router whose person switched to provider, others still connected; the decision model is
+    OpenRouter's, as in the bundled list."""
+    jev = replace(JEV, account="openrouter")
+    r, script = decided(backends, decider, deciders=(jev,), script=script)
+    r.adapters["anthropic"] = script
+    r.preferred_provider = provider
+    return r, script
+
+
+def claude_api(bid, skill, **kw):
+    return replace(api(bid, skill, account="claude-api", **kw), adapter="anthropic")
+
+
+def openrouter_api(bid, skill, **kw):
+    return api(bid, skill, account="openrouter", **kw)
+
+
+def test_no_decision_is_bought_on_openrouter_after_switching_to_another_provider(keys):
+    decider = Decider("claude-small")
+    backends = [openrouter_api("other", 10), claude_api("claude-big", 8),
+                claude_api("claude-small", 6)]  # fmt: skip
+    r, script = switched(backends, decider, "anthropic")
+    r.run("p", task="classify")
+    assert decider.asked == [] and "jev" not in r.calls and r.decisions == {}
+    assert script.calls == [("claude-big", False)]  # the best score of the one switched to
+
+
+def test_nor_when_the_provider_switched_to_cant_take_the_task(keys):
+    decider = Decider("cheap")
+    r, script = switched([openrouter_api("best", 9), api("cheap", 8)], decider, "anthropic")
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("best", False)]
+
+
+@pytest.mark.parametrize(
+    "provider, asks", [("anthropic", False), ("openrouter", True), (None, True)]
+)
+def test_the_bundled_decision_models_follow_the_provider_an_account_chose(provider, asks):
+    own = {"ANTHROPIC_API_KEY": "sk-ant-own", "OPENROUTER_API_KEY": "sk-or-own"}
+    r = Router.load(own=own, own_provider=provider)
+    script = Script()
+    r.adapters = dict.fromkeys(ai_adapters.ADAPTERS, script)
+    first = r.ranked("classify")[0].id
+    decider = Decider(first)
+    r.decide = {"decisions": decider}
+    r.run("p", task="classify")
+    assert [a[0] for a in decider.asked] == (["decide-jev"] if asks else [])
+    assert script.calls == [(first, False)]
+
+
+def test_without_a_switch_the_decision_model_chooses_among_every_provider(keys):
+    decider = Decider("claude")
+    backends = [openrouter_api("best", 9), claude_api("claude", 8)]
+    r, script = switched(backends, decider, None)
+    r.run("p", task="classify")
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["best", "claude"]
+    assert script.calls == [("claude", False)] and r.decisions == {"classify": 1}
+
+
+def test_the_decision_model_chooses_only_among_openrouters_after_switching_to_it(keys):
+    decider = Decider("or-small")
+    backends = [claude_api("claude", 10), openrouter_api("or-big", 8),
+                openrouter_api("or-small", 6)]  # fmt: skip
+    r, script = switched(backends, decider)
+    r.run("p", task="classify")
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["or-big", "or-small"]
+    assert script.calls == [("or-small", False)]
+
+
+def test_a_decision_model_naming_another_provider_is_not_followed(keys):
+    backends = [claude_api("claude", 10), openrouter_api("or-big", 8),
+                openrouter_api("or-small", 6)]  # fmt: skip
+    r, script = switched(backends, Decider("claude"))
+    r.run("p", task="classify")
+    assert script.calls == [("or-big", False)] and r.decisions == {}
+
+
+def test_the_only_model_of_the_provider_switched_to_runs_without_a_decision(keys):
+    decider = Decider("claude")
+    r, script = switched([claude_api("claude", 10), openrouter_api("or", 6)], decider)
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("or", False)]
+
+
+def test_other_providers_are_chosen_among_when_openrouter_cant_take_the_task(keys):
+    decider = Decider("cheap")
+    r, script = switched([claude_api("best", 10), api("cheap", 9)], decider)
+    r.run("p", task="classify")
+    assert list(decider.asked[0][2]["backend"]["criteria"]) == ["best", "cheap"]
+    assert script.calls == [("cheap", False)]
+
+
+def test_other_providers_are_the_fallback_when_the_one_switched_to_fails_or_is_paused(keys):
+    script = Script(**{"claude-big": llm.LLMError("down"), "claude-small": LimitError("429")})
+    backends = [api("best", 10), api("cheap", 9), claude_api("claude-big", 8),
+                claude_api("claude-small", 6)]  # fmt: skip
+    r, _ = switched(backends, Decider(), "anthropic", script)
+    r.run("p", task="classify")
+    assert [c[0] for c in script.calls] == ["claude-big", "claude-small", "best"]
+    script.calls.clear()
+    r.run("p", task="classify")  # its account is paused now
+    assert script.calls == [("best", False)]
+
+
 def test_a_long_prompt_reaches_the_decision_model_as_an_excerpt():
     text = "start " + "x" * 5000 + " end"
     cut = router.excerpt(text)
@@ -674,6 +780,25 @@ def test_spend_is_counted_and_an_account_at_its_budget_is_skipped(keys):
     assert [b.id for b in r.ranked("classify")] == ["paid", "free"]
 
 
+@pytest.mark.parametrize("kind", [llm.LLMError, LimitError])
+def test_a_failed_calls_spend_is_counted_and_the_next_model_answers(keys, kind):
+    error = kind("ran out of output tokens")
+    error.used = Reply.of("", 100_000, 10_000, searches=5)
+    priced = api("paid", 9, price=20.0, account="claude", price_input=4.0, price_search=0.01)
+    r = limited([priced, api("free", 5, account="g")], Script(paid=error), ai_usage.Ledger())
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert r.ledger.spent("claude", 3600) == pytest.approx(0.65) == r.spent
+    assert r.failures == {"paid": 1}
+
+
+def test_an_unreadable_answers_spend_is_counted_once(keys):
+    script = Script(paid=Reply.of("no JSON here", 0, 100_000))
+    r = limited([api("paid", 9, price=20.0, account="claude")], script, ai_usage.Ledger())
+    with pytest.raises(llm.LLMError):
+        r.run("p", task="classify")
+    assert r.spent == pytest.approx(2.0)
+
+
 def test_when_every_model_is_resting_the_error_says_why(keys):
     ledger = ai_usage.Ledger()
     ledger.pause("claude", 600, "HTTP 429")
@@ -706,6 +831,29 @@ def test_decision_models_count_their_spend_and_rest_on_limits(keys):
     assert ledger.paused("or") and calls == ["jev", "jev"]
     r.run("p", task="classify")
     assert calls == ["jev", "jev"]  # resting: not asked again
+
+
+def test_an_answer_is_returned_when_its_spend_cant_be_recorded(keys, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    ledger = ai_usage.Ledger(tmp_path / "ai-usage.jsonl")
+    script = Script(paid=Reply.of('{"ok": 1}', 0, 100_000))
+    r = limited([api("paid", 9, price=20.0, account="claude")], script, ledger)
+    with file_lock.locked(ledger.path):  # another process keeps the ledger
+        assert r.run("p", task="classify") == '{"ok": 1}'
+    assert len(script.calls) == 1  # paid for once
+    assert "couldn't record what paid spent" in caplog.text
+    assert r.spent == pytest.approx(2.0)  # the run's own total still has it
+
+
+def test_the_next_model_answers_when_a_limit_cant_be_recorded(keys, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    ledger = ai_usage.Ledger(tmp_path / "ai-usage.jsonl")
+    script = Script(a=LimitError("429 slow down"))
+    r = limited([api("a", 9, account="x"), api("b", 8, account="y")], script, ledger)
+    with file_lock.locked(ledger.path):
+        assert r.run("p", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["a", "b"]
+    assert "couldn't record a's limit" in caplog.text
 
 
 def test_a_bad_budget_is_refused(tmp_path):
@@ -773,6 +921,104 @@ def test_claude_api_usage_adds_up_across_a_paused_turn(claude):
     claude.replies = [first, second]
     out = ai_adapters.run_anthropic(spec("anthropic"), "p", web=True)
     assert (out.input_tokens, out.output_tokens, out.searches) == (300, 30, 3)
+
+
+def _claude_usage(i=100, o=20, s=2):
+    tools = types.SimpleNamespace(web_search_requests=s)
+    return types.SimpleNamespace(input_tokens=i, output_tokens=o, server_tool_use=tools)
+
+
+@pytest.mark.parametrize(
+    "stop, category, empty, times",
+    [
+        ("max_tokens", None, False, 1),
+        ("pause_turn", None, False, ai_adapters.MAX_CONTINUATIONS),
+        ("end_turn", None, True, 1),
+        ("refusal", "cyber", False, 1),
+        ("refusal", "bio", True, 1),
+        ("refusal", "cyber", True, 0),  # declined before any output: not billed
+        ("refusal", None, True, 0),
+    ],
+)
+def test_a_failed_claude_call_carries_what_it_used(claude, stop, category, empty, times):
+    reply = message(stop, category=category)
+    reply.usage = _claude_usage()
+    if empty:
+        reply.content = []
+    claude.replies = [reply] * ai_adapters.MAX_CONTINUATIONS
+    with pytest.raises(llm.LLMError) as failed:
+        ai_adapters.run_anthropic(spec("anthropic"), "p", web=True)
+    used = failed.value.used
+    assert (used.input_tokens, used.output_tokens, used.searches) == (
+        100 * times, 20 * times, 2 * times)  # fmt: skip
+
+
+def test_a_claude_stream_that_breaks_carries_what_it_had_used(claude, monkeypatch):
+    sdk = sys.modules["anthropic"]
+    broke = sdk.APIStatusError("overloaded")
+    broke.message, broke.status_code = "overloaded", 529
+
+    class Broken:
+        current_message_snapshot = message(stop=None)
+        current_message_snapshot.usage = _claude_usage(100, 1, 0)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_final_message(self):
+            raise broke
+
+    monkeypatch.setattr(claude, "stream", lambda self, **request: Broken())
+    with pytest.raises(llm.LLMError, match="HTTP 529") as failed:
+        ai_adapters.run_anthropic(spec("anthropic"), "p", web=False)
+    assert (failed.value.used.input_tokens, failed.value.used.output_tokens) == (100, 1)
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [[], [{"message": {"content": ""}}],
+     [{"message": {"content": "x"}, "finish_reason": "content_filter"}]],
+)  # fmt: skip
+def test_a_failed_chat_completion_carries_what_it_cost(monkeypatch, choices):
+    monkeypatch.setenv("T_KEY", "k")
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 0.5}
+    fake_urlopen(monkeypatch, {"choices": choices, "usage": usage})
+    b = spec("openai", base_url="https://h/v1", web=True)
+    with pytest.raises(llm.LLMError) as failed:
+        ai_adapters.run_openai(b, "p", web=True)
+    used = failed.value.used
+    assert (used.input_tokens, used.output_tokens, used.searches, used.usd) == (1000, 100, 1, 0.5)
+
+
+@pytest.mark.parametrize(
+    "reply, tokens",
+    [
+        ({"candidates": []}, (4, 5)),
+        ({"candidates": [{"content": {"parts": []}}]}, (4, 5)),
+        ({"candidates": [{"finishReason": "SAFETY"}]}, (4, 0)),
+        ({"promptFeedback": {"blockReason": "OTHER"}}, (0, 0)),
+    ],
+)
+def test_a_failed_gemini_call_carries_what_it_used(monkeypatch, reply, tokens):
+    monkeypatch.setenv("T_KEY", "k")
+    counts = {"promptTokenCount": 4, "candidatesTokenCount": 2, "thoughtsTokenCount": 3}
+    fake_urlopen(monkeypatch, reply | {"usageMetadata": counts})
+    with pytest.raises(llm.LLMError) as failed:
+        ai_adapters.run_gemini(spec("gemini"), "p", web=True)
+    used = failed.value.used
+    assert (getattr(used, "input_tokens", 0), getattr(used, "output_tokens", 0)) == tokens
+
+
+def test_a_decision_model_that_sends_no_answers_still_counts_its_spend(keys, monkeypatch):
+    fake_urlopen(monkeypatch, {"usage": {"input_tokens": 1_000_000}})
+    jev = replace(JEV, account="or", price_input=0.042)
+    r = Router(TASKS, [api("a", 9), api("b", 8), jev], adapters={"fake": Script()},
+               deciders=("jev",), decide={"decisions": ai_adapters.run_decision})  # fmt: skip
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert r.ledger.spent("or", 60) == pytest.approx(0.042)
 
 
 def test_models_lists_what_can_run_and_why_not(monkeypatch, capsys):
@@ -993,6 +1239,55 @@ def test_an_own_key_router_pauses_each_provider_at_its_own_cap(tmp_path):
 def test_a_provider_without_a_cap_of_its_own_keeps_the_model_lists():
     r = Router.load(own=BOTH, own_caps={"openrouter": 5})
     assert r.limits["claude-api"] == (MONTH,)
+
+
+OWN_GEMINI = {"GEMINI_API_KEY": "AIza-own"}
+
+
+def use(router_, tokens=(1_000_000, 100_000)):
+    """One routed classify call on router_, its Gemini API faked to report these tokens."""
+    router_.adapters = {"gemini": lambda spec, prompt, web: Reply.of("{}", *tokens)}
+    return router_.run("p", task="classify")
+
+
+def test_a_call_on_an_accounts_own_gemini_key_counts_toward_its_cap_at_the_paid_price(tmp_path):
+    ledger = tmp_path / "ai-usage.jsonl"
+    r = Router.load(own=OWN_GEMINI, own_caps={"gemini": 2}, ledger=ledger)
+    use(r)
+    # gemini-4-hydrogen's paidPrice in ai_models.yaml: $1.50 and $7.50 per million
+    assert r.ledger.spent("gemini-api", 3600) == pytest.approx(2.25)
+    with pytest.raises(llm.LLMError, match=r"spent \$2\.25 of its \$2 month budget"):
+        use(r)
+
+
+def test_the_servers_own_gemini_key_is_still_recorded_as_free(tmp_path, monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: None)
+    monkeypatch.setattr(router, "_find_gemini", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-server")
+    r = Router.load(ledger=tmp_path / "ai-usage.jsonl")
+    use(r)
+    assert r.calls == {"gemini-api-4-hydrogen": 1}
+    assert r.spent == 0 and r.ledger.spent("gemini-api", 3600) == 0
+    # until the owner's model list gives it a price
+    r.backends = [router.replace(b, price_input=1.0, price_output=5.0) for b in r.backends]
+    use(r)
+    assert r.ledger.spent("gemini-api", 3600) == pytest.approx(1.5)
+
+
+def test_the_paid_price_changes_neither_scores_nor_what_a_decision_model_is_told():
+    r = Router.load(own=OWN_GEMINI | BOTH)
+    unpaid = Router.load(own=OWN_GEMINI | BOTH)
+    unpaid.backends = [router.replace(b, paid_input=0, paid_output=0) for b in r.backends]
+    for name, task in r.tasks.items():
+        ranked, before = r.ranked(name), unpaid.ranked(name)
+        assert [(b.id, b.score(task)) for b in ranked] == [(b.id, b.score(task)) for b in before]
+        asked = r.decision_request(task, "p", ranked)
+        assert asked == unpaid.decision_request(task, "p", before)
+
+
+def test_an_own_key_call_without_a_paid_price_is_priced_from_the_table():
+    b = api("a", price=10.0, key="KEY_A")
+    assert router.replace(b, key="own").cost(Reply.of("{}", 0, 100_000)) == pytest.approx(1.0)
 
 
 def test_a_run_takes_its_caps_per_provider_from_the_environment(monkeypatch):

@@ -17,6 +17,9 @@ import re
 STABLE = 1
 NO_SIGNAL = 0
 TEMPORARY = -1
+# Where a job's signal came from (Job.stability_from): its posting or its employer.
+POSTING = "posting"
+EMPLOYER = "employer"
 # The AI's judgement of an employer is reused this long before it is asked again.
 COMPANY_KEEP_DAYS = 30
 _LABELS = {STABLE: "Stable", TEMPORARY: "Temporary"}
@@ -30,15 +33,28 @@ _TEMP_TITLE = re.compile(
     r"compliance|lifecycle))",
     re.IGNORECASE,
 )
+_ROLE = (
+    r"(?:position|role|job|assignment|basis|employee|employment|opportunity|contract|hire"
+    r"|engagement|worker)s?"
+)
 # Phrases in a posting that say the role is temporary. Plain mentions ("government contracts",
 # "our contract work") don't count: an employment noun must follow, or the type must be stated.
 _TEMP_TEXT = re.compile(
-    rf"(?<!not a )(?<!not an )\b{_TEMP_WORD}\s+(?:position|role|job|assignment|basis|employee"
-    r"|employment|opportunity|contract|hire|engagement|worker)s?\b"
+    rf"\b{_TEMP_WORD}\s+{_ROLE}\b"
     r"|\b(?:contract|temp)[- ]to[- ](?:hire|perm\w*)\b"
     r"|\b\d+[- ]?(?:months?|weeks?|years?)\s+(?:contract|assignment|engagement)\b"
     rf"|\b(?:employment|job|position|worker)\s+type\s*:?\s*{_TEMP_WORD}\b"
     r"|\bcorp[- ]to[- ]corp\b|\b1099\s+contract",
+    re.IGNORECASE,
+)
+# Phrases taken out of the text before _TEMP_TEXT is looked for. The negation must sit right before
+# the wording and on its line, so "no remote work; contract role" and "not only a contract role"
+# still count.
+_NOT_TEMP = re.compile(
+    rf"\b(?:no|not\s+an?)[^\S\n]+(?:{_TEMP_WORD}\s+n?or\s+)*(?:{_TEMP_TEXT.pattern})"
+    # A customer's contract the work supports, not the role's own ("a 6-month contract role").
+    r"|\bsupport(?:s|ing)?\s+(?:an?|the|our|this)\s+(?:new\s+)?"
+    rf"\d+[- ]?(?:months?|years?)\s+contract\b(?!\s+{_ROLE}\b)",
     re.IGNORECASE,
 )
 _STABLE_TEXT = re.compile(
@@ -61,7 +77,8 @@ _PUBLIC_NAME = re.compile(
 def score(title: str | None, text: str | None, company: str | None = None) -> int:
     """TEMPORARY if the title or posting text says the role is temporary, else STABLE if the
     posting says it is permanent or the company name marks a public employer, else NO_SIGNAL."""
-    if _TEMP_TITLE.search(title or "") or _TEMP_TEXT.search(text or ""):
+    stated = _NOT_TEMP.sub(" | ", text or "")  # the bar keeps the words either side apart
+    if _TEMP_TITLE.search(title or "") or _TEMP_TEXT.search(stated):
         return TEMPORARY
     if _STABLE_TEXT.search(text or "") or _PUBLIC_NAME.search(company or ""):
         return STABLE

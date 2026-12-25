@@ -49,6 +49,8 @@ class Job:
     url: str
     location: str = ""
     description: str = ""
+    summary_only: bool = False  # description is a summary, not the posting's full text
+    text_read: bool = False  # a scan scored the job from the posting's full text (scan._fill)
     source: str = ""
     job_id: str = ""
     deadline: str = ""  # ISO date (YYYY-MM-DD) or ""
@@ -78,6 +80,9 @@ class Job:
     mission_causes: str = ""
     balance: int = 0  # signals for minus against work-life balance (balance.score); 0 = none
     stability: int = 0  # 1 stable, -1 temporary, 0 no signal (stability.score)
+    # Where that signal came from: stability.POSTING or EMPLOYER, "" = neither gave an answer.
+    # EMPLOYER with no signal is an answer too: the employer was judged, as unknown.
+    stability_from: str = ""
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
     variants: list[dict] = field(default_factory=list)
 

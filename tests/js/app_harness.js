@@ -71,6 +71,7 @@
 // form asking for them, the picked piece, the details box's text, what the form check found and
 // the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
+// `frameLoads` the src of each frame put in the page, once each time: a browser loads it then,
 // `reviewApprove` the Approve button (shown, disabled) and the approval line, `reviewZip` the
 // archive link's href and whether it is disabled, `packetPreview` the plain-text preview,
 // {approve}/{packetRevise: notes} press Approve / send a packet revision,
@@ -152,6 +153,7 @@ class Node {
       kid.parent?.children.splice(kid.parent.children.indexOf(kid), 1);
       kid.parent = this;
       this.children.push(kid);
+      if (kid.tag === "iframe") frameLoads.push(kid.attrs.src);
     }
   }
   prepend(kid) {
@@ -164,6 +166,14 @@ class Node {
   replaceChildren(...kids) {
     this.children = [];
     this.append(...kids);
+  }
+  remove() {
+    this.parent?.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
+  insertBefore(kid, before) {
+    this.append(kid);
+    if (before) this.children.splice(this.children.indexOf(before), 0, this.children.pop());
   }
   contains(other) {
     for (let n = other; n; n = n.parent) if (n === this) return true;
@@ -212,6 +222,7 @@ class Node {
 
 const topLayer = [];
 const markup = [];
+const frameLoads = [];
 function dropFromTop(n) {
   const at = topLayer.indexOf(n);
   if (at >= 0) topLayer.splice(at, 1);
@@ -895,6 +906,13 @@ async function main() {
       cells,
       cellRef: node("cell-ref").textContent,
       selectedColumn,
+      review: {
+        title: node("review-title").textContent,
+        request: node("review-request").value,
+        notes: node("packet-revise-notes").value,
+        details: node("review-add-details").value,
+        error: node("review-error").hidden ? "" : node("review-error").textContent,
+      },
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
         checked: Boolean(node("review-with-pdfs").checked),
@@ -904,6 +922,10 @@ async function main() {
         shown: !node("review-approve").hidden,
         disabled: Boolean(node("review-approve").disabled),
         status: node("review-approval").textContent,
+      },
+      packetRevise: {
+        disabled: Boolean(node("packet-revise-submit").disabled),
+        error: node("packet-revise-error").hidden ? "" : node("packet-revise-error").textContent,
       },
       reviewZip: {
         href: node("review-zip").attrs.href || "",
@@ -966,6 +988,7 @@ async function main() {
         .filter((n) => n.tag === "img")
         .map((n) => ({ src: n.attrs.src, alt: n.attrs.alt, width: n.style.width, height: n.style.height })),
       frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
+      frameLoads,
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),

@@ -103,6 +103,19 @@ def _dry_run_line(job, prefs: Prefs) -> str:
     return " — ".join(p for p in parts if p)
 
 
+def _sources(args, required: bool = True) -> dict[str, dict]:
+    """The boards a command reads: --sources, plus the own boards of the account it works for
+    (CompanyBook.with_boards), whose survey folder is --survey, else the one the settings name,
+    as they do in a run the ui starts and with --account. A missing --sources file is an error
+    only when required."""
+    path = Path(args.sources)
+    if required and not path.exists():
+        raise FileNotFoundError(f"no company sources file at {path}")
+    shared = boards.read_sources(path)
+    folder = getattr(args, "survey", None) or os.environ.get(apply.SURVEY_VAR, "").strip()
+    return CompanyBook(Path(folder)).with_boards(shared) if folder else shared
+
+
 def _survey_target(folder: str | None):
     """The job titles (with the variants an AI drafted for them) and level a --survey folder's
     answers ask for; None without --survey or before any title is answered (the scan then
@@ -153,7 +166,7 @@ def cmd_scan(args) -> int:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
             return 2
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
         companies = _survey_companies(args.survey, sources)
         if not companies:
             _print(
@@ -168,7 +181,7 @@ def cmd_scan(args) -> int:
         if not companies:
             _print(f"No '- [ ] Company' items found in {args.companies}")
             return 2
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
         unlisted = "Not in the checklist"
     missing = attach_sources(companies, sources)
 
@@ -210,6 +223,11 @@ def cmd_scan(args) -> int:
 
     db = None if args.dry_run else _open_db(args, backup=True)
     culture_book = _culture_book(args)
+    # Only a scan of the survey's list checks it again before saving: the ui may have removed a
+    # company since this process read it.
+    saving = (
+        culture_book.saving if args.survey_companies else lambda name: contextlib.nullcontext(True)
+    )
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
     totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0, "removed": 0}
     updated: list[int] = []
@@ -250,18 +268,29 @@ def cmd_scan(args) -> int:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
                 try:
-                    added = db.add(res.matches, today)
-                    totals["added"] += added.added
-                    totals["removed"] += added.removed
-                    updated.extend(added.updated)
-                except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
+                    with saving(c.name) as listed:
+                        if listed:
+                            added = db.add(res.matches, today)
+                except (DBError, onboarding.OnboardingError, TimeoutError) as e:
+                    # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
                     outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
+                if not listed:  # removed while it was scanned: as if it hadn't been picked
+                    totals["matches"] -= len(res.matches)
+                    all_results.pop()
+                    _print(f"  - {c.name}: no longer on the list, nothing saved")
+                    continue
+                totals["added"] += added.added
+                totals["removed"] += added.removed
+                updated.extend(added.updated)
                 outcomes.done(c, len(res.matches), res.link_left_out())
                 if not args.no_tick:
-                    tick(Path(args.companies), c.name)
+                    try:
+                        tick(Path(args.companies), c.name)
+                    except OSError as e:  # e.g. locked: its jobs are saved, so keep scanning
+                        _print(f"warning: can't tick {c.name} in {args.companies}: {e}")
     finally:
         if db is not None:
             db.close()
@@ -659,29 +688,13 @@ def cmd_list(args) -> int:
     return 0
 
 
-def _check_sources(args) -> dict[str, dict]:
-    """--sources, plus with --account the boards that account's own scans found, as its ui
-    reads them (its survey folder's sources.yaml and companies.json)."""
-    path = Path(args.sources)
-    merged = load_sources(path) if path.exists() else {}
-    if not getattr(args, "account", None):
-        return merged
-    folder = accounts.existing(onboarding.profiles_folder(ROOT), args.account).onboarding
-    own = folder / "sources.yaml"
-    by_lower = {k.lower(): k for k in merged}
-    for extra in (load_sources(own) if own.exists() else {}, CompanyBook(folder).sources_map()):
-        for name, entry in extra.items():
-            merged[by_lower.setdefault(name.lower(), name)] = entry
-    return merged
-
-
 def cmd_check_links(args) -> int:
     """Check again that each saved job's link opens its posting, and list the ones that don't.
     Nothing is removed: `remove` takes away the ones you choose. Jobs you've started on are
     left alone."""
     with _open_db(args, create=False) as db:
         rows = [r for r in db.list(company=args.company) if link_check.checkable(r)]
-    sources = _check_sources(args)
+    sources = _sources(args, required=False)
     _print(f"Checking the links of {len(rows)} saved jobs (ones you've started on are skipped)")
 
     def say(c: link_check.Checked) -> None:
@@ -953,6 +966,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             essays=getattr(args, "essays", False),
             essays_only=getattr(args, "essays_only", False),
             rebuild=getattr(args, "rebuild", False),
+            resume_links=apply.resume_links(),
             agent_fill=getattr(args, "agent_fill", False),
             # --agent-fill's form read during the build: the fill step's browser and profile
             browser_channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
@@ -1073,7 +1087,7 @@ def cmd_read_form(args) -> int:
             _print(f"error: {e}")
             return 1
         label = _label(row)
-        on_file = load_sources(Path(args.sources)) if Path(args.sources).exists() else {}
+        on_file = _sources(args, required=False)
         url = posting.apply_url(row, posting.lookup(on_file, row.get("company") or ""))
         if not url:
             return failed(label, "the job has no link to its application form")
@@ -1196,12 +1210,11 @@ def cmd_apply(args) -> int:
             except llm.LLMError as e:
                 _print(f"error: {e}")
                 return 2
-        if getattr(args, "fill", False) or _several_agent_fills(args):
-            try:
-                fill.check()
-            except fill.FillError as e:
-                _print(f"error: {e}")
-                return 2
+        try:
+            fill.check()
+        except fill.FillError as e:
+            _print(f"error: {e}")
+            return 2
         try:
             person = applicant.load(applicant.profile_path(ROOT))  # before any packet is built
         except applicant.ApplicantError as e:
@@ -1242,8 +1255,8 @@ def _fill_problem(args) -> str:
 
 
 def _several_agent_fills(args) -> bool:
-    """Whether --agent-fill was asked for several jobs (or --top), whose forms the agent fills in
-    tabs of one browser (_agent_fill_all), rather than one job's, in a browser of its own."""
+    """Whether --agent-fill was asked for several jobs (or --top): then one skipped or failed
+    makes the exit code 1."""
     several = args.top is not None or len(set(args.ids)) > 1
     return bool(getattr(args, "agent_fill", False)) and several
 
@@ -1388,13 +1401,13 @@ def _build_packets(
         if setup["survey"] is None and not resume_dir.is_dir():
             _print(f"error: {_no_resume(resume_dir)}")
             return 2
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
         _print(f"Building {todo} {packets} {where}")
         for line in prompt_lines:
             _print(line)
         _print(apply.sources_line(resume_dir, setup["survey"]))
     elif person is not None:
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
     # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
     # like Ctrl+C. Not interactive: the agent shares the terminal, and Ctrl+C is meant for it.
     interactive = setup["opts"].interactive
@@ -1421,7 +1434,7 @@ def _run_plan(
     is_fill = person is not None and getattr(args, "fill", False)
     tabs: list[fill.Tab] = []  # --fill: every form, filled in one browser once all are built
     several = person is not None and _several_agent_fills(args)
-    agent_jobs: list[tuple[dict, Path, dict | None]] = []  # several: filled once all are built
+    agent_jobs: list[tuple[dict, Path, dict | None]] = []  # --agent-fill: the same
     unfilled = 0  # --fill or several: jobs skipped, failed or not fillable
 
     def to_fill(row: dict, folder: Path, entry: dict | None) -> None:
@@ -1448,13 +1461,8 @@ def _run_plan(
         if action == "fill" and is_fill:
             to_fill(row, applications / apply.packet_for(row), entry)
             continue
-        if action == "agent_fill" and several:
+        if action == "agent_fill":
             agent_jobs.append((row, applications / apply.packet_for(row), entry))
-            continue
-        if action == "agent_fill" and person is not None:
-            filled = _agent_fill(
-                db, row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
-            )
             continue
         if why := _over_cap(setup):  # the jobs before it spent the cap: start no more
             out = apply.Outcome(row["id"], "failed", apply.packet_for(row), why)
@@ -1470,12 +1478,8 @@ def _run_plan(
             _open_packet(row, applications / out.packet)
         if out.status == "built" and is_fill:
             to_fill(row, applications / out.packet, entry)
-        elif out.status == "built" and several:
-            agent_jobs.append((row, applications / out.packet, entry))
         elif out.status == "built" and person is not None:  # --agent-fill
-            filled = _agent_fill(
-                db, row, applications / out.packet, entry, person, setup["opts"].agent
-            )
+            agent_jobs.append((row, applications / out.packet, entry))
         elif is_fill or several:
             unfilled += 1
     if tabs:
@@ -1508,19 +1512,21 @@ def _fill_tab(
         )
         return None
     resume = folder / apply.piece_file(folder, "resume")
-    if not resume.is_file():
+    if not apply.plain_file(resume):
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return None
     letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
-    plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
+    plan = fill.plan(
+        b.source.name, fields, person, resume, letter if apply.plain_file(letter) else None
+    )
     url = b.source.apply_page(b.params, b.job.job_id)
     notes = []
     if fields is None:
         notes.append(
             "    The form couldn't be read first, so only the board's standard fields are tried."
         )
-    if (folder / apply.ANSWERS).is_file():
+    if apply.plain_file(folder / apply.ANSWERS):
         notes.append(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
     return fill.Tab(url, plan, f"  ↗ {label}: filling {url} in a browser", tuple(notes))
 
@@ -1564,7 +1570,9 @@ class _AgentForm:
         """The agent stopped on blocker: True once the person cleared it (in browser, else one
         opened for it) and wants it run again."""
         _print(f"  - {self.label}: stopped by {blocker}")
-        if blocker.startswith("timed out"):  # not something the person can clear
+        if (
+            blocker.startswith("timed out") or blocker in agent_fill.NOT_CLEARABLE
+        ):  # not something the person can clear
             return False
         if not _clear_blocker(self.row["id"], self.url, blocker, self.handed, browser):
             return False
@@ -1590,22 +1598,24 @@ def _agent_form(
     and is recorded on the job, so `list`, the ui and `export` show why."""
     label = _label(row)
     resume = folder / apply.piece_file(folder, "resume")
-    if not resume.is_file():
+    if not apply.plain_file(resume):
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return None
     letter = folder / apply.piece_file(folder, "letter")
     answers_file = folder / apply.ANSWERS
-    answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
+    answers = answers_file.read_text(encoding="utf-8") if apply.plain_file(answers_file) else ""
 
     url = posting.apply_url(row, entry)
     if not url:
         _print(f"  - {label}: no apply URL found for this job")
         return None
 
-    form = _AgentForm(row, folder, url, resume, letter if letter.is_file() else None, answers)
+    form = _AgentForm(
+        row, folder, url, resume, letter if apply.plain_file(letter) else None, answers
+    )
 
     notes_file = folder / apply.NOTES
-    notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
+    notes_text = notes_file.read_text(encoding="utf-8") if apply.plain_file(notes_file) else ""
     if "The application form wasn't read" in notes_text:
         saved = agent_fill.saved_read(_browser_forms_dir(_runs_root()) / f"{row['id']}.json", url)
         if saved is not None:
@@ -1643,55 +1653,96 @@ def _agent_form(
     return form
 
 
+def _say_blocked(label: str, browser: fill.Shared) -> None:
+    """Tell the person what the browser's block on submitting stopped during the agent's run,
+    and of any tab it is still on in."""
+    if n := browser.blocked:
+        _print(
+            f"  ! {label}: the browser blocked {n} {'try' if n == 1 else 'tries'} to submit a "
+            "form while the agent worked. Check the form with care before you Submit it."
+        )
+    if n := browser.still_blocked:
+        _print(
+            f"  ! Submitting is still blocked in {n} {'tab' if n == 1 else 'tabs'}: if Submit "
+            "does nothing there, reload the page and fill it again."
+        )
+
+
+def _agent_report(form: _AgentForm, output: str) -> None:
+    """Show the person the agent's report of a fill, as plain text, or where it is when long.
+    Every line is marked: a web page may have shaped it, so none may pass for one of ours."""
+    lines = agent_fill.report_lines(output)
+    if not lines:
+        return
+    whose = "The agent's own account, not checked against the form"
+    if len(lines) <= agent_fill.REPORT_LINES:
+        _print(f"    {whose}:")
+        for line in lines:
+            _print(f"    | {line}".rstrip())
+        return
+    path = form.folder / ".work" / "agent_fill" / agent_fill.REPORT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{whose}:\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    _print(f"    {whose}, is long: read it in {path}")
+
+
 def _agent_fill_form(
     form: _AgentForm,
     person: applicant.Applicant,
     spec: agent.AgentSpec,
-    browser: fill.Shared | None = None,
+    browser: fill.Shared,
 ) -> int:
-    """Have the agent fill form, in a tab of browser when given: 0 when it was filled cleanly."""
+    """Have the agent fill form in a tab of browser: 0 when it was filled cleanly."""
     _print(
         f"  ↗ {form.label}: filling {form.url} with browser agent (Claude Code + Playwright MCP)"
     )
+    _print(
+        "    Submitting a form is blocked in that browser, for you too, until the agent is done."
+    )
     if form.answers:
         _print(f"    Essay drafts to paste in: {form.folder / apply.ANSWERS}")
-    where = {"endpoint": browser.endpoint} if browser is not None else {}
     while True:
-        res = agent_fill.run_agent_fill(
-            form.url,
-            person,
-            form.resume,
-            letter=form.letter,
-            answers=form.answers,
-            spec=spec,
-            log_dir=form.folder / ".work",
-            resumed=form.resumed,
-            **_agent_browser(),
-            **where,
-        )
+        try:
+            with browser.no_submit():
+                res = agent_fill.run_agent_fill(
+                    form.url,
+                    person,
+                    form.resume,
+                    letter=form.letter,
+                    answers=form.answers,
+                    spec=spec,
+                    log_dir=form.folder / ".work",
+                    resumed=form.resumed,
+                    **_agent_browser(),
+                    endpoint=browser.endpoint,
+                    idle=browser.listen,
+                )
+        finally:
+            _say_blocked(form.label, browser)
+        _agent_report(form, res.output)
         if not res.stopped:
             break
         if not form.cleared(res.stopped, browser):
             return 1
+    if res.resume in (agent_fill.NOT_ATTACHED, agent_fill.UNKNOWN):
+        why = (
+            "couldn't attach the resume"
+            if res.resume == agent_fill.NOT_ATTACHED
+            else "didn't say whether the resume is attached"
+        )
+        _print(
+            f"  ✗ {form.label}: not ready to submit, the browser agent {why}. Check the form's "
+            f"resume field, and attach it yourself if it's empty: {form.resume}"
+        )
+        return 1
     if not res.success:
         _print(f"  ✗ {form.label}: browser agent did not complete cleanly")
         return 1
 
     _print(f"  ✓ {form.label}: filled in visible browser, ready for review and submit")
+    if res.resume == agent_fill.NO_RESUME_FIELD:
+        _print("    The agent found no resume field on this form: check that none is waiting.")
     return 0
-
-
-def _agent_fill(
-    db: JobDB,
-    row: dict,
-    folder: Path,
-    entry: dict | None,
-    person: applicant.Applicant,
-    spec: agent.AgentSpec,
-) -> int:
-    """Fill the job's application form using a locked-down browser agent."""
-    form = _agent_form(db, row, folder, entry, spec)
-    return 1 if form is None else _agent_fill_form(form, person, spec)
 
 
 def _agent_fill_all(
@@ -1701,7 +1752,8 @@ def _agent_fill_all(
     spec: agent.AgentSpec,
 ) -> int:
     """Fill each job's form with the browser agent, one after another, in tabs of one browser,
-    then leave it to the person until they close it. The forms the builds couldn't read are read
+    then leave it to the person until they close it: a browser the agent starts itself closes
+    as its run ends, and the filled form with it. The forms the builds couldn't read are read
     first, in a browser of their own, since the shared one holds the profile while it is open.
     A job that can't be filled is reported and the rest go on: 0 when every form was filled
     cleanly, 2 when no browser starts, else 1."""
@@ -1725,11 +1777,11 @@ def _agent_fill_all(
             for form in forms:
                 try:
                     clean += _agent_fill_form(form, person, spec, browser) == 0
-                except (llm.LLMError, OSError) as e:
+                except (llm.LLMError, OSError, fill.FillError) as e:
                     _print(f"  ✗ {form.label}: {e}")
             _print(
-                "Each form is in its own tab: check every field, then Submit it yourself. "
-                "Close the browser when you're done."
+                ("Each form is in its own tab: check" if len(forms) > 1 else "Check")
+                + " every field, then Submit it yourself. Close the browser when you're done."
             )
             browser.wait()
     except fill.FillError as e:
@@ -1761,14 +1813,6 @@ def _clear_blocker(
         _print(
             f"    Run `job-pipeline apply {job_id} --agent-fill` in a terminal to complete that "
             "step yourself and resume the fill there."
-        )
-        return False
-    try:
-        fill.check()
-    except fill.FillError:
-        _print(
-            "    Completing that step yourself and resuming the fill needs Playwright: run "
-            f"`{fill._INSTALL}`."
         )
         return False
 
@@ -1925,6 +1969,13 @@ def _wants_packet(args) -> bool:
         return False
 
 
+def _save_posting(db: JobDB, row: dict, text: str, setup: dict, *, fetched: bool) -> None:
+    """Save an added job's posting and record its folder, so a later correction of the title or
+    company still finds it."""
+    path = apply.save_posting(row, text, setup["applications"], fetched=fetched)
+    db.set_posting_folder(row["id"], path.parent.name)
+
+
 def _add_link(
     db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings, causes: str
 ) -> tuple[str, dict | None]:
@@ -1950,7 +2001,7 @@ def _add_link(
         _print(f"  = {shown}: already saved as job #{job_id}")
         return "known", None
     try:
-        apply.save_posting(row, entry.text, setup["applications"], fetched=True)
+        _save_posting(db, row, entry.text, setup, fetched=True)
     except OSError as e:
         _print(f"  ✗ {_label(row)}: saved, but its posting couldn't be: {e}")
         return "failed", None
@@ -2022,7 +2073,7 @@ def cmd_add(args) -> int:
         _print(f"Saved as job #{job_id}: {_fmt(row, prefs)}")
         if entry.text:
             try:
-                apply.save_posting(row, entry.text, setup["applications"], fetched=entry.fetched)
+                _save_posting(db, row, entry.text, setup, fetched=entry.fetched)
             except OSError as e:
                 _print(f"error: job #{job_id} is saved, but its posting couldn't be: {e}")
                 return 1
@@ -2269,28 +2320,18 @@ def _ui_workspace(
             db.add(matches, date.today().isoformat())
 
     sources = Path(args.sources).resolve()
-    own_sources = paths.onboarding / "sources.yaml"
     own_companies = paths.onboarding / "companies.md"
     book = CompanyBook(paths.onboarding, survey=store)  # per-account notes, scans, and boards
+    own_sources = book.own_sources  # boards its rescans find, under profiles/
 
     def base_sources() -> dict:
         """The server's sources.yaml, which the pull's Finder appends boards to: read as the
         Finder reads it, so its save can't replace the file mid-read."""
         return boards.read_sources(sources)
 
-    def own_sources_map() -> dict:
-        """Boards learned during this account's own company scans (isolated under profiles/)."""
-        return boards.read_sources(own_sources)
-
     def on_file() -> dict:
         """sources.yaml plus this account's own boards (never shared across accounts)."""
-        merged = dict(base_sources())
-        by_lower = {k.lower(): k for k in merged}
-        for extra in (own_sources_map(), book.sources_map()):
-            for name, entry in extra.items():
-                key = by_lower.setdefault(name.lower(), name)
-                merged[key] = entry
-        return merged
+        return book.with_boards(base_sources())
 
     def propose(company: str, link: str) -> dict:
         return find_board(company, link, own_ai())
@@ -2316,15 +2357,25 @@ def _ui_workspace(
         can_propose=lambda: ai or credential.saved(),
     )
 
-    def find_for_rescan(company: str) -> dict:
-        current = on_file()
-        if company.lower() in {k.lower() for k in current}:
-            return onboarding.board_finder(current)(company)
-        return rescan_finder(company)
+    def own_boards_first(find: onboarding.Fetch) -> onboarding.Fetch:
+        """find, asked only for a company with no board in on_file(): a Finder reads just the
+        file it saves to, so alone it would look an account's own board up again."""
 
-    fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=finder)
-    rescan_fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=find_for_rescan)
-    pull = onboarding.Pull(fetch, on_done=book.record_scan)
+        def look_up(company: str) -> dict:
+            current = on_file()
+            if company.lower() in {k.lower() for k in current}:
+                return onboarding.board_finder(current)(company)
+            return find(company)
+
+        return look_up
+
+    fetch = onboarding.board_scanner(
+        on_file, scan_for_survey, save, find=own_boards_first(finder), saving=book.saving
+    )
+    rescan_fetch = onboarding.board_scanner(
+        on_file, scan_for_survey, save, find=own_boards_first(rescan_finder), saving=book.saving
+    )
+    pull = onboarding.Pull(fetch, on_done=book.record_scan, wanted=book.wanted)
     rescans = ui.CompanyScans(
         rescan_fetch, slots=limits.slots, usage=usage, on_done=book.record_scan
     )
@@ -3209,8 +3260,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fill unreadable forms (Workday, Oracle, SmartRecruiters, Eightfold, llm) "
         "with a locked-down browser agent (Claude Code + Playwright MCP) from applicant.yaml "
-        "and the packet, stopping before Submit; several jobs' forms are filled one after another "
-        "in tabs of one browser, which needs the fill extra (experimental)",
+        "and the packet, stopping before Submit, one after another in tabs of one browser that "
+        "stays open for you; needs the fill extra (experimental)",
     )
     a.add_argument(
         "--dry-run",

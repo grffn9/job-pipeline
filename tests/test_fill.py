@@ -198,6 +198,12 @@ def test_a_question_asking_authorization_and_sponsorship_in_two_parts_is_left():
         "Are you legally authorized to work in the United States without visa sponsorship?",
         "Are you eligible to work in Canada without requiring sponsorship now or in the future?",
         "Are you authorized to work in the UK with no need for sponsorship?",
+        "Can you work in the US without sponsorship?",
+        "Are you authorized to work in the U.S. without sponsorship?",
+        "Can you legally work in the U.S. without the need for sponsorship?",
+        "Are you able to work in the United States without visa sponsorship?",
+        "Will you be able to work without employer sponsorship now and in the future?",
+        "Are you authorized to work in the US without requiring sponsorship for a work permit?",
     ],
 )
 @pytest.mark.parametrize(
@@ -221,6 +227,48 @@ def test_authorized_without_sponsorship_is_left_when_either_answer_is_unstated(
     p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
     assert p.steps == []
     assert dict(p.left)[label] == "work authorization: not in your profile"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Do you need work authorization to work in the US?",
+        "Do you require a work permit to work in the UK?",
+        "Will you need to obtain a work permit?",
+        "Would you be required to get a work permit?",
+        "Do you need a visa to be eligible to work in the US?",
+        "Is a work permit required for you to work in the UK?",
+        "Are you authorized to work in the UK, or do you need a work permit?",
+        "Are you authorized to work in the US without needing a work permit?",
+        "Are you unable to work in the US without sponsorship?",
+        "Are you not able to work in the US without sponsorship?",
+        "Are you not authorized to work in the US without sponsorship?",
+        "Can you work in the US without sponsorship, or will you require sponsorship?",
+        "Can you work onsite without sponsorship?",
+        "Would you accept this job without sponsorship?",
+    ],
+)
+@pytest.mark.parametrize("stated", [True, False])
+def test_needing_a_permit_and_unclear_sponsorship_questions_are_left(label, stated):
+    person = Applicant("A", "B", "a@b.co", authorized=stated, sponsorship=not stated)
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
+    assert p.steps == []
+    assert "yours to answer" in dict(p.left)[label]
+
+
+@pytest.mark.parametrize(
+    ("label", "answer"),
+    [
+        ("Do you have a valid work permit?", "Yes"),
+        ("Do you have the required work authorization?", "Yes"),
+        ("This role requires work authorization. Are you authorized to work in the US?", "Yes"),
+        ("Do you require sponsorship?", "No"),
+        ("Will you need visa sponsorship to work in the US?", "No"),
+    ],
+)
+def test_having_authorization_or_needing_sponsorship_gets_the_stated_answer(label, answer):
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], ADA, RESUME, None)
+    assert p.steps == [Step("q", label, "choice", answer)]
 
 
 def test_portfolio_and_website_questions_use_either_link():

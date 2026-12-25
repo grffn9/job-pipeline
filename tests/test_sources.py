@@ -9,6 +9,7 @@ from job_pipeline.comp import Pay
 from job_pipeline.forms import Field
 from job_pipeline.http import FetchError
 from job_pipeline.location import judge
+from job_pipeline.match import clearance_status
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
 from job_pipeline.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
@@ -335,7 +336,7 @@ def test_greenhouse_reads_one_posting_without_its_form_when_not_asked(monkeypatc
 
 
 def test_greenhouse_one_posting_that_is_gone_is_none(monkeypatch):
-    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(FetchError("HTTP 404")))
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(FetchError("HTTP 404", 404)))
     assert greenhouse.read_one(gh_job(), {"board": "anthropic"}, True) == (None, None)
 
 
@@ -411,6 +412,24 @@ def test_lever_unspecified_fields_stay_empty(monkeypatch):
     assert (job.workplace, job.countries, job.pays) == ("", [], [])
 
 
+def test_lever_lists_become_plain_text_with_an_item_per_line(monkeypatch):
+    items = (
+        "<li>Python &amp; SQL</li>"
+        "<li>Must have an active&nbsp;<b>TS/SCI</b> clearance</li>"
+    )  # fmt: skip
+    lists = [{"text": "Requirements", "content": items}, {"text": "Benefits", "content": None}]
+    monkeypatch.setattr(lever, "get_json", FakeHTTP([lever_posting(lists=lists)]))
+    [job] = lever.fetch({"site": "palantir"}, [])
+    assert job.description.replace("\xa0", " ").splitlines() == [
+        "Deploy.",
+        "Requirements",
+        "Python & SQL",
+        "Must have an active TS/SCI clearance",
+        "Benefits",
+    ]
+    assert clearance_status(job.description) == "active"
+
+
 def lever_job():
     return Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:p1")
 
@@ -441,7 +460,7 @@ def test_lever_reads_one_posting_and_its_form_from_the_apply_page(monkeypatch):
     assert pages.calls == [("https://jobs.lever.co/palantir/p1/apply", None)]
 
 
-@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), {"ok": False}, []])
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404", 404), {"ok": False}, []])
 def test_lever_one_posting_that_is_gone_is_none(monkeypatch, reply):
     monkeypatch.setattr(lever, "get_json", FakeHTTP(reply))
     assert lever.read_one(lever_job(), {"site": "palantir"}, False) == (None, None)
@@ -555,9 +574,10 @@ def test_workday_country_descriptor_beyond_common_names(monkeypatch):
 
 
 def test_workday_describe_failure_leaves_job_alone(monkeypatch):
-    monkeypatch.setattr(workday, "get_json", FakeHTTP(FetchError("HTTP 500")))
+    monkeypatch.setattr(workday, "get_json", FakeHTTP(FetchError("HTTP 500", 500)))
     job = wd_job()
-    assert workday.describe(job, WD_PARAMS) == ""
+    with pytest.raises(FetchError):
+        workday.describe(job, WD_PARAMS)
     assert (job.location, job.countries) == ("3 Locations", [])
 
 
@@ -676,7 +696,7 @@ def test_oracle_workplace_from_workplace_type(monkeypatch, text, code, workplace
 
 def ohcm_job():
     return Job("JPMC", "AI", "u", description="Short.", source="oracle_hcm",
-               job_id="ohcm:CX_1001:210784638")  # fmt: skip
+               job_id="ohcm:CX_1001:210784638", summary_only=True)  # fmt: skip
 
 
 def test_oracle_details_replaces_short_description_with_full_one(monkeypatch):
@@ -697,6 +717,7 @@ def test_oracle_details_replaces_short_description_with_full_one(monkeypatch):
     assert "recruitingCEJobRequisitionDetails" in fake.calls[0][0]
     assert "$150,000 - $190,000" in job.description
     assert "TS/SCI" in job.description
+    assert not job.summary_only
     assert oracle_hcm.SOURCE.details is oracle_hcm.details
 
 
@@ -704,7 +725,14 @@ def test_oracle_details_failure_keeps_short_description(monkeypatch):
     monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP(FetchError("HTTP 404")))
     job = ohcm_job()
     oracle_hcm.details(job, OHCM)
-    assert job.description == "Short."
+    assert job.description == "Short." and job.summary_only
+
+
+def test_oracles_list_gives_only_a_summary(monkeypatch):
+    raw = {"Id": 1, "Title": "AI Engineer", "ShortDescriptionStr": "Short."}
+    monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP({"items": [{"requisitionList": [raw]}]}))
+    [job] = oracle_hcm.fetch(OHCM, ["ai"])
+    assert job.summary_only
 
 
 # ---------------------------------------------------------------- workable
@@ -1059,10 +1087,13 @@ def test_ashby_refuses_a_job_link_with_no_place_for_the_id(monkeypatch, link):
         ashby.fetch({"org": "acme", "job_link": link}, [])
 
 
-def test_ashby_one_posting_fallback_finds_nothing_when_the_listing_fails_too(monkeypatch):
-    monkeypatch.setattr(ashby, "post_json", FakeHTTP(FetchError("HTTP 500")))
-    monkeypatch.setattr(ashby, "get_json", FakeHTTP(FetchError("HTTP 500")))
-    assert ashby.read_one(ashby_listed(), {"org": "openai"}, True) == (None, None)
+@pytest.mark.parametrize("listing", [FetchError("HTTP 500", 500), {"jobs": []}])
+def test_ashby_one_posting_isnt_called_gone_when_the_query_fails(monkeypatch, listing):
+    """The listing leaves out unlisted postings, so it can't say that one is gone."""
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(FetchError("HTTP 500", 500)))
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP(listing))
+    with pytest.raises(FetchError):
+        ashby.read_one(ashby_listed(), {"org": "openai"}, True)
 
 
 # ---------------------------------------------------------------- lever application form

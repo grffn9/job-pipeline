@@ -69,15 +69,21 @@ first, then Microsoft-Decision-1.1, on OpenRouter's Decisions API (about 150 ms 
 decision). It reads the task, how long the prompt is and an excerpt of it (never a pasted
 posting), and each candidate's cost and skill, on OpenRouter providers that don't keep data. Its
 pick runs first and the rest stay fallbacks; if no decision model answers, the best score runs.
+For an account that switched to OpenRouter, it picks only among OpenRouter's models while one of
+them can take the task; the other providers stay fallbacks. For an account that switched to any
+other AI provider, no decision model runs, even with OpenRouter still connected: nothing is sent
+or billed there for a decision, and the best score runs, from the provider switched to while one
+of its models can take the task.
 Set `router.decisionBackends: []` in your own model list to route on scores alone.
 
 **Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
-that account is paused until the reset time it gives, or for an hour, and the task moves to
-another account. A limit hit while searching the web pauses only that account's web searches,
-since search can have its own quota (the Gemini API's free tier, for one); its plain calls keep
-running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
+that account is paused until the reset time it gives (not at all when that has already passed),
+or for an hour when it gives none, and the task moves to another account. A limit hit while
+searching the web pauses only that account's web searches, since search can have its own
+quota (the Gemini API's free tier, for one); its plain calls keep running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
 caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
-web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
+web searches job-pipeline's own calls use, failed calls that report them included, or from the
+cost OpenRouter says it billed (not spend from other apps). An account at its cap is
 skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine
 shares, the ui and the scans it starts included: `runs/ai-usage.jsonl`, or
 `JOB_PIPELINE_AI_LEDGER`. It holds numbers only, never a prompt. `job-pipeline models` lists each

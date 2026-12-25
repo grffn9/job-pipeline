@@ -99,6 +99,25 @@ def test_a_board_link_names_its_board_and_job(url, source, params, job_id):
     assert parse_link(url) == Link(source, params, job_id)
 
 
+WORKDAY = "https://acme.wd5.myworkdayjobs.com"
+
+
+@pytest.mark.parametrize("site", ["Careers", "en-US/Careers"])
+@pytest.mark.parametrize("posting_path", ["job/Boston/ML-Engineer_R1", "details/ML-Engineer_R1"])
+@pytest.mark.parametrize("tail", ["", "/", "/apply", "/apply/", "/apply/applyManually?source=x"])
+def test_a_workday_apply_page_names_its_posting(site, posting_path, tail):
+    assert parse_link(f"{WORKDAY}/{site}/{posting_path}{tail}") == Link(
+        "workday",
+        {"host": "acme.wd5.myworkdayjobs.com", "tenant": "acme", "site": "Careers"},
+        f"wd:acme:/{posting_path}",
+    )
+
+
+def test_a_workday_place_named_apply_is_kept():
+    link = parse_link(f"{WORKDAY}/Careers/job/Apply/ML-Engineer_R1/apply")
+    assert link.job_id == "wd:acme:/job/Apply/ML-Engineer_R1"
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -506,9 +525,9 @@ class Drafts:
 
 
 UUID_2 = "0b6f3f5e-58a1-4c39-a2c4-9d2c7a1e5f00"
-LISTED = f"https://jobs.listed.test/acme/{UUID}"
-LISTED_2 = f"https://jobs.listed.test/acme/{UUID_2}"
-LISTED_JOBS = "https://api.listed.test/acme/jobs"
+LISTED = f"https://jobs.listed.example/acme/{UUID}"
+LISTED_2 = f"https://jobs.listed.example/acme/{UUID_2}"
+LISTED_JOBS = "https://api.listed.example/acme/jobs"
 
 
 @pytest.fixture
@@ -520,11 +539,11 @@ def listed_board(monkeypatch):
         return [
             Job("", j["title"], j["url"], location=j["location"], description=POSTING,
                 source="listed", job_id=f"listed:{params['org']}:{j['id']}")
-            for j in http.get_json(f"https://api.listed.test/{params['org']}/jobs")
+            for j in http.get_json(f"https://api.listed.example/{params['org']}/jobs")
         ]  # fmt: skip
 
     def link(host, path, query):
-        if host != "jobs.listed.test" or len(path) != 2:
+        if host != "jobs.listed.example" or len(path) != 2:
             return None
         return {"org": path[0]}, f"listed:{path[0]}:{path[1]}"
 

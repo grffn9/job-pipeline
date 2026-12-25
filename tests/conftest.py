@@ -1,6 +1,7 @@
 import contextlib
 import inspect
 import io
+import os
 import re
 import socket
 import socketserver
@@ -54,6 +55,7 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_PROMPTS_DIR",
         "PROMPTS_DIR",
         "JOB_PIPELINE_RESUME_DIR",
+        "JOB_PIPELINE_RESUME_LINKS",
         "JOB_PIPELINE_APPLICATIONS",
         "JOB_PIPELINE_APPLICANT",
         "JOB_PIPELINE_BROWSER",
@@ -159,6 +161,38 @@ def links_open(monkeypatch):
     """Have every job's link open its posting, so no scan or discovery test asks the made-up
     sites its jobs link to. A test of dead links fakes link_check.problem itself."""
     monkeypatch.setattr(link_check, "problem", lambda job, *, listed=False: "")
+
+
+@pytest.fixture
+def no_proxy(monkeypatch):
+    """The HTTP helpers without any proxy the developer's machine has."""
+    from job_pipeline import http
+
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    http._opener.cache_clear()
+    yield
+    http._opener.cache_clear()
+
+
+@pytest.fixture
+def localhost_is_public(monkeypatch, no_proxy):
+    """Let the HTTP helpers and the link check ask a test's own server on localhost, which
+    they refuse (addresses.py)."""
+    from job_pipeline import addresses
+
+    monkeypatch.setattr(addresses, "is_public_ip", lambda ip: ip == "127.0.0.1")
+    monkeypatch.setattr(addresses, "is_public_url", lambda url: True)
+    monkeypatch.setattr(link_check, "is_public_url", lambda url: True)
+
+
+@pytest.fixture
+def local_site_is_public(monkeypatch, no_proxy):
+    """Let the browser agent's browser open a test's own server on this computer, under either of
+    its names, which browser_proxy refuses."""
+    from job_pipeline import addresses
+
+    monkeypatch.setattr(addresses, "is_public_ip", lambda ip: ip in ("127.0.0.1", "::1"))
+    monkeypatch.setattr(addresses, "is_public_url", lambda url: True)
 
 
 @pytest.fixture
@@ -343,6 +377,24 @@ def _runs_pytest(func, depth: int = 2) -> bool:
     )
 
 
+def _fail_if_required(report) -> None:
+    """Turn a browser test's skip into a failure where REQUIRE_BROWSER is set, as CI's browser
+    job sets it: a browser that doesn't start there must not pass for tests that ran."""
+    if os.environ.get("REQUIRE_BROWSER"):
+        why = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"REQUIRE_BROWSER is set, but this was skipped: {why}"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    """A browser test file that skips itself whole (no Playwright) has no tests to mark."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.skipped and collector.path.name.endswith("_browser.py"):
+        _fail_if_required(report)
+
+
 TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"
 
 
@@ -351,8 +403,25 @@ def pytest_runtest_makereport(item, call):
     """When a browser test fails, save its Playwright trace and print where it went."""
     outcome = yield
     report = outcome.get_result()
+    if report.skipped and item.get_closest_marker("browser"):
+        _fail_if_required(report)
     tracer = getattr(item, "browser_tracer", None)
     if call.when in ("setup", "call") and report.failed and tracer is not None:
         name = re.sub(r"[^\w.-]+", "_", item.nodeid)
         for path in tracer.save(TRACE_DIR / name):
             report.sections.append(("Playwright trace", f"{path}  (view: playwright show-trace)"))
+
+
+@pytest.fixture
+def make_link():
+    """make_link(link, target): a symbolic link, or a skip where this account can't make one
+    (Windows without the privilege)."""
+
+    def make(link: Path, target: Path) -> Path:
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks can't be made here")
+        return link
+
+    return make

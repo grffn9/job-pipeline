@@ -25,11 +25,12 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from . import redact
+from .addresses import is_public_url
 from .companies import attach_sources, is_job_board
 from .file_retry import retrying
 from .location import state_code
@@ -723,6 +724,8 @@ def _companies(spec: dict, value) -> list[dict]:
         )
         if careers and is_job_board(careers):
             raise SurveyError(f"{name}: give the company's own careers site, not a job board")
+        if careers and not is_public_url(careers):
+            raise SurveyError(f"{name}'s careers site must be a public one")
         out.setdefault(
             name.lower(),
             {"name": name, "why": why, "selected": selected, "custom": custom,
@@ -1070,7 +1073,7 @@ _MAGIC = {
     ".odt": b"PK\x03\x04",
     ".pdf": b"%PDF",
     ".doc": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
-    ".rtf": b"{\rtf",
+    ".rtf": rb"{\rtf",
     ".pptx": b"PK\x03\x04",
     ".png": b"\x89PNG\r\n\x1a\n",
     ".jpg": b"\xff\xd8\xff",
@@ -1403,16 +1406,31 @@ class Onboarding:
             self._write(data)
             return self._shown(data)
 
-    def save_commute(self, place: str, tiers: dict | None = None, error: str = "") -> dict:
-        """Keep the commute tiers drafted around place (or why drafting them failed)."""
+    def save_commute(
+        self,
+        place: str,
+        tiers: dict | None = None,
+        error: str = "",
+        current_only: bool = False,
+    ) -> dict:
+        """Keep the commute tiers drafted around place, or why drafting them failed, beside
+        the tiers an earlier draft gave the same home.
+        current_only: change nothing when place is no longer the answered home, which the
+        person may have corrected while the draft ran."""
         with self._lock:
             data = self._read()
+            if current_only and home(data["answers"]) != place:
+                return self._shown(data)
+            earlier = data["commute"] or {}
+            if error and _place_key(str(earlier.get("home", ""))) == _place_key(place):
+                tiers = tiers or earlier.get("tiers")
             data["commute"] = {"home": place, "tiers": tiers, "error": error}
             self._write(data)
             return self._shown(data)
 
     def commute(self) -> dict | None:
-        """The last commute draft: {"home", "tiers", "error"}, or None."""
+        """The last commute draft: {"home", "tiers", "error"}, or None. With both tiers and an
+        error, drafting them again failed and the tiers are the earlier ones."""
         with self._lock:
             return self._read()["commute"]
 
@@ -1482,8 +1500,10 @@ class Onboarding:
             return self._shown(data)
 
     def synced(self) -> dict:
-        """What the survey last wrote into prefs.yaml and the applicant profile:
-        {"prefs": {key: value}, "applicant": {dotted key: value}} (from_survey.sync)."""
+        """What the survey itself wrote into prefs.yaml and the applicant profile, never a value
+        the person wrote: {"wrote": {"prefs": {key: value}, "applicant": {key: value}}}, keys
+        dotted when nested (from_survey.sync). Earlier versions saved both files' values without
+        "wrote", the person's own among them."""
         with self._lock:
             return self._read()["synced"]
 
@@ -1582,8 +1602,11 @@ class Onboarding:
                     continue
                 shutil.copyfile(path, dest / stored)
                 files.append({"name": f.get("name") or stored, "file": stored})
-            out.append({"title": item.get("title", ""), "description": item.get("description", ""),
-                        "links": item.get("links") or [], "files": files})  # fmt: skip
+            entry = {"title": item.get("title", ""), "description": item.get("description", ""),
+                     "links": item.get("links") or [], "files": files}  # fmt: skip
+            if item.get("skills"):
+                entry["skills"] = item["skills"]
+            out.append(entry)
         return out
 
     def copy_sources(self, dest: Path) -> dict[str, str | None]:
@@ -1594,7 +1617,8 @@ class Onboarding:
         their attachment-<hex>.<ext> names, and the answers the prompts can use as
         setup-answers.json (with no resume upload, the personal and education answers too; its
         "experiences" each {"title", "description", "links", "files":
-        [{"name", "file"}]}, file named relative to dest). The names written: {"resume",
+        [{"name", "file"}]}, file named relative to dest, and "skills" when it lists any, which
+        apply.run_note explains to the agent). The names written: {"resume",
         "letter"}. OnboardingError, nothing written, with neither a resume upload nor saved
         experiences to write a resume from."""
         with self._lock:
@@ -1809,6 +1833,7 @@ def board_scanner(
     scan: Callable[[Company], object],
     save: Callable[[list[Job]], object],
     find: Fetch | None = None,
+    saving: Callable[[str], AbstractContextManager[bool]] = lambda company: nullcontext(True),
 ) -> Fetch:
     """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
     either skipping a company with none), scan it (scan(company) answers like
@@ -1816,7 +1841,9 @@ def board_scanner(
     the outcome's left_out lists), and save the matches. sources may be a function that reads
     sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the row then
     says what was found. The company keeps its sources.yaml name, as a scan of the checklist
-    would. A scan's error is that company's failure; one that raises fails too."""
+    would. A scan's error is that company's failure; one that raises fails too. The matches are
+    saved within saving(company) (CompanyBook.saving), and not at all when it gives False: the
+    company was removed while it was scanned."""
 
     def on_file() -> Mapping[str, Mapping]:
         return sources() if callable(sources) else sources
@@ -1837,7 +1864,11 @@ def board_scanner(
         if error:
             return {"state": "failed", "source": found["source"], "jobs": None, "message": error}
         matches = list(getattr(result, "matches", None) or [])
-        save(matches)
+        with saving(company) as listed:
+            if not listed:
+                return {"state": "skipped", "source": found["source"], "jobs": None,
+                        "message": "no longer on your list"}  # fmt: skip
+            save(matches)
         message = _jobs(len(matches))
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
@@ -1892,11 +1923,19 @@ class Pull:
     """Pulls the approved companies' jobs in the background, one company at a time, so the
     page can show each one's progress. Asking again for the same companies carries on; a new
     list starts over, and the old pull stops after the company it is on. on_done(company,
-    outcome) is told each company's outcome as it finishes (the Companies tab keeps them)."""
+    outcome) is told each company's outcome as it finishes (the Companies tab keeps them).
+    wanted(company) is asked as each one's turn comes: one removed or unticked since the pull
+    started is skipped, on_done isn't told, and the pull then counts as one of the others."""
 
-    def __init__(self, fetch: Fetch, on_done: Callable[[str, dict], object] | None = None):
+    def __init__(
+        self,
+        fetch: Fetch,
+        on_done: Callable[[str, dict], object] | None = None,
+        wanted: Callable[[str], bool] | None = None,
+    ):
         self._fetch = fetch
         self._on_done = on_done
+        self._wanted = wanted
         self._lock = threading.Condition()
         self._run: dict | None = None
         self._generation = 0
@@ -1923,11 +1962,24 @@ class Pull:
             worker.start()
             return self._view()
 
+    def _still_wanted(self, company: str) -> bool:
+        try:
+            return self._wanted is None or self._wanted(company)
+        except Exception:  # noqa: BLE001 - the list can't be read: pull it as asked
+            logging.getLogger(__name__).exception("couldn't check %s is still wanted", company)
+            return True
+
     def _work(self, generation: int, run: dict) -> None:
         for company in run["companies"]:
+            wanted = self._still_wanted(company["name"])
             with self._lock:
                 if generation != self._generation:
                     return  # a newer pull replaced this one
+                if not wanted:
+                    company |= {"state": "skipped", "message": "no longer checked"}
+                    # asked for again once it is ticked, the pull starts over
+                    run["key"] = [n for n in run["key"] if n != company["name"]]
+                    continue
                 company["state"] = "running"
             result = fetch_once(self._fetch, company["name"])
             with self._lock:

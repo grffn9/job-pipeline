@@ -43,7 +43,9 @@ def describe(job: Job, params: dict) -> str:
     pid = job.job_id.rsplit(":", 1)[-1]
     try:
         data = get_json(f"{API.format(company=params['company'])}/{pid}")
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     sections = (data.get("jobAd") or {}).get("sections") or {}
     return "\n".join(html_to_text((s or {}).get("text", "")) for s in sections.values())

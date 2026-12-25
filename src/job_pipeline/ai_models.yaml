@@ -14,7 +14,8 @@ router:
   # Decision models that pick a backend from the top 8 scores, tried in order. They need
   # OPENROUTER_API_KEY; with none answering, the top score runs. They read the task, its size
   # and an excerpt of its prompt (never a pasted posting), on OpenRouter providers that don't
-  # keep data. Leave the list empty to route on scores alone.
+  # keep data. They don't run for an account that switched to a provider other than OpenRouter.
+  # Leave the list empty to route on scores alone.
   decisionBackends: [decide-jev, decide-microsoft]
 
 # The AI tasks. web: the task searches the web, so only models with web search can take it.
@@ -95,8 +96,10 @@ accounts:
 # price: USD per million tokens (0 for a subscription), which lowers the score by costWeight;
 # search: USD per web search. Prices count toward an account's limits, unless the reply says
 # what it billed (OpenRouter's usage.cost), which counts instead.
-# paidPrice: what a paid key is billed for a model priced here at its free tier's 0. The packet
-# agent's tokens count toward the account's cap at this price, as a key doesn't say which it is.
+# paidPrice: what a paid key is billed for a model priced here at its free tier's 0. Everything a
+# signed-in account runs on its own key (routed calls and the packet agent) counts toward its cap
+# at this price, as a key doesn't say which it is. It never changes which model is picked, and
+# calls on the server's own key stay at `price`: set that if the server's key is a paid one.
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.

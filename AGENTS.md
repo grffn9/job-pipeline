@@ -19,7 +19,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
     the parts CI uses (`.github/workflows/ci.yml`), each a command of its own: `tests/test_ui.py`;
     `tests/test_app_js.py tests/test_onboarding.py tests/test_onboarding_js.py tests/test_account_js.py`;
     `tests/test_apply.py tests/test_apply_build.py tests/test_agent.py tests/test_cli.py`; then
-    `tests` with an `--ignore=` for each of those files. Add `--durations=10` to see the slowest.
+    `tests` with an `--ignore=` for each of those files. CI gives those parts `-m "not browser"`
+    and runs `-m browser` as a job of its own, with `REQUIRE_BROWSER=1` so a skip there fails. Add `--durations=10` to see the slowest.
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
 
 ## Layout
@@ -40,12 +41,16 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key; `mission.py`
-  rates stored jobs again once the causes change, after the page's causes answer or by
+  rates stored jobs again once the causes change, after the page's causes answer, whose run the
+  page follows at `ui.MISSIONS_PATH` to reload the jobs when it ends, or by
   `job-pipeline rerate-mission`),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
   when a posting gives none, an employer of the `public` kind in prefs `employer_types` is stable
   and `llm.company_stability_answer` judges any other, kept like the culture
   score for `stability.COMPANY_KEEP_DAYS`; an unknown is asked again),
+  `addresses.py` which links and IP addresses are public: `http.py` fetches only those (each
+  redirect and what each name resolves to included), entered and edited links are refused by it,
+  and a test with its own server on localhost takes the `localhost_is_public` fixture,
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
   for a job its own board just listed, whose unreadable page is then no fault; tests stub it with
@@ -79,7 +84,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   progress, the survey and company files, sources.yaml, backups, exports) and those reads go
   through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
   `file_lock.locked` holds a file's lock across processes (`.<name>.lock` beside it), from the
-  read to the write, for sources.yaml and companies.md: `boards.Finder` and the start-up merge.
+  read to the write, for sources.yaml and companies.md (`boards.Finder`, the start-up merge
+  and a scan's tick, `companies.set_checked`) and for companies.json (`CompanyBook._changing`, since a scan process writes it too), and
+  around each append to the AI usage ledger and its pruning (`ai_usage.Ledger._append`).
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
   scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time
@@ -131,9 +138,14 @@ and builds per-job application packets (tailored resume and cover letter) for th
   runs and downloads them as one zip, with the PDFs only once every one is ready.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
-  notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
+  notes and last scan outcome in the survey folder's companies.json, and `CompanyBook.with_boards` is the one merge of
+  sources.yaml with the account's own boards (`cli._sources` for commands and the runs the ui
+  starts), which are never written to the shared file; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
-  the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
+  the server's slots, logged as a scan run; every change to the list goes on to
+  `Handler._drop_unticked_scans`, the setup pull asks `CompanyBook.wanted` at each company's
+  turn, and a scan, `scan --survey-companies` in its own process too, saves its jobs within
+  `CompanyBook.saving`, so one for a company removed meanwhile saves nothing); its Scan checked companies is `ui.ScanRun`, which
   reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
   and records each outcome in the book too. Each outcome's `left_out` is the jobs that scan left
   out for their link (`scan.Result.link_left_out`: only `link_check.REASONS`, never location or
@@ -228,6 +240,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `agent_fill.unavailable()` None; and
   `apply.rename_documents` names an older packet's documents after the applicant without the
   agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  a packet's files may be an agent's work, so whatever reads one checks it with `apply.plain_file`
+  (never `Path.is_file`, which follows links) or reads it with `apply.read_plain`,
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
@@ -253,20 +267,37 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
-  read, for the review's Read it in a browser; on a sign-in or check it stops, and in a
-  terminal `wait_for_person` opens the form on the agent's profile (`fill.hold`) for the person to
-  clear it, then resumes the agent on Enter.
+  SmartRecruiters, Eightfold, llm), fill-only; every browser it works in (`fill.shared`,
+  `agent_fill._own_browser`) reaches public addresses only, through `browser_proxy.running` with
+  `addresses.py`'s checks (tests that serve it a page use `local_site_is_public`); `read-form` (`cmd_read_form`) runs only its form
+  read, for the review's Read it in a browser; every fill runs in a browser job-pipeline opened
+  (`fill.shared`), since one the agent opens closes with its run, and in the packet's
+  `.work/uploads/`, the only folder Playwright MCP then uploads from; `Shared.no_submit` blocks
+  submitting a form, and pressing a button named as a final submit, in that browser for each
+  run, and `Shared.listen` must be called while another process works in it (`run_headless`'s `idle`), or new tabs there hang; on a sign-in or
+  check it stops, and in a terminal `wait_for_person` opens the form on the agent's profile (a tab of that
+  browser, or `fill.hold` for a read) for the person to clear it, then resumes the agent on Enter;
+  `cli._agent_report` shows its report only as `agent_fill.report_lines` cleans it, and only its
+  `RESUME STATUS:` line saying the resume is attached (or no field asks for one) makes a fill ready;
+  `tests/test_live_agent_fill.py` is the opt-in check with the real agent on a local form.
 - Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
-  the prior-interview log in the account's jobs.db; `interview_prep.py` makes and saves practice
-  questions and advice (`interview_prep.json`); `interview_api.py` is the section's request
-  handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
+  the prior-interview log in the account's jobs.db (any of them makes a job `db.started`; deleting
+  a job's row deletes its interviews and its saved prep, `prep_file.py`, and `JobDB.insert` drops
+  any left under a reused id); `interview_prep.py` makes and saves practice
+  questions and advice (`interview_prep.json`), from the survey's experiences or, with none saved,
+  its uploaded resume (`resume_text.py`, the resume reader packets share; both list the
+  account's `resume/` with `apply.own_files`, which leaves out links in it);
+  `interview_api.py` is the section's request handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
   payloads in its docstring and `ENDPOINTS`, which `ui.py` routes (`Handler._interviews`, over
   `Workspace.account_folder()`, closed until the profile is set up like the job routes); its prep
   handlers take the AI caller and an `ai_configured` check from the caller (`ui.py` passes
   `Workspace.own_ai_caller()` and `own_key`: the account's own AI only, never the server's) and
   answer 409 `ai_setup_required` without AI. The page's Interview Prep tab is `loadInterviews` in `app.js`.
-- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged.
+  The prompt gets the packet's saved posting, else the one `Workspace.read_posting` reads again
+  (tests that ask for prep through the ui stub `posting.read`), and the person's background, whose
+  survey part is `survey_background.py` (education, skills, experiences; never companies or
+  priorities): use it for any AI prompt that needs who the person is.
+- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Without an `upload_id` its prompts get `_read_background`: `survey_background`, the uploaded resume's and `resume/` text, then contact details, each under its own limit. Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
 - `README.md` is the overview; the reference guides are in `docs/` (one page per topic).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 

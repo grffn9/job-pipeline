@@ -10,13 +10,14 @@ Skipped when Playwright or a browser it can start isn't installed.
 import json
 from pathlib import Path
 
+import browsers
 import pytest
 from test_docx_page import docx, margin_xml, package, picture, rels, text_box
 
 from job_pipeline import docx_page, ui
 
 pytest.importorskip("playwright.sync_api")
-from playwright.sync_api import Error, sync_playwright  # noqa: E402
+from playwright.sync_api import sync_playwright  # noqa: E402
 
 FILES = Path(ui.__file__).parent / "ui_files"
 ORIGIN = "http://job-pipeline.test"
@@ -32,10 +33,7 @@ def para(*lines, ppr=""):
 @pytest.fixture(scope="module")
 def page():
     with sync_playwright() as p:
-        try:
-            browser = p.chromium.launch()
-        except Error as e:
-            pytest.skip(f"no browser Playwright can start: {e}")
+        browser = browsers.launch(p)
         tab = browser.new_page()
 
         def serve(route):

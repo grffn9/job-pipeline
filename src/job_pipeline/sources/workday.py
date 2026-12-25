@@ -83,7 +83,9 @@ def describe(job: Job, params: dict) -> str:
     path = job.job_id.split(":", 2)[2]
     try:
         info = get_json(f"{_base(params)}{path}").get("jobPostingInfo", {})
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     if info.get("location"):
         job.location = info["location"]
@@ -124,6 +126,10 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
         return None
     if any(not SLUG_RE.fullmatch(seg) or ".." in seg for seg in tail[1:]):
         return None
+    # The apply page and its steps (/apply/applyManually) sit below the posting's own path, whose
+    # first part after "job" is never the apply page.
+    if "apply" in tail[2:]:
+        tail = tail[: tail.index("apply", 2)]
     ext_path = "/" + "/".join(tail)
     return params, f"wd:{params['tenant']}:{ext_path}"
 

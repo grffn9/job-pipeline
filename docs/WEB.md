@@ -31,7 +31,8 @@ The page has three tabs:
   swap the two. The columns you hide and their order are kept with your account (so on any
   computer) until Reset columns puts them back. Click a cell to read all of
   it in the bar above
-  the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
+  the grid; the arrow keys move between cells, and Enter edits the selected cell or, on a focused
+  link, follows it. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
   number: drop it on the top or bottom half of another row to go above or below it, or hold
   Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
@@ -44,8 +45,11 @@ The page has three tabs:
   from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
   notes, **Add company** (it is ticked and scanned, its job board found first when none is on
   file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
-  haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
-  applied to or moved on stay. Companies that only appear in your stored jobs (added by hand,
+  haven't acted on (still `new`, with no packet, stage, interview or notes) are deleted after a
+  backup, along with any practice questions saved for them; jobs you built, applied to, noted
+  or track in Interview Prep stay. Unticking or removing a company also drops its rescan if that
+  is still queued, the setup pull skips it if its turn hasn't come, and a scan already running
+  for a removed one saves nothing. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
   you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
   A scan leaves out a job whose link doesn't open its posting; under its Status each company
@@ -56,7 +60,8 @@ The page has three tabs:
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. **Scan checked companies** on the Companies tab runs them again.
-Use **Add job** for a posting you found yourself. The table is where you track progress, as
+Use **Add job** for a posting you found yourself; its link must be to a public site (the server
+never fetches a private or local address, nor follows a redirect to one). The table is where you track progress, as
 `job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
 reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
 it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
@@ -94,12 +99,13 @@ too.
 since a posting can close after the scan that found it. It runs in the background, a few seconds
 apart on each site, and lists the links that are dead, each with the reason (it leads nowhere,
 opens another page, or the posting has closed), apart from the ones it couldn't check (the page
-couldn't be read, so the job may still be open: open the link to see). Nothing goes unless you
+couldn't be read or the company's job board didn't answer, so the job may still be open: open the
+link to see). Nothing goes unless you
 press a job's **Remove**, which works like the table's, Undo included. Jobs you have started on
 are never checked or listed.
 
 A rescan never replaces anything on a job you have started on (one whose status is no longer
-`new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
+`new`, whose packet is built, or that has a stage, an interview or notes): your status, packet, notes and dates stay, and so do the
 materials its packet was built for. It may still add a new posting or place for the role, or
 fill in a field the row has no value for.
 
@@ -109,7 +115,9 @@ fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workp
 `--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
 `--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
 each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
-the same error and saves nothing, even from other flags in the same command.
+the same error and saves nothing, even from other flags in the same command. A link must be to
+the company's own careers site or ATS board: one to LinkedIn, Indeed or another job board is
+refused.
 
 `--unmark FIELD` is the table's **Let scans update this again**: it clears the corrected mark
 from the fields you name (repeat it, or separate them with commas, as in `--unmark pay,title`)
@@ -160,6 +168,9 @@ already has essay answers and the form asks more, pick **More essay questions** 
 the AI drafts them after the answers already there, which stay as they were and whose stories it is
 told not to repeat, with each new one's length against its limit (`job-pipeline revise <id> answers
 --add --request "..."`), and **Undo last change** takes them back off. Neither works while a run is working on the packet.
+The review's own packet builder (build or tailor the packet, revise a piece, answer your questions)
+keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
+does; a job you have marked applied, or moved further on, keeps the packet it has.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay
@@ -304,7 +315,8 @@ allows:
   credentials itself ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
   So Sign in to Claude runs `claude auth login` in a pseudo-terminal with `CLAUDE_CONFIG_DIR` set
   to the account's own folder (`claude-login/`), shows the page what Claude Code prints, and types
-  what the person types into it. Claude Code keeps the sign-in there; job-pipeline never reads it,
+  what the person types into it. A sign-in left open for 15 minutes is ended, and the page says
+  it timed out. Claude Code keeps the sign-in there; job-pipeline never reads it,
   and the account's runs point `CLAUDE_CONFIG_DIR` at it with none of the server's sign-ins. Your
   server must run on macOS or Linux, and hosting Claude Code this way means accepting Anthropic's
   Commercial Terms. Pro and Max limits assume ordinary individual use, and the plan's limits are
@@ -313,8 +325,9 @@ allows:
   in with GitHub runs GitHub's device flow through your GitHub App (`GITHUB_APP_CLIENT_ID`, see
   `.env.example`): the person types a code at github.com/login/device, and the token GitHub
   gives is kept encrypted and handed to the `copilot` CLI as `COPILOT_GITHUB_TOKEN`, refreshed
-  when it expires if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token
-  with the Copilot Requests permission can be pasted instead.
+  when it expires (before a run, or when the person validates it; once, however many runs need
+  it) if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token with the
+  Copilot Requests permission can be pasted instead.
 
 Google (Gemini CLI and Antigravity), OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok)
 don't let other apps use their plan sign-ins, so they connect with API keys.
@@ -345,8 +358,16 @@ account's Anthropic or OpenRouter key keeps what Claude Code reports each of its
 same ledger, under `claude-api` or `openrouter`. On an OpenAI key, Codex reports the tokens each
 run used, which are priced from the model list (cached ones at the full rate) and kept under
 `openai-api`; it won't start on a model with no price there. On a Gemini key,
-Gemini CLI's tokens are kept under `gemini-api` the same way, at the paid tier's price (`paidPrice`):
-a key doesn't say whether it is on the free tier, so a cap on Gemini counts a free key's runs too. An agent run that is stopped before
+Gemini CLI's tokens are kept under `gemini-api` the same way.
+
+A cap on Gemini covers everything the app does on the account's Gemini key: packets and revisions,
+and the posting checks, job title suggestions and other calls its scans and survey send there. All
+of it counts at the paid tier's price (`paidPrice` in the model list), because a key doesn't say
+whether it is on the free tier. So a free key's use counts toward the cap too, though Google bills
+nothing for it. It doesn't cover what other apps spend on the same key. The server's own Gemini key
+is still counted as free, unless the owner sets its model's `price` in the model list.
+
+An agent run that is stopped before
 it finishes (a timeout, say) reports nothing, so its cost isn't counted. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
 that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
@@ -421,7 +442,8 @@ order:
    background (`draft_commute`, a browsing AI); until they arrive, or if no AI can browse, your
    home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers. This
    screen and the summary say whether the tiers are drafting, ready (with each tier's size) or
-   failed (with why), and **Try again** drafts them again without changing any answer.
+   failed (with why), and **Try again** drafts them again without changing any answer. When
+   drafting them again fails, the tiers that home already had are kept and still used.
 2. **Education**: college or university, major(s), and optional degree and graduation date.
 3. **Field or industry**: pick any number, or add your own.
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
@@ -455,6 +477,7 @@ order:
    .rtf, .md or .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and
    tone. Skip it to use a standard layout; your resumes are then written from your experiences
    alone, and Apply asks you to add experiences in Profile if there are none.
+   With no experiences saved, Interview Prep reads your background from it (.docx, .pdf, .md or .txt).
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
    use a standard style. The Profile page links to each style file you uploaded as a download.
 10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
@@ -509,15 +532,20 @@ account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
 
-Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
-for a company it doesn't list and an account that may use AI (the server's login or its own
-key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system
-(or, when the owner's plans can't search, by a model that names a board it knows).
+Before a company is scanned in that pull, its job board is looked up: among the account's
+own boards and in `sources.yaml`, or, for a company in neither and an account that may use AI
+(the server's login or its own key), by a browsing AI (`find_board`) that finds the careers
+site's applicant tracking system (or, when the owner's plans can't search, by a model that names
+a board it knows).
 A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
 postings; a careers site the AI reads instead needs a public link) and only then appended to
 `sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under
 `### Added in Setup`, and scanned. Each company's row on the priorities screen says which board
 was found and how many jobs it gave, or why none was found.
+
+A board found by adding or rescanning one company on the Companies tab is kept with the account
+instead. Its scans, applies and form reads use it too, as do commands given `--account`; other
+accounts never see it.
 
 Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
 any answer after that, or commute tiers drafted later, updates them):
@@ -539,7 +567,9 @@ any answer after that, or commute tiers drafted later, updates them):
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values (old → new)
 and offers **Use my answers instead**, which replaces them in your own files and re-ranks the
-Jobs table. Values the survey wrote earlier are updated freely. To do the same from the command
+Jobs table. Values the survey wrote earlier are updated freely, until you change them in the
+file. (Versions before this rule didn't record which values were yours, so after updating, a
+value already in those files is kept as yours the first time a new answer would change it.) To do the same from the command
 line:
 
 ```sh

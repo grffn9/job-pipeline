@@ -25,9 +25,10 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import zipfile
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -83,6 +84,7 @@ from .db import (
     NoDatabase,
     norm,
     removed_message,
+    started,
 )
 from .interview_prep import NO_AI as INTERVIEW_NO_AI
 from .interview_prep import NoAIConfigured
@@ -176,11 +178,13 @@ def columns_for(titles: Sequence[str] = ()) -> list[dict]:
 
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
 # whether it was removed (a shown row never is), the classifier's old reasons, the places
-# and ways of working that the Location column sums up, and the hash of the causes the
-# mission score was rated against.
+# and ways of working that the Location column sums up, the hash of the causes the mission
+# score was rated against, where the job security signal came from, and the folder a posting
+# was saved in before any build.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
     "locations", "countries", "workplace", "mission_causes", "stage",
+    "stability_from", "posting_folder", "_interviewed",
 )  # fmt: skip
 
 
@@ -194,7 +198,7 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     title_fit_sort, 1 for the most wanted, None for none), the employer's kind of company in
     short (size, "" when unknown, and size_sort, its place in prefs.company_types from 1, a kind
     left out after those, None for unknown), why the prefs filter it out ("" when they keep it),
-    and whether it can be applied or opened."""
+    whether it can be applied or opened, and whether the person has started on it."""
     ranked = rank.rank_rows(rows, prefs)
     out = []
     for n, row in enumerate(ranked, start=1):
@@ -224,6 +228,7 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "size_sort": int(rank.size_fit(row, prefs)) + 1 if summary["size"] else None,
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
+            "started": started(row),
             "can_open": packet_folder(row, applications) is not None,
         }
         out.append(rec)
@@ -297,7 +302,7 @@ def own_files(folder: Path) -> list[Path]:
     folder = Path(folder)
     if not folder.is_dir():
         return []
-    found = [p for p in folder.iterdir() if p.is_file() and not p.is_symlink()]
+    found = [p for p in folder.iterdir() if apply.plain_file(p)]
     return sorted((p for p in found if not p.name.startswith(".")), key=lambda p: p.name)
 
 
@@ -547,7 +552,7 @@ def pdf_file(docx: str) -> str:
 def review_checks(folder: Path) -> list[str]:
     """What notes.md's "Review before you submit" lists, one item each; [] for none."""
     try:
-        notes = (Path(folder) / apply.NOTES).read_text(encoding="utf-8")
+        notes = apply.read_plain(Path(folder) / apply.NOTES)
     except (OSError, ValueError):
         return []
     _, found, rest = notes.partition("## Review before you submit\n")
@@ -667,6 +672,7 @@ LOG_TAIL = 64_000  # characters of a scan's output the page shows
 # What the page is told when a file can't be read or written: the error itself, which names
 # the server's folders, goes to the server log only.
 FILE_TROUBLE = "the server couldn't read or write your files"
+SERVER_TROUBLE = "something went wrong on the server: try again"  # any error nobody expected
 RUN_FIELDS = ("id", "ids", "what", "state", "code", "error", "started", "ended")  # as shown
 # a packet build, a revision of one of its documents, or a browser read of its application form
 RUN_KINDS = ("apply", "revise", "form")
@@ -1281,7 +1287,7 @@ class CompanyScans:
     asked. Each pulls the company's jobs as the setup survey's pull does (fetch: finds its job
     board when none is on file, scans it and saves the matches). With slots each waits, queued,
     for one of the server's slots; with usage each is recorded as a scan run; on_done(company,
-    outcome) is told how each went."""
+    outcome) is told how each went. keep_only drops the queued ones no longer wanted."""
 
     def __init__(
         self,
@@ -1296,7 +1302,7 @@ class CompanyScans:
         self._on_done = on_done
         self._lock = threading.Condition()
         self._states: dict[str, str] = {}  # norm(company) -> "queued" | "running"
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._queue: deque[str] = deque()
         self._worker: threading.Thread | None = None
 
     def submit(self, names: list[str]) -> list[str]:
@@ -1307,12 +1313,26 @@ class CompanyScans:
                 key = norm(name)
                 if key and key not in self._states:
                     self._states[key] = "queued"
-                    self._queue.put(name)
+                    self._queue.append(name)
                     queued.append(name)
             if queued and self._worker is None:
                 self._worker = threading.Thread(target=self._work, name="ui-rescan", daemon=True)
                 self._worker.start()
+            self._lock.notify_all()
         return queued
+
+    def keep_only(self, wanted: Callable[[], Iterable[str]]) -> None:
+        """Drop each queued company that isn't among wanted() (the ticked ones). It is asked
+        with the queue held, so a company ticked and queued meanwhile is never dropped by an
+        older list. The one being scanned carries on."""
+        with self._lock:
+            if not self._queue:
+                return
+            keys = {norm(name) for name in wanted()}
+            for name in [n for n in self._queue if norm(n) not in keys]:
+                self._queue.remove(name)
+                self._states.pop(norm(name), None)
+            self._lock.notify_all()
 
     def states(self) -> dict[str, str]:
         """The companies queued or scanning, by db.norm of their name."""
@@ -1326,13 +1346,17 @@ class CompanyScans:
 
     def _work(self) -> None:
         while True:
-            name = self._queue.get()
+            with self._lock:
+                self._lock.wait_for(lambda: self._queue)
             with self.slots.hold() if self.slots else _no_limit():
+                with self._lock:  # taken only now: one may be dropped while waiting for the slot
+                    if not self._queue:
+                        continue
+                    name = self._queue.popleft()
+                    self._states[norm(name)] = "running"
                 self._scan(name)
 
     def _scan(self, name: str) -> None:
-        with self._lock:
-            self._states[norm(name)] = "running"
         logged = self.usage.started("scan", companies=[name]) if self.usage else None
         result = survey.fetch_once(self._fetch, name)
         if self.usage:
@@ -1708,6 +1732,7 @@ ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_at
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 # GET: the other ways each job title is written; + "/add", "/remove" or "/draft" (POST): edit them
 VARIANTS_PATH = "/api/onboarding/variants"
+MISSIONS_PATH = "/api/onboarding/missions"  # how rating the jobs against new causes stands
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 # The apply switches the page may turn on or off for one run (/api/apply), by request key.
@@ -1957,13 +1982,14 @@ class Workspace:
         base = {
             str(k): dict(v) for k, v in (self.sources() or {}).items() if isinstance(v, Mapping)
         }
-        own = self.book.sources_map() if self.book is not None else {}
-        if not own:
-            return base
-        by_lower = {k.lower(): k for k in base}
-        for name, entry in own.items():
-            base[by_lower.get(name.lower(), name)] = dict(entry)
-        return base
+        return self.book.with_boards(base) if self.book is not None else base
+
+    def read_posting(self, row: dict) -> str:
+        """A stored job's posting text read again from its board, else its own page; "" when
+        neither gives enough to be the posting rather than a stub or an error page."""
+        entry = posting.lookup(self.effective_sources(), row.get("company") or "")
+        text = posting.read(row, entry, form=False).text.strip()
+        return text if len(text) >= apply.MIN_POSTING else ""
 
     def prerender(self, ids: list[int]) -> None:
         """Render the PDF of each .docx in these jobs' packets now, so the review's first open
@@ -2087,6 +2113,9 @@ class App:
     _drafting: set = field(default_factory=set, init=False)
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
+    # folder -> its latest mission re-rating: {"state": running|done|failed, "rated": jobs given
+    # a new score}
+    _rerating: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
 
@@ -2125,6 +2154,38 @@ def serve(app: App, port: int = DEFAULT_PORT) -> UIServer:
     return UIServer((app.bind_host, port), app)
 
 
+class _ClientGone(ConnectionError):
+    """The browser went away while its request was read or answered. A type of its own, so an
+    error from the server's own work (a file, a board, an AI provider) is never taken for it."""
+
+
+class _ClientFile:
+    """The browser's end of a request, to read from or write to: every OSError there becomes
+    _ClientGone, since which one a dropped connection raises differs between systems."""
+
+    def __init__(self, file):
+        self._file = file
+
+    def __getattr__(self, name: str):
+        return getattr(self._file, name)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._try(self._file.read, size)
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._try(self._file.readline, size)
+
+    def write(self, data: bytes) -> int:
+        return self._try(self._file.write, data)
+
+    @staticmethod
+    def _try(act: Callable, arg):
+        try:
+            return act(arg)
+        except OSError as e:
+            raise _ClientGone(str(e)) from e
+
+
 class Handler(BaseHTTPRequestHandler):
     server: UIServer
     server_version = "job-pipeline-ui"
@@ -2151,6 +2212,16 @@ class Handler(BaseHTTPRequestHandler):
             return tuple(f"https://{o}" for o in self._origins())
         return tuple(f"http://{o}" for o in self._origins())
 
+    def setup(self) -> None:
+        super().setup()
+        self.rfile, self.wfile = _ClientFile(self.rfile), _ClientFile(self.wfile)
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except _ClientGone:  # closed the tab or moved on: nobody to answer, nothing to log
+            self.close_connection = True
+
     def do_GET(self) -> None:  # noqa: N802 - the base class's naming
         self._handle(self._get)
 
@@ -2159,6 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, route: Callable[[str], None]) -> None:
         self._unread = _declared_size(self.headers.get("Content-Length"))
+        self._answering = False  # whether any of the answer has been sent
         try:
             self._route(route)
         finally:
@@ -2185,9 +2257,13 @@ class Handler(BaseHTTPRequestHandler):
         self._unread = 0
 
     def _read(self, size: int) -> bytes:
-        """The next size bytes of the request body."""
+        """The next size bytes of the request body. A connection that ends in order before them
+        reads as a short body, not an error: what came is part of a file or an action, so the
+        request ends there, as for any client that goes away, and nothing is saved."""
         data = self.rfile.read(size)
         self._unread = max(0, self._unread - len(data))
+        if len(data) < size:
+            raise _ClientGone(f"the body ended after {len(data)} of {size} bytes")
         return data
 
     def _route(self, route: Callable[[str], None]) -> None:
@@ -2213,31 +2289,59 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.FORBIDDEN, "forbidden") from None
             route(path)
         except _Refused as e:
-            self._json({"error": redact.paths(str(e))}, e.status)
+            self._answer_error({"error": redact.paths(str(e))}, e.status)
         except AISetupRequired as e:  # every web AI action: 409 {"error", "code"}, nothing asked
-            self._json({**e.body(), "error": redact.paths(str(e))}, HTTPStatus(e.status))
+            self._answer_error({**e.body(), "error": redact.paths(str(e))}, HTTPStatus(e.status))
         except app_users.TryLater as e:  # too many tries, or every hashing slot taken
             self._retry_after = e.seconds
             busy = isinstance(e, app_users.ServerBusy)
             status = HTTPStatus.SERVICE_UNAVAILABLE if busy else HTTPStatus.TOO_MANY_REQUESTS
-            self._json({"error": redact.paths(str(e))}, status)
+            self._answer_error({"error": redact.paths(str(e))}, status)
         except app_users.SignInError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.AccountError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.FORBIDDEN)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.FORBIDDEN)
         except NoDatabase:  # a new account: it has no jobs to read yet
-            self._json({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
+            self._answer_error({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
         except survey.SurveyError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.CredentialError as e:
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
-        except OSError:  # its text names the file, and so the server's folders
-            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
-            self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
+        except _ClientGone:
+            raise  # no answer can reach it: handle() ends the request
+        except OSError as e:  # its text names the file, and so the server's folders
+            self._log_failure(e)
+            self._answer_error({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except (DBError, PrefsError, survey.OnboardingError) as e:
             # its text may name a file: the page gets the name alone, the log the whole error
-            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
-            self._json({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self._log_failure(e)
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception as e:  # noqa: BLE001 - a bug: the page still gets an answer
+            self._log_failure(e)
+            self._answer_error({"error": SERVER_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _log_failure(self, error: Exception) -> None:
+        """Log the whole error a request failed with, but no AI key it may quote, nor the
+        request's query, which may hold a sign-in's one-time code."""
+        logging.getLogger(__name__).error(
+            "%s %s failed\n%s",
+            self.command,
+            redact.saved(self.path.split("?", 1)[0]),
+            redact.saved("".join(traceback.format_exception(error))),
+        )
+
+    def flush_headers(self) -> None:
+        self._answering = True
+        super().flush_headers()
+
+    def _answer_error(self, data, status: HTTPStatus) -> None:
+        """Answer a request that failed. Once an answer has begun to go out nothing can follow
+        it, so the connection only ends; headers still held back are dropped for this answer's."""
+        if self._answering:
+            self.close_connection = True
+            return
+        self._headers_buffer = []
+        self._json(data, status)
 
     # --- the server's own sign-in (App.users) ---
 
@@ -2504,7 +2608,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/onboarding":
             # with what a finished survey's sync would keep, so a reload still shows it
             view = self._ws().sync_profile(self._onboarding().view(), dry_run=True)
-            self._json(view | self._variants(self._onboarding()))
+            store = self._onboarding()
+            self._json(view | self._variants(store) | self._mission_rating(store))
+        elif path == MISSIONS_PATH:
+            self._json(self._mission_rating(self._onboarding()))
         elif path == VARIANTS_PATH:
             self._json(self._variants(self._onboarding()))
         elif path == "/api/onboarding/companies":
@@ -2667,7 +2774,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._open(body))
         elif path == "/api/runs/answer":
             self._json({"run": self._answer(body)})
-        elif path in PACKET_POSTS and (path != "/api/review/revise" or "job_id" in body):
+        elif path in PACKET_POSTS and (
+            path != "/api/review/revise" or (isinstance(body, dict) and "job_id" in body)
+        ):
             self._packets(path, body)
         elif path == "/api/review/revise":
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
@@ -2691,6 +2800,7 @@ class Handler(BaseHTTPRequestHandler):
             elif step_id == "causes":
                 self._rerate_missions()
             elif step_id == "companies":
+                self._drop_unticked_scans()
                 self._classify_typed_in(
                     [
                         c["name"]
@@ -2699,7 +2809,11 @@ class Handler(BaseHTTPRequestHandler):
                     ]
                 )
             view = self._ws().sync_profile(view)
-            self._json(view | self._variants(self._onboarding()) if step_id == "titles" else view)
+            if step_id == "titles":
+                view |= self._variants(self._onboarding())
+            elif step_id == "causes":
+                view |= self._mission_rating(self._onboarding())
+            self._json(view)
         elif path in (f"{VARIANTS_PATH}/add", f"{VARIANTS_PATH}/remove", f"{VARIANTS_PATH}/draft"):
             self._json(self._edit_variants(path.removeprefix(f"{VARIANTS_PATH}/"), body))
         elif path == "/api/onboarding/skip":
@@ -2803,7 +2917,10 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         folder = ws.account_folder()
         if path in INTERVIEW_PREP_POSTS:
-            status, body = handler(folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key)
+            status, body = handler(
+                folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
+                read_posting=ws.read_posting,
+            )  # fmt: skip
         else:
             status, body = handler(folder, payload)
         self._json(body, status)
@@ -2812,7 +2929,8 @@ class Handler(BaseHTTPRequestHandler):
         """A packet request, answered by its packet_api handler over the signed-in account's
         own folder. Generating and revising get the account's own AI and whether it has any,
         so one without gets the set-up prompt and the server's AI account is never asked; an
-        approval is recorded under the signed-in account's name, whatever the page sent. The
+        approval is recorded under the signed-in account's name, whatever the page sent. Both
+        are refused (409) while a run is queued for or working on the job's packet. The
         archive is refused (403) until the packet is approved."""
         handler = packet_api.ENDPOINTS.get((self.command, path))
         if handler is None:
@@ -2822,15 +2940,19 @@ class Handler(BaseHTTPRequestHandler):
         exporters = getattr(ws.previews, "exporters", None)
         if not isinstance(payload, dict):
             payload = {}
+
+        def working(job_id: int) -> bool:
+            return job_id in ws.runs.active_ids()
+
         if path in PACKET_AI_POSTS:
             status, body = handler(
                 folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
-                exporters=exporters,
+                exporters=exporters, working=working,
             )  # fmt: skip
         elif path == "/api/review/approve":
             who = accounts.identity(self._user() or {}) if self._user() else ""
             status, body = handler(
-                folder, {**payload, "approved_by": who}, exporters=exporters
+                folder, {**payload, "approved_by": who}, exporters=exporters, working=working
             )  # fmt: skip
         elif path == "/api/review/packet.zip":
             self._send_archive(folder, payload, exporters)
@@ -3269,9 +3391,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._commute(store)
 
     def _commute(self, store: survey.Onboarding) -> dict:
-        """Where the commute tiers around the saved home stand: none (no home yet), drafting,
-        ready (with each tier's size), failed (with why), idle (not drafted for this home) or
-        unavailable (this account can't use the AI that drafts them)."""
+        """Where the commute tiers around the saved home stand: none (no home yet), drafting
+        (with the sizes of the tiers used until it ends, if any), ready (with each tier's size,
+        and why when drafting them again failed), failed (with why and no tiers),
+        idle (not drafted for this home) or unavailable (this account can't use the AI that
+        drafts them)."""
         place = survey.home(store.answers())
         shown = {"state": "none", "home": place, "sizes": {}, "error": ""}
         if not place:
@@ -3280,11 +3404,13 @@ class Handler(BaseHTTPRequestHandler):
             drafting = (str(store.folder), place) in self.app._drafting
         saved = store.commute() or {}
         tiers = saved.get("tiers")
+        kept = saved.get("home") == place and isinstance(tiers, dict) and tiers
+        if kept:
+            shown["sizes"] = {str(n): len(ps) for n, ps in tiers.items() if isinstance(ps, list)}
         if drafting:
             return shown | {"state": "drafting"}
-        if saved.get("home") == place and isinstance(tiers, dict) and tiers:
-            sizes = {str(n): len(ps) for n, ps in tiers.items() if isinstance(ps, list)}
-            return shown | {"state": "ready", "sizes": sizes}
+        if kept:
+            return shown | {"state": "ready", "error": str(saved.get("error") or "")}
         if saved.get("home") == place and saved.get("error"):
             return shown | {"state": "failed", "error": str(saved["error"])}
         if reason := self._no_ai("Drafting commute tiers"):
@@ -3296,7 +3422,7 @@ class Handler(BaseHTTPRequestHandler):
     def _draft_commute(self, store: survey.Onboarding, again: bool = False) -> None:
         """Draft commute tiers around the basics' home in the background, unless they are
         being drafted for that home already, or (unless again) drafted for it already. The jobs
-        table ranks by them."""
+        table ranks by them. A draft that ends once the home has changed is discarded."""
         ws = self._ws()
         draft = self.app.draft_commute if ws.may_use_ai() else None
         answers = store.answers()
@@ -3312,45 +3438,65 @@ class Handler(BaseHTTPRequestHandler):
             self.app._drafting.add(key)
         query = survey.home(answers, with_zip=True)
 
+        def finish(tiers: dict | None = None, error: str = "") -> dict:
+            # Together, so a home changed back now is seen here or starts a draft of its own.
+            with self.app._drafting_lock:
+                try:
+                    return store.save_commute(place, tiers, error, current_only=True)
+                finally:
+                    self.app._drafting.discard(key)
+
         def work() -> None:
             try:
-                view = store.save_commute(place, tiers=draft(query, ws.own_ai()))
+                view = finish(tiers=draft(query, ws.own_ai()))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
                 logging.getLogger(__name__).exception("couldn't draft commute tiers")
-                store.save_commute(place, error=redact.paths(str(e)) or type(e).__name__)
+                finish(error=redact.paths(str(e)) or type(e).__name__)
             else:
                 ws.sync_profile(view)  # a finished survey's prefs get the tiers too
-            finally:
-                with self.app._drafting_lock:
-                    self.app._drafting.discard(key)
 
         self.app.background(work)
 
-    def _draft_variants(self, store: survey.Onboarding) -> None:
+    def _draft_variants(self, store: survey.Onboarding, skip: Iterable[str] = ()) -> None:
         """Draft the other ways each answered job title is written, in the background, once
         per title (a title drafted with none is kept as [] and not asked again). Without AI,
         or if the draft fails, the scan matches the titles alone; the next titles save tries
-        again."""
+        again. One run at a time per account: titles saved while it works are drafted next, by
+        the same run, which asks for each title at most once. skip: titles to leave out."""
         ws = self._ws()
         draft = self.app.draft_variants if ws.may_use_ai() else None
-        drafted = {t.lower() for t in store.title_variants()}
-        missing = [t for t in survey.titles_answered(store.answers()) if t.lower() not in drafted]
-        if draft is None or not missing:
+        if draft is None:
             return
         key = (str(store.folder), "title variants")
+        tried = {t.lower() for t in skip}
+
+        def missing() -> list[str]:
+            done = tried | {t.lower() for t in store.title_variants()}
+            return [t for t in survey.titles_answered(store.answers()) if t.lower() not in done]
+
         with self.app._drafting_lock:
-            if key in self.app._drafting:
-                return
+            if key in self.app._drafting or not missing():
+                return  # a run looks at the titles again before it ends
             self.app._drafting.add(key)
 
         def work() -> None:
+            log = logging.getLogger(__name__)
             try:
-                found = draft(missing, ws.own_ai())
-                new = {t: list(found.get(t) or []) for t in missing}
-                store.save_title_variants(new, new_only=True)
-            except Exception:  # noqa: BLE001 - the titles still match by their own words
-                logging.getLogger(__name__).exception("couldn't draft job title variants")
-            finally:
+                while True:
+                    with self.app._drafting_lock:  # so a save now is seen here or starts a run
+                        titles = missing()
+                        if not titles:
+                            self.app._drafting.discard(key)
+                            return
+                    tried.update(t.lower() for t in titles)
+                    try:
+                        found = draft(titles, ws.own_ai())
+                        new = {t: list(found.get(t) or []) for t in titles}
+                        store.save_title_variants(new, new_only=True)
+                    except Exception:  # noqa: BLE001 - the titles still match by their own words
+                        log.exception("couldn't draft job title variants")
+            except Exception:  # noqa: BLE001 - the answers can't be read
+                log.exception("couldn't look for job titles to draft variants of")
                 with self.app._drafting_lock:
                     self.app._drafting.discard(key)
 
@@ -3370,6 +3516,7 @@ class Handler(BaseHTTPRequestHandler):
             if key in self.app._drafting:
                 return  # it looks at the causes again before it ends
             self.app._drafting.add(key)
+            self.app._rerating[key[0]] = {"state": "running", "rated": 0}
 
         def causes() -> str:
             return survey.prefs_for_answers(ws.prefs(), store.answers(), store.commute()).mission
@@ -3382,26 +3529,40 @@ class Handler(BaseHTTPRequestHandler):
 
         def work() -> None:
             done: str | None = None
+            state, rated = "failed", 0
+
+            def ended() -> None:  # with _drafting_lock held
+                self.app._drafting.discard(key)
+                self.app._rerating[key[0]] = {"state": state, "rated": rated}
+
             try:
                 own_ai = ws.own_ai()
                 while True:
                     with self.app._drafting_lock:  # so a save now is seen here or starts a run
                         now = causes()
                         if now == done:
-                            self.app._drafting.discard(key)
+                            state = "done"
+                            ended()
                             return
-                    mission.rerate(
+                    rated += mission.rerate(
                         open_db, now, lambda jobs, c: rate(jobs, c, own_ai), ws.applications
-                    )
+                    ).rated
                     done = now
             except NoDatabase:
-                pass  # no jobs yet
+                state = "done"  # no jobs yet
             except Exception:  # noqa: BLE001 - the old scores stay until the next save or scan
                 logging.getLogger(__name__).exception("couldn't rate the jobs' mission fit again")
             with self.app._drafting_lock:
-                self.app._drafting.discard(key)
+                ended()
 
         self.app.background(work)
+
+    def _mission_rating(self, store: survey.Onboarding) -> dict:
+        """How rating the stored jobs against the causes stands (_rerate_missions): idle,
+        running, done or failed, and how many jobs it gave a new score once it ended."""
+        with self.app._drafting_lock:
+            rating = self.app._rerating.get(str(store.folder)) or {"state": "idle", "rated": 0}
+        return {"mission_rating": rating}
 
     def _variants(self, store: survey.Onboarding) -> dict:
         """The other ways each job title is written, and whether an AI is drafting some now."""
@@ -3425,7 +3586,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._variants(store)
 
     def _redraft_variants(self, store: survey.Onboarding, title: object) -> None:
-        title = survey.answered_title(store.answers(), title)
+        answers = store.answers()
+        title = survey.answered_title(answers, title)
         self._need_ai("Drafting other ways to write a job title")
         if self.app.draft_variants is None:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "this server can't draft them")
@@ -3447,6 +3609,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             with self.app._drafting_lock:
                 self.app._drafting.discard(key)
+            # titles saved meanwhile found this running, so they are drafted now
+            self._draft_variants(store, skip=survey.titles_answered(answers))
 
     def _classify_typed_in(self, names: list[str]) -> None:
         """Give the companies the person typed in (the ones in names that are still custom
@@ -3566,6 +3730,13 @@ class Handler(BaseHTTPRequestHandler):
             return out
 
         self._onboarding().update_companies(edit)
+        self._drop_unticked_scans()
+
+    def _drop_unticked_scans(self) -> None:
+        """Drop the queued rescans of companies just removed from the list or unticked."""
+        scans = self._ws().company_scans
+        if scans is not None:
+            scans.keep_only(self._onboarding().selected_companies)
 
     def _add_company(self, body) -> dict:
         """Add a company by name or career URL (mapping ATS boards via boards.py), ticked by
@@ -3624,6 +3795,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "selected": true or false}')
         listed = self._listed(name)
         toggled = self._ws().book.toggle(str(listed["name"]), selected)
+        self._drop_unticked_scans()
         return self._companies() | {"company": toggled}
 
     def _company_notes(self, body) -> dict:
@@ -3824,20 +3996,24 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _review(self, rest: str) -> None:
-        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text and
-        PDF name, whether this server makes PDFs, the checks notes.md lists, its files);
+        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text,
+        PDF name and, for a PDF, the version of its file, whether this server makes PDFs,
+        the checks notes.md lists, its files);
         REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one zip, to submit (REVIEW_PDF_ZIP: with
-        each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF;
-        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download;
+        each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF
+        and say which version of the file it shows;
+        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download, as
+        the document is now or, with ?version=, of that version only (404 once it's gone);
         REVIEW_PATH<job id>/IMAGE<piece>/<name>: an image in that piece (_review_image)."""
         job_id, _, what = rest.partition("/")
         piece_pdf = what.removeprefix(RENDER) if what.startswith(RENDER) else ""
         piece_pdf = piece_pdf or (what.removesuffix(".pdf") if what.endswith(".pdf") else "")
         known = what in ("", REVIEW_ZIP, REVIEW_PDF_ZIP) or piece_pdf in PIECE_LABELS
         known = known or what.startswith(IMAGE)
-        if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
+        number = _path_id(job_id)
+        if number is None or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
-        row, folder = self._packet(int(job_id))
+        row, folder = self._packet(number)
         if what.startswith(IMAGE):
             self._review_image(folder, what.removeprefix(IMAGE))
             return
@@ -3867,16 +4043,22 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.NOT_FOUND, "this packet has no such document")
             if not piece["pdf"]:
                 raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
-            pdf = self._pdf(folder, piece)
             if what.startswith(RENDER):
-                self._json({"pdf": piece["pdf"]})
+                version = self._pdf(folder, piece).stem  # the version rendered, not the latest
+                self._json({"pdf": piece["pdf"], "version": version})
                 return
+            asked = parse_qs(self.path.partition("?")[2]).get("version", [""])[-1]
+            pdf = previews.cached(asked) if asked else self._pdf(folder, piece)
+            if pdf is None:
+                raise _Refused(HTTPStatus.NOT_FOUND, "this version of the document is gone")
             with pdf.open("rb") as body:
                 self._send_file(
                     body, "application/pdf",
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
+        for piece in pieces:
+            piece["version"] = previews.version(folder / piece["file"]) if piece["pdf"] else ""
         url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
@@ -3975,7 +4157,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._need_agent("Revising your documents", setup_required=True)
         _, folder = self._packet(job_id)
-        if not (folder / apply.piece_file(folder, piece)).is_file():
+        if not apply.plain_file(folder / apply.piece_file(folder, piece)):
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"
             )
@@ -4019,7 +4201,7 @@ class Handler(BaseHTTPRequestHandler):
         self._need_agent("Adding to your documents", setup_required=True)
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
-        if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
+        if piece != "answers" and apply.plain_file(folder / apply.piece_file(folder, piece)):
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
             )
@@ -4183,9 +4365,10 @@ class Handler(BaseHTTPRequestHandler):
     def _download(self, rest: str) -> None:
         """GET PACKET_PATH<job id>/<file name>: one of packet_files, as an attachment."""
         job_id, _, name = rest.partition("/")
-        if not job_id.isdigit() or not _is_id(int(job_id)):
+        number = _path_id(job_id)
+        if number is None:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
-        _, folder = self._packet(int(job_id))
+        _, folder = self._packet(number)
         name = unquote(name)
         if name not in packet_files(folder):  # a listed name is a plain file in the folder
             raise _Refused(HTTPStatus.NOT_FOUND, "no such file in the packet")
@@ -4578,8 +4761,18 @@ def _texts(body) -> Callable[[str], str]:
     return text
 
 
+MAX_ID = 2**63 - 1  # the largest id SQLite can hold
+
+
 def _is_id(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= MAX_ID
+
+
+def _path_id(text: str) -> int | None:
+    """The id a path names, or None for text that can't be one."""
+    if not (text.isascii() and text.isdigit()) or len(text) > len(str(MAX_ID)):
+        return None
+    return int(text) if _is_id(int(text)) else None
 
 
 def _job_ids(body) -> list[int]:

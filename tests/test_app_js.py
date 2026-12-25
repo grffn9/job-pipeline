@@ -633,19 +633,36 @@ def test_the_review_says_while_the_ai_revises_a_piece():
 # --- the review's PDFs, where the server can make them ---
 
 
+def pdf_review(**versions):
+    """#12's review with a PDF of each document, at the version of its file given ("" for one
+    the server couldn't read)."""
+    versions = {"resume": "r1", "letter": "l1"} | versions
+    pieces = [
+        p | {"pdf": p["file"].replace(".docx", ".pdf"), "version": versions.get(p["piece"], "")}
+        for p in REVIEW["pieces"]
+    ]
+    return REVIEW | {"pdf": True, "pieces": pieces}
+
+
 def pdf_views():
     out = review_views()
-    pieces = [p | {"pdf": p["file"].replace(".docx", ".pdf")} for p in REVIEW["pieces"]]
-    out["/api/review/12"] = REVIEW | {"pdf": True, "pieces": pieces}
-    out["/api/review/12/pdf/resume"] = {"pdf": "12_Acme_Resume.pdf"}
-    out["/api/review/12/pdf/letter"] = {"pdf": "12_Acme_Cover_Letter.pdf"}
+    out["/api/review/12"] = pdf_review()
+    out["/api/review/12/pdf/resume"] = {"pdf": "12_Acme_Resume.pdf", "version": "r1"}
+    out["/api/review/12/pdf/letter"] = {"pdf": "12_Acme_Cover_Letter.pdf", "version": "l1"}
     return out
+
+
+# LibreOffice's PDFs ask the viewer to open its sidebar, which in Firefox covers the page: the
+# frame asks Firefox (pagemode) and Chrome (navpanes) for the page alone.
+PAGE_ONLY = "#pagemode=none&navpanes=0"
+RESUME_FRAME = "/api/review/12/resume.pdf?version=r1" + PAGE_ONLY
+LETTER_FRAME = "/api/review/12/letter.pdf?version=l1" + PAGE_ONLY
 
 
 def test_the_review_shows_each_document_as_its_rendered_pdf():
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
     assert "/api/review/12/pdf/resume" in [c["path"] for c in shown["calls"]]
-    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["frames"] == [RESUME_FRAME]
     assert "Jane Doe" not in shown["text"]  # the pages, not the text
     assert "/api/review/12/resume.pdf" in shown["links"]  # Download 12_Acme_Resume.pdf
     assert "Download 12_Acme_Resume.pdf" in shown["text"]
@@ -657,9 +674,111 @@ def test_the_review_renders_every_documents_pdf_as_it_opens():
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
     assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
-    assert shown["frames"] == ["/api/review/12/letter.pdf"]
+    assert shown["frames"] == [LETTER_FRAME]
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
     assert len(renders) == 2  # picking the tab asks for nothing more
+
+
+def test_the_pdf_shown_is_not_loaded_again_when_another_documents_pdf_is_ready():
+    letter = "/api/review/12/pdf/letter"
+    shown = run_page(
+        pdf_views(),
+        held=[letter],  # the resume shows first, the letter's PDF comes after
+        actions=[{"click": "review", "id": 12}, {"release": letter, "n": 1}],
+    )
+    assert shown["withPdfs"]["disabled"] is False  # drawn again: every PDF is ready
+    assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"] == [RESUME_FRAME]
+
+
+def test_the_pdf_shown_is_not_loaded_again_on_approving_or_unticking_the_pdfs():
+    out = pdf_views()
+    out["/api/review/preview?job_id=12"] = [packet_preview(False), packet_preview(True)]
+    shown = run_page(
+        out, actions=[{"click": "review", "id": 12}, "approve", {"uncheck": "review-with-pdfs"}]
+    )
+    assert shown["reviewZip"]["href"] == "/api/review/12/packet.zip"
+    assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"].count(RESUME_FRAME) == 1
+
+
+def test_changing_tab_shows_that_documents_pdf_and_coming_back_the_first():
+    opened = {"click": "review", "id": 12}
+    shown = run_page(pdf_views(), actions=[opened, {"tab": "letter"}])
+    assert shown["frames"] == [LETTER_FRAME]
+    shown = run_page(pdf_views(), actions=[opened, {"tab": "letter"}, {"tab": "resume"}])
+    assert shown["frames"] == [RESUME_FRAME]
+
+
+NEW_RESUME_FRAME = RESUME_FRAME.replace("r1", "r2")
+RENDER_RESUME = "/api/review/12/pdf/resume"
+
+
+def test_a_review_reloaded_after_an_undo_loads_the_documents_new_pdf():
+    out = pdf_views()
+    before = pdf_review(resume="r2")
+    before["pieces"][0]["undo"] = True
+    out["/api/review/12"] = [before, pdf_review()]
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r2", "r1")]
+    out["/api/review/undo"] = {"undone": "resume", "flags": []}
+    shown = run_page(out, actions=[{"click": "review", "id": 12}, "undo"], confirm=True)
+    assert shown["frames"] == [RESUME_FRAME]
+    assert shown["frameLoads"] == [NEW_RESUME_FRAME, RESUME_FRAME]
+
+
+def revised_pdf_views(**versions):
+    """#12's review, its files at these versions once a change request has ended."""
+    out = pdf_views()
+    done = run(2, [12], "done", what="revise", results={"12": {"state": "revised"}})
+    out["/api/runs"] = [{"runs": []}, {"runs": [done]}]
+    out["/api/review/12"] = [pdf_review(), pdf_review(**versions)]
+    return out
+
+
+REVISED = [{"click": "review", "id": 12}, {"revise": "Shorter"}]
+
+
+def test_a_change_to_another_document_keeps_the_pdf_being_read():
+    shown = run_page(revised_pdf_views(letter="l2"), actions=REVISED)
+    assert "Made your change: the preview shows it" in shown["text"]
+    assert shown["frames"] == shown["frameLoads"] == [RESUME_FRAME]
+    renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert renders.count(RENDER_RESUME) == 1
+    assert renders.count("/api/review/12/pdf/letter") == 2  # the changed one is made again
+
+
+def test_a_change_to_the_document_being_read_shows_its_new_pdf():
+    out = revised_pdf_views(resume="r2")
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r1", "r2")]
+    shown = run_page(out, actions=REVISED)
+    assert shown["frames"] == [NEW_RESUME_FRAME]
+    assert shown["frameLoads"] == [RESUME_FRAME, NEW_RESUME_FRAME]
+
+
+def test_a_pdf_made_from_a_newer_file_than_the_review_read_is_known_by_its_own_version():
+    """The file changed after the review's answer and before its PDF was made, then was put
+    back: the PDF shown is the changed one's, so the reload must not keep it."""
+    out = revised_pdf_views()
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r2", "r1")]
+    shown = run_page(out, actions=REVISED)
+    assert shown["frameLoads"] == [NEW_RESUME_FRAME, RESUME_FRAME]
+
+
+def test_a_document_whose_version_is_unknown_loads_again():
+    out = revised_pdf_views(resume="")
+    shown = run_page(out, actions=REVISED)
+    assert shown["frameLoads"] == [RESUME_FRAME, RESUME_FRAME]
+
+
+def test_a_rebuild_that_ends_while_its_review_is_open_shows_the_new_pdf():
+    out = pdf_views()
+    going = run(2, [12], "running", job=12)
+    done = run(2, [12], "done", results={"12": {"state": "built", "message": ""}})
+    out["/api/runs"] = [{"runs": [going]}, {"runs": [done]}]
+    out["/api/review/12"] = [pdf_review(), pdf_review(resume="r2")]
+    out[RENDER_RESUME] = [{"pdf": "12_Acme_Resume.pdf", "version": v} for v in ("r1", "r2")]
+    shown = run_page(out, actions=[{"click": "review", "id": 12}, "poll"])
+    assert shown["frameLoads"] == [RESUME_FRAME, NEW_RESUME_FRAME]
 
 
 def test_download_for_submission_includes_the_pdfs_unless_unticked():
@@ -693,7 +812,7 @@ def test_a_pdf_that_failed_unticks_include_pdfs_and_the_review_says_why():
         failing={"/api/review/12/pdf/letter": "Couldn't make the PDF: Word crashed"},
         actions=[{"click": "review", "id": 12}],  # the resume, which rendered, is showing
     )
-    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["frames"] == [RESUME_FRAME]
     assert shown["withPdfs"] == {"shown": True, "checked": False, "disabled": True}
     assert "/api/review/12/packet.zip" in shown["links"]
     assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
@@ -806,7 +925,7 @@ def test_a_page_break_starts_a_new_sheet():
 
 def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
     shown = run_page(page_views(pdf=True), actions=[{"click": "review", "id": 12}])
-    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["frames"] == [RESUME_FRAME]
     assert shown["sheets"] == []
     failed = run_page(
         page_views(pdf=True),
@@ -2855,6 +2974,16 @@ def test_removing_a_job_you_started_on_says_its_record_goes_too():
     assert "You've marked it applied" in asked
 
 
+def test_removing_a_new_job_with_interviews_says_its_record_goes_too():
+    shown = run_page(
+        remove_views([job(12, started=True)], []),
+        actions=[{"click": "remove-job", "id": 12}],
+        confirm=True,
+    )
+    (asked,) = shown["confirms"]
+    assert "You've started on it" in asked and "marked it new" not in asked
+
+
 def test_a_failed_removal_shows_why_and_keeps_the_row():
     out = views([job(12)])
     shown = run_page(
@@ -3477,6 +3606,18 @@ def test_claude_signed_in_reloads_the_cards_and_says_so():
     shown = run_page(page, locked=True, actions=actions)
     assert shown["toast"] == "Connected your Claude plan"
     assert {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}["claude"] == ["Disconnect"]
+
+
+def test_a_claude_sign_in_that_timed_out_says_so():
+    ended = TERMINAL | {"state": "failed", "error": "The Claude sign-in timed out: start it again"}
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": TERMINAL,
+                                       "/api/ai-key/claude/type": ended}  # fmt: skip
+    actions = [{"aiButton": "claude", "text": "Sign in to Claude"},
+               {"aiKey": "claude", "text": "the-code"}]  # fmt: skip
+    shown = run_page(page, locked=True, actions=actions)
+    assert "The Claude sign-in timed out: start it again" in shown["text"]
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Sign in to Claude"]
 
 
 def test_a_server_that_cant_sign_in_to_claude_says_why():
@@ -4228,3 +4369,455 @@ def test_unanswered_questions_from_another_job_do_not_show_after_the_reload():
     )
     assert "Why Acme?" not in shown["packetBuild"]["error"]
     assert shown["packetBuild"]["questions"] == []
+
+
+# --- answers that come late: one that began before a newer change or question isn't shown ---
+
+
+def release(path: str, n: int) -> dict:
+    return {"release": path, "n": n}
+
+
+def test_a_jobs_answer_from_before_a_removal_does_not_bring_the_row_back():
+    page = remove_views([job(12), job(14)], [job(14)])
+    both, left = jobs_view([job(12), job(14)]), jobs_view([job(14)])
+    page["/api/jobs"] = [both, both, left]
+    steps = [
+        release("/api/jobs", 1),
+        {"press": "refresh"},
+        {"click": "remove-job", "id": 12},
+        release("/api/jobs", 2),
+    ]
+    shown = run_page(page, held=["/api/jobs"], confirm=True, actions=steps)
+    assert shown["rows"] == [14]
+    assert requested(shown, "/api/jobs") == 3  # asked again, for what else the refresh would show
+    page["/api/jobs"] = [both, both, jobs_view([job(14), job(15)])]
+    steps.append(release("/api/jobs", 3))
+    shown = run_page(page, held=["/api/jobs"], confirm=True, actions=steps)
+    assert shown["rows"] == [14, 15]
+    assert requested(shown, "/api/jobs") == 3
+
+
+def test_an_older_jobs_answer_does_not_replace_a_newer_one():
+    page = views([])
+    page["/api/jobs"] = [jobs_view([job(1)]), jobs_view([job(1)]), jobs_view([job(1), job(2)])]
+    shown = run_page(
+        page,
+        held=["/api/jobs"],
+        actions=[
+            release("/api/jobs", 1),
+            {"press": "refresh"},
+            {"press": "refresh"},
+            release("/api/jobs", 3),
+            release("/api/jobs", 2),
+        ],
+    )
+    assert shown["rows"] == [1, 2]
+    assert requested(shown, "/api/jobs") == 3
+
+
+def test_a_change_answered_after_a_later_one_asks_for_the_jobs_again():
+    page = views([])
+    page["/api/jobs"] = [jobs_view([job(1), job(2), job(3)]), jobs_view([job(3)])]
+    # the server removed 1 before 2, but its answer to the first comes last and still lists 2
+    page["/api/jobs/remove"] = [{"jobs": [job(2), job(3)]}, {"jobs": [job(3)]}]
+    shown = run_page(
+        page,
+        held=["/api/jobs/remove"],
+        confirm=True,
+        actions=[
+            {"click": "remove-job", "id": 1},
+            {"click": "remove-job", "id": 2},
+            release("/api/jobs/remove", 2),
+            release("/api/jobs/remove", 1),
+        ],
+    )
+    assert shown["rows"] == [3]
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_a_jobs_answer_does_not_undo_a_move_still_being_saved():
+    page = views(four_jobs())
+    placed = [job(i, position=p) for i, p in ((1, 2), (2, 3), (3, 4), (4, 1))]
+    page["/api/jobs"] = [jobs_view(four_jobs()), jobs_view(four_jobs()), jobs_view(placed)]
+    steps = [
+        {"dragRow": 4, "onto": 1, "half": "top"},
+        {"press": "refresh"},  # answered before the move is saved
+    ]
+    shown = run_page(page, held=["/api/order"], actions=steps)
+    assert shown["rows"] == [4, 1, 2, 3]
+    shown = run_page(page, held=["/api/order"], actions=[*steps, release("/api/order", 1)])
+    assert shown["rows"] == [4, 1, 2, 3]
+    # the refresh began before the move was saved and is answered after
+    page["/api/jobs"] = [jobs_view(four_jobs()), jobs_view(four_jobs()), jobs_view(placed)]
+    shown = run_page(
+        page,
+        held=["/api/jobs"],
+        actions=[
+            release("/api/jobs", 1),
+            {"press": "refresh"},
+            steps[0],
+            release("/api/jobs", 2),
+            release("/api/jobs", 3),
+        ],
+    )
+    assert shown["rows"] == [4, 1, 2, 3]
+
+
+def test_a_companies_answer_from_before_a_change_does_not_undo_it():
+    before = {"companies": [firm("Acme")], "can_rescan": True}
+    after = {"companies": [firm("Acme", "unchecked")], "can_rescan": True}
+    page = company_views([firm("Acme")], select=after)
+    page["/api/companies"] = [before, before, after]
+    shown = run_page(
+        page,
+        held=["/api/companies"],
+        actions=[
+            release("/api/companies", 1),
+            {"press": "companies-refresh"},
+            {"company": "Acme", "do": "uncheck"},
+            release("/api/companies", 2),
+        ],
+    )
+    assert "1 company · 0 checked" in shown["text"]
+    assert requested(shown, "/api/companies") == 3
+
+
+def test_a_scan_that_ends_as_an_older_companies_answer_is_dropped_still_reloads_the_jobs():
+    busy = {"companies": [firm("Acme", "scanning")], "can_rescan": True}
+    done = {"companies": [firm("Acme")], "can_rescan": True}
+    page = company_views([firm("Acme")]) | {"/api/companies": [busy, busy, done]}
+    shown = run_page(
+        page,
+        held=["/api/companies"],
+        actions=[
+            release("/api/companies", 1),
+            {"press": "companies-refresh"},
+            {"press": "companies-refresh"},
+            release("/api/companies", 3),
+            release("/api/companies", 2),
+        ],
+    )
+    assert "Scanning…" not in shown["text"]
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_an_older_runs_answer_does_not_replace_a_newer_one_or_end_its_build():
+    building = run(1, [12], "running", job=12, step="Tailoring your resume")
+    page = views([job(12)])
+    page["/api/runs"] = [{"runs": []}, {"runs": []}, {"runs": [building]}]
+    steps = [
+        release("/api/runs", 1),
+        {"press": "refresh"},
+        {"press": "refresh"},
+        release("/api/runs", 3),
+    ]
+    before = run_page(page, held=["/api/runs"], actions=steps)
+    assert "Tailoring your resume…" in before["text"]
+    shown = run_page(page, held=["/api/runs"], actions=[*steps, release("/api/runs", 2)])
+    assert "Tailoring your resume…" in shown["text"]
+    # a build that ends reloads the jobs: this one hasn't ended
+    assert requested(shown, "/api/jobs") == requested(before, "/api/jobs")
+
+
+def test_an_older_runs_answer_does_not_bring_back_a_build_that_ended():
+    building = run(1, [12], "running", job=12, step="Tailoring your resume")
+    built = run(1, [12], "done", results={"12": {"state": "built", "message": ""}})
+    page = views([job(12)])
+    page["/api/runs"] = [{"runs": [building]}, {"runs": [building]}, {"runs": [built]}]
+    shown = run_page(
+        page,
+        held=["/api/runs"],
+        actions=[
+            release("/api/runs", 1),
+            {"press": "refresh"},
+            {"press": "refresh"},
+            release("/api/runs", 3),
+            release("/api/runs", 2),
+        ],
+    )
+    assert any("#12's packet is ready" in s for s in shown["text"])
+    assert "Tailoring your resume…" not in shown["text"]
+
+
+def interview_answers(*jobs: dict) -> dict:
+    """The Interview Prep page whose reads answer with each of jobs in turn."""
+    page = interview_views([])
+    empty = page["/api/interviews"]
+    page["/api/interviews"] = [empty | {"jobs": [j]} for j in jobs]
+    return page
+
+
+def test_an_older_interviews_answer_does_not_replace_a_newer_one():
+    old, new = interview_job(company="Older"), interview_job(company="Newer")
+    shown = open_interviews(
+        interview_answers(old, new),
+        [
+            {"press": "interviews-refresh"},
+            release("/api/interviews", 2),
+            release("/api/interviews", 1),
+        ],
+        held=["/api/interviews"],
+    )
+    assert "Newer — ML Engineer" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 2
+
+
+PREP = {"questions": [{"question": "Why Acme?"}], "advice": []}
+
+
+def test_an_interviews_answer_from_before_new_practice_questions_is_asked_again():
+    plain, prepared = interview_job(), interview_job(prep=PREP)
+    page = interview_answers(plain, plain, prepared) | {"/api/interviews/prep": {"prep": PREP}}
+    steps = [
+        release("/api/interviews", 1),
+        {"press": "interviews-refresh"},
+        {"interviewClick": "prep-generate", "id": 7},
+        release("/api/interviews", 2),
+    ]
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "Why Acme?" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 3
+    steps.append(release("/api/interviews", 3))
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "Why Acme?" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 3
+
+
+LOGGED = {"occurred_at": "2026-12-01", "outcome": "Moved on"}
+ADDED = {"scheduled_at": "2026-12-22T10:00", "round": "Screen"}
+
+
+@pytest.mark.parametrize(
+    "path, change",
+    [
+        ("stage", {"interviewStage": 7, "value": "offer"}),
+        ("upcoming", {"interviewForm": "new-upcoming", "id": 7, "values": ADDED}),
+        ("prior", {"interviewForm": "log-prior", "id": 7, "values": LOGGED}),
+    ],
+)
+def test_an_interviews_answer_from_before_a_change_is_not_shown(path, change):
+    page = interview_answers(
+        interview_job(), interview_job(company="Before"), interview_job(company="After")
+    )
+    page[f"/api/interviews/{path}"] = {"stage": "offer", "interview": {"id": 4}}
+    steps = [
+        release("/api/interviews", 1),
+        {"press": "interviews-refresh"},
+        change,
+        release("/api/interviews", 2),
+    ]
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "Before — ML Engineer" not in shown["interviews"]["cards"]["7"]
+    steps.append(release("/api/interviews", 3))
+    shown = open_interviews(page, steps, held=["/api/interviews"])
+    assert "After — ML Engineer" in shown["interviews"]["cards"]["7"]
+    assert requested(shown, "/api/interviews") == 3
+
+
+def test_only_the_latest_review_asked_for_opens_and_the_typed_request_stays():
+    shown = run_page(
+        _two_reviews(),
+        held=["/api/review/12"],
+        actions=[
+            OPEN_REVIEW,
+            {"click": "review", "id": 13},
+            {"type": "review-request", "text": "Lead with robots"},
+            release("/api/review/12", 1),
+        ],
+    )
+    assert shown["review"]["title"].startswith("#13 ")
+    assert shown["review"]["request"] == "Lead with robots"
+
+
+def test_a_review_whose_packet_preview_comes_late_does_not_replace_the_latest():
+    preview = "/api/review/preview?job_id=12"
+    shown = run_page(
+        _two_reviews(),
+        held=[preview],
+        actions=[
+            OPEN_REVIEW,
+            {"click": "review", "id": 13},
+            {"type": "review-request", "text": "Lead with robots"},
+            release(preview, 1),
+        ],
+    )
+    assert shown["review"]["title"].startswith("#13 ")
+    assert shown["review"]["request"] == "Lead with robots"
+
+
+def test_a_late_failure_to_open_an_earlier_review_says_nothing_over_the_latest():
+    shown = run_page(
+        _two_reviews(),
+        held=["/api/review/12"],
+        statuses={"/api/review/12": {"status": 500, "body": {"error": "gone"}}},
+        actions=[OPEN_REVIEW, {"click": "review", "id": 13}, release("/api/review/12", 1)],
+    )
+    assert shown["review"]["title"].startswith("#13 ")
+    assert shown["banner"] == ""
+
+
+def test_an_older_reload_of_the_review_does_not_replace_a_newer_one():
+    page = review_views()
+    page["/api/review/generate"] = page["/api/review/questions"] = packet_preview(False)
+    page["/api/review/12"] = [REVIEW, REVIEW | {"title": "Old"}, REVIEW | {"title": "New"}]
+    shown = run_page(
+        page,
+        held=["/api/review/12"],
+        actions=[
+            OPEN_REVIEW,
+            release("/api/review/12", 1),
+            "generate-packet",
+            {"question": "Why?"},
+            "answer-questions",
+            release("/api/review/12", 3),
+            release("/api/review/12", 2),
+        ],
+    )
+    assert shown["review"]["title"].endswith("New")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_change_answered_after_another_review_opens_leaves_its_text_alone(failed):
+    path = "/api/review/revise"
+    for ask, box, key in (
+        ({"revise": "Shorter"}, "review-request", "request"),
+        ({"packetRevise": "Shorter"}, "packet-revise-notes", "notes"),
+    ):
+        shown = run_page(
+            _two_reviews(),
+            held=[path],
+            statuses={path: {"status": 500, "body": {"error": "busy"}}} if failed else {},
+            actions=[
+                OPEN_REVIEW,
+                ask,
+                {"click": "review", "id": 13},
+                {"type": box, "text": "Lead with robots"},
+                release(path, 1),
+            ],
+        )
+        assert shown["review"]["title"].startswith("#13 ")
+        assert shown["review"][key] == "Lead with robots"
+        assert shown["review"]["error"] == ""
+        # said on the page instead, naming the job it was for
+        assert ("#12" in shown["banner"] and "busy" in shown["banner"]) is failed
+
+
+TYPED_IN_REVIEW = [
+    {"type": "review-request", "text": "Lead with robots"},
+    {"type": "packet-revise-notes", "text": "Shorter"},
+    {"type": "review-add-details", "text": "To Dana Lee"},
+]
+
+
+def _typed_in_review(shown: dict) -> list[str]:
+    return [shown["review"][key] for key in ("request", "notes", "details")]
+
+
+@pytest.mark.parametrize("close", [[], [{"press": "review-done"}]])
+def test_another_jobs_review_opens_without_the_text_typed_for_the_last(close):
+    steps = [OPEN_REVIEW, *TYPED_IN_REVIEW, *close, {"click": "review", "id": 13}]
+    shown = run_page(_two_reviews(), actions=steps)
+    assert shown["review"]["title"].startswith("#13 ")
+    assert _typed_in_review(shown) == ["", "", ""]
+
+
+def test_another_jobs_review_opens_without_the_last_ones_errors():
+    shown = run_page(
+        _two_reviews() | {"/api/review/12": RESUME_ONLY},
+        failing={"/api/review/revise": "busy", "/api/review/add": "full"},
+        actions=[
+            OPEN_REVIEW,
+            {"packetRevise": "Shorter"},
+            {"add": "letter", "details": "To Dana Lee"},
+            {"click": "review", "id": 13},
+        ],
+    )
+    assert shown["packetRevise"]["error"] == ""
+    assert "Couldn't ask for that: full" not in shown["text"]
+
+
+def test_a_reload_of_the_review_keeps_what_is_being_typed():
+    page = review_views()
+    page["/api/review/generate"] = packet_preview(False)
+    page["/api/review/12"] = [REVIEW, REVIEW | {"title": "Reloaded"}]
+    shown = run_page(page, actions=[OPEN_REVIEW, *TYPED_IN_REVIEW, "generate-packet"])
+    assert shown["review"]["title"].endswith("Reloaded")
+    assert _typed_in_review(shown) == ["Lead with robots", "Shorter", "To Dana Lee"]
+
+
+def test_the_same_jobs_review_opened_again_keeps_its_packet_notes_and_details():
+    steps = [OPEN_REVIEW, *TYPED_IN_REVIEW, {"press": "review-done"}, OPEN_REVIEW]
+    shown = run_page(_two_reviews(), actions=steps)
+    assert _typed_in_review(shown)[1:] == ["Shorter", "To Dana Lee"]
+
+
+# --- a packet's revision or approval still out: a second press sends nothing ---
+
+REVISE, APPROVE = "/api/review/revise", "/api/review/approve"
+
+
+def _packet_buttons_off(shown: dict) -> list[bool]:
+    return [shown["packetRevise"]["disabled"], shown["reviewApprove"]["disabled"]]
+
+
+@pytest.mark.parametrize(
+    "path, press", [(REVISE, {"packetRevise": "Shorter"}), (APPROVE, "approve")]
+)
+def test_a_packet_request_still_out_blocks_a_second_revise_or_approve(path, press):
+    page = review_views(approved=False)
+    steps = [OPEN_REVIEW, press, {"packetRevise": "Shorter"}, "approve"]
+    shown = run_page(page, held=[path], actions=steps)
+    assert requested(shown, REVISE) + requested(shown, APPROVE) == 1
+    assert _packet_buttons_off(shown) == [True, True]
+    shown = run_page(page, held=[path], actions=[*steps, release(path, 1)])
+    assert _packet_buttons_off(shown) == [False, False]
+
+
+@pytest.mark.parametrize("failure", [{"status": 500, "body": {"error": "busy"}}, SETUP_409])
+def test_a_failed_packet_revision_keeps_the_notes_and_can_be_sent_again(failure):
+    steps = [OPEN_REVIEW, {"packetRevise": "Shorter"}]
+    page = review_views(approved=False)
+    shown = run_page(page, statuses={REVISE: failure}, actions=steps)
+    assert shown["review"]["notes"] == "Shorter"
+    assert _packet_buttons_off(shown) == [False, False]
+    assert ("busy" in shown["packetRevise"]["error"]) is (failure is not SETUP_409)
+    shown = run_page(page, statuses={REVISE: failure}, actions=[*steps, steps[1]])
+    assert requested(shown, REVISE) == 2
+
+
+def test_a_failed_approval_can_be_tried_again():
+    shown = run_page(
+        review_views(approved=False),
+        failing={APPROVE: "busy"},
+        actions=[OPEN_REVIEW, "approve"],
+    )
+    assert "busy" in shown["banner"]
+    assert _packet_buttons_off(shown) == [False, False]
+
+
+def test_a_packet_revision_still_out_blocks_only_its_own_jobs_review():
+    away = [OPEN_REVIEW, {"packetRevise": "Shorter"}, {"click": "review", "id": 13}]
+    shown = run_page(_two_reviews(), held=[REVISE], actions=away)
+    assert _packet_buttons_off(shown) == [False, False]
+
+
+def test_a_review_opened_again_waits_for_its_packets_revision_then_shows_it():
+    page = _two_reviews()
+    page["/api/review/preview?job_id=12"] = packet_preview(False)
+    page["/api/review/12"] = [REVIEW, REVIEW, REVIEW | {"title": "Revised"}]
+    back = [
+        OPEN_REVIEW,
+        {"packetRevise": "Shorter"},
+        {"press": "review-done"},
+        OPEN_REVIEW,
+        {"packetRevise": "Shorter"},
+        "approve",
+    ]
+    shown = run_page(page, held=[REVISE], actions=back)
+    assert requested(shown, REVISE) == 1 and requested(shown, APPROVE) == 0
+    assert _packet_buttons_off(shown) == [True, True]
+    shown = run_page(page, held=[REVISE], actions=[*back, release(REVISE, 1)])
+    assert shown["review"]["title"].endswith("Revised")  # approving covers what is shown
+    assert shown["review"]["notes"] == ""
+    assert _packet_buttons_off(shown) == [False, False]

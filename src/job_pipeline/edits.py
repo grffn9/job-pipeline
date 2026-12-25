@@ -18,7 +18,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from . import balance, benefits, culture, growth, stability
+from .addresses import is_public_url
 from .comp import parse_pay
+from .companies import is_job_board, job_board_refusal
 from .llm import MATERIALS
 from .models import CATEGORIES, STATUSES
 from .prefs import WORKPLACES
@@ -175,6 +177,10 @@ def _link(key: str, f: Field, value: str) -> str:
 
     if value and not is_web_link(value):
         raise EditError(f"Not a web link for {key}: start it with https://")
+    if is_job_board(value):
+        raise EditError(job_board_refusal(value))
+    if value and not is_public_url(value):
+        raise EditError(f"The link for {key} must be to a public site")
     return value
 
 
@@ -182,7 +188,7 @@ def _pay(key: str, f: Field, value: str) -> dict | None:
     if not value:
         return None
     # parse_pay wants a pay word before a bare range, as a posting has; the person means pay.
-    found = parse_pay(value) or parse_pay(f"pay {value}")
+    found = parse_pay(value, typed=True) or parse_pay(f"pay {value}", typed=True)
     if not found:
         raise EditError(f"Couldn't read a pay range from {value!r}: try $120,000–$150,000/year")
     pay = found[0].to_dict()

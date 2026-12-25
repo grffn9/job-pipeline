@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -30,8 +30,12 @@ KEEP_DAYS = 30  # a preview not rendered or shown for this long is dropped at th
 _RENDERING = threading.Lock()  # one render at a time, across every account's Previews
 _PUBLISHING = threading.Lock()  # Windows can reject simultaneous replacement of one target
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_VERSION = re.compile(r"[0-9a-f]{64}")  # a file's SHA-256, as Previews.version gives it
 _ANSWER_HEADING = re.compile(r"^##\s+(\d+)\.\s*(.+)$")
-_FENCE_LINE = re.compile(r"^```")
+_FENCE_LINE = re.compile(r"^(`{3,})([^`]*)$")  # the fence and its info string ("text")
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+# "CV" as a word of a file name (Jane_Doe_CV, JaneDoeCV), not letters of a name (McVey)
+_CV = re.compile(r"(?<![A-Za-z])[Cc][Vv](?![A-Za-z])|(?<=[a-z])CV(?![A-Za-z])")
 
 
 class ApprovalRequired(Exception):
@@ -42,15 +46,21 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _safe_text(value: object, *, multiline: bool = False) -> str:
-    """Convert value to plain text safe for UI rendering (no control chars or server paths)."""
+def _plain_text(value: object, *, multiline: bool = False) -> str:
+    """Convert value to plain text without control chars. Paths in it stay: use it only for what
+    the person approves as written, and _safe_text for anything else."""
     if value is None:
         return ""
     text = str(value)
     text = _CONTROL_CHARS.sub("", text)
     if not multiline:
         text = " ".join(text.splitlines()).strip()
-    return redact.paths(text)
+    return text
+
+
+def _safe_text(value: object, *, multiline: bool = False) -> str:
+    """Convert value to plain text safe for UI rendering (no control chars or server paths)."""
+    return redact.paths(_plain_text(value, multiline=multiline))
 
 
 def _safe_url(value: object) -> str:
@@ -149,7 +159,7 @@ def _packet_digest(packet: Path | str) -> str | None:
 
 
 def _layout_text(layout: Mapping) -> str:
-    """Extract plain text from a docx_page.read() layout."""
+    """Extract plain text from a docx_page.read() layout, its paths as the document has them."""
 
     def paragraph_text(block: Mapping) -> str:
         parts: list[str] = []
@@ -179,53 +189,92 @@ def _layout_text(layout: Mapping) -> str:
                 line = " | ".join(c for c in cells if c)
                 if line:
                     lines.append(line)
-    return _safe_text("\n".join(lines), multiline=True)
+    return _plain_text("\n".join(lines), multiline=True)
+
+
+def answer_sections(lines: Iterable[str]) -> list[dict]:
+    """The questions of answers.md's lines, exactly as written: each one's number, question,
+    help_text, answer and length, any other lines it has outside its fence (other), the lines
+    it covers (start, end) and the fence left open at its end (unclosed, "" for none). Where
+    its parts are: the lines its fenced draft covers (fenced, None without one), its Length
+    line's (length_at, None without one) and the other lines' (other_at).
+
+    A fence closes only on one at least as long, so a draft may hold shorter ones. Each
+    question has one fenced draft: a fence line after it is what an older file's draft was cut
+    short by, and opens nothing, so it can't hide the questions below."""
+    sections: list[dict] = []
+    current: dict | None = None
+    fence = ""  # the open fence
+    draft: list[str] | None = None  # the current question's fenced lines, once it has any
+    total = 0
+    for i, line in enumerate(lines):
+        total = i + 1
+        stripped = line.strip()
+        mark = _FENCE_LINE.match(stripped)
+        if fence:
+            if mark and len(mark.group(1)) >= len(fence) and not mark.group(2):
+                fence = ""
+                if current is not None:
+                    current["fenced"] = (current["fenced"][0], i + 1)
+            else:
+                draft.append(line)
+        elif mark and draft is None:
+            fence, draft = mark.group(1), []
+            if current is not None:
+                current["draft"] = draft
+                current["fenced"] = (i, i + 1)
+        elif m := _ANSWER_HEADING.match(stripped):
+            if current is not None:
+                current["end"] = i
+            draft = None
+            current = {
+                "number": int(m.group(1)),
+                "question": m.group(2),
+                "help_text": "",
+                "length": "",
+                "length_at": None,
+                "other": [],
+                "other_at": [],
+                "fenced": None,
+                "start": i,
+                "draft": [],
+            }
+            sections.append(current)
+        elif current is not None:
+            if stripped.startswith("Help text:"):
+                current["help_text"] = stripped.removeprefix("Help text:").strip()
+            elif stripped.startswith("Length:"):
+                current["length"] = stripped.removeprefix("Length:").strip()
+                current["length_at"] = i
+            elif stripped:
+                current["other"].append(stripped)
+                current["other_at"].append(i)
+                if mark and current["length_at"] is None:  # the rest of a draft cut short
+                    current["fenced"] = (current["fenced"][0], i + 1)
+    if current is not None:
+        current["end"] = total
+        if fence:
+            current["fenced"] = (current["fenced"][0], total)
+    for section in sections:
+        section["answer"] = "\n".join(section.pop("draft")).strip()
+        section["unclosed"] = fence if section is current else ""
+    return sections
 
 
 def parse_answers(text: str) -> list[dict]:
-    """Parse answers.md into structured plain-text items."""
-    items: list[dict] = []
-    current: dict | None = None
-    in_fence = False
-    answer_lines: list[str] = []
-
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip("\r")
-        if _FENCE_LINE.match(line.strip()):
-            if in_fence:
-                if current is not None:
-                    current["answer"] = _safe_text("\n".join(answer_lines), multiline=True).strip()
-                answer_lines = []
-                in_fence = False
-            else:
-                in_fence = True
-                answer_lines = []
-            continue
-        if in_fence:
-            answer_lines.append(line)
-            continue
-        if m := _ANSWER_HEADING.match(line.strip()):
-            if current is not None:
-                items.append(current)
-            current = {
-                "number": int(m.group(1)),
-                "question": _safe_text(m.group(2)),
-                "help_text": "",
-                "answer": "",
-                "length": "",
-            }
-        elif current is not None:
-            stripped = line.strip()
-            if stripped.startswith("Help text:"):
-                current["help_text"] = _safe_text(stripped.removeprefix("Help text:").strip())
-            elif stripped.startswith("Length:"):
-                current["length"] = _safe_text(stripped.removeprefix("Length:").strip())
-
-    if current is not None:
-        if in_fence and answer_lines and not current["answer"]:
-            current["answer"] = _safe_text("\n".join(answer_lines), multiline=True).strip()
-        items.append(current)
-    return items
+    """Parse answers.md into structured plain-text items to show, with their paths as
+    written. Never write them back: control characters are gone (see answer_sections for the
+    exact text)."""
+    return [
+        {
+            "number": section["number"],
+            "question": _plain_text(section["question"]),
+            "help_text": _plain_text(section["help_text"]),
+            "answer": _plain_text(section["answer"], multiline=True).strip(),
+            "length": _plain_text(section["length"]),
+        }
+        for section in answer_sections(_NEWLINE.split(text))
+    ]
 
 
 class Previews:
@@ -247,6 +296,23 @@ class Previews:
     def available(self) -> bool:
         """Whether this server has an exporter to render with."""
         return pages.available(self.exporters)
+
+    @staticmethod
+    def version(docx: Path) -> str:
+        """The version of docx as it is now, the name pdf keeps its PDF under: it says nothing
+        of where the file is. "" when it can't be read."""
+        try:
+            return hashlib.sha256(Path(docx).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    def cached(self, version: str) -> Path | None:
+        """The PDF kept for that version of a document; None when there is none (or version,
+        which a browser sends, isn't one)."""
+        if not _VERSION.fullmatch(version):
+            return None
+        cached = self.folder / f"{version}.pdf"
+        return cached if self._fresh(cached) else None
 
     def pdf(self, docx: Path) -> Path:
         """The PDF of docx as it is now, rendered the first time this version is asked for.
@@ -461,7 +527,7 @@ class Previews:
         documents: list[dict] = []
         for doc in docx_files:
             lower = doc.name.lower()
-            if "resume" in lower or "cv" in lower:
+            if "resume" in lower or _CV.search(doc.stem):
                 kind = "resume"
             elif "letter" in lower or "cover" in lower:
                 kind = "letter"
@@ -492,7 +558,7 @@ class Previews:
             )
 
         if answers is not None:
-            raw_answers = _safe_text(
+            raw_answers = _plain_text(
                 answers.read_text(encoding="utf-8", errors="replace"), multiline=True
             )
             answers_preview = {

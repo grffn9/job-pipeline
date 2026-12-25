@@ -12,8 +12,10 @@ AI found by browsing, has only its link to show for itself, so it must be confir
 
 A job already saved is checked again on request (check_saved: the Jobs page's Check links and
 `job-pipeline check-links`), since a link can die after the scan that found it. Its board is
-asked first whether it still lists the posting, which stands in for the scan's listed=True;
-requests are spaced per host (Pace), since Workday answers a quick run of them with HTTP 429.
+asked first whether it still lists the posting, which stands in for the scan's listed=True. When
+the board couldn't be asked, only a missing page (404 or 410) makes the link dead: anything else
+wrong with it is "couldn't be checked".
+Requests are spaced per host (Pace), since Workday answers a quick run of them with HTTP 429.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
 from . import posting
-from .boards import is_public_url
+from .addresses import is_public_url
 from .db import started
 from .http import FetchError, Page, get_page, html_to_text
 from .models import Job
@@ -110,7 +112,7 @@ def problem(job: Job, *, listed: bool = False) -> str:
     try:
         page = get_page(job.url)
     except FetchError as e:
-        if e.status in (404, 410):
+        if e.gone:
             return MISSING
         return "" if listed else UNREADABLE
     except Exception:  # noqa: BLE001 - a link so malformed that it can't be asked for
@@ -196,8 +198,9 @@ def check_saved(
 ) -> list[Checked]:
     """Each saved job's link (decoded DB rows, those checkable) checked with problem(): listed
     when its board, found through sources (sources.yaml and the account's own boards), still
-    has the posting. done is told of each job as it is checked. Nothing is changed or removed:
-    the person decides what goes."""
+    has the posting. A board that couldn't be asked leaves a link unchecked unless its page is
+    missing or names the job. done is told of each job as it is checked. Nothing is changed or
+    removed: the person decides what goes."""
     pace = pace or Pace()
     listings = posting.Listings()  # a board without read_one or describe is downloaded once
     out = []
@@ -206,7 +209,7 @@ def check_saved(
             continue
         entry = posting.lookup(dict(sources), str(row.get("company") or ""))
         url = str(row.get("url") or "")
-        listed = False
+        listed: bool | None = False
         if posting.board(row, entry) is not None:
             pace.wait(url)
             listed = posting.still_listed(row, entry, listings)
@@ -218,7 +221,10 @@ def check_saved(
             job_id=str(row.get("job_id") or ""),
         )
         pace.wait(url)
-        checked = Checked(row["id"], job.company, job.title, url, problem(job, listed=listed))
+        found = problem(job, listed=bool(listed))
+        if listed is None and found in (OTHER_PAGE, CLOSED):
+            found = UNREADABLE  # the board might still list it, and knows better than the page
+        checked = Checked(row["id"], job.company, job.title, url, found)
         out.append(checked)
         if done is not None:
             done(checked)

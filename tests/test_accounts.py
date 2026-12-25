@@ -4,14 +4,20 @@ import io
 import json
 import math
 import os
+import subprocess
+import sys
+import time
 import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from threading import Barrier
 
 import pytest
 
-from job_pipeline import accounts, llm, redact
+from job_pipeline import accounts, llm, model_backends, redact
 from job_pipeline.db import JobDB
+from job_pipeline.file_lock import locked
 
 
 def test_an_account_is_named_by_its_email_in_lower_case_or_its_service_token():
@@ -59,6 +65,7 @@ def test_an_accounts_paths_reach_its_runs_through_the_environment(tmp_path):
         "JOB_PIPELINE_BROWSER_PROFILE": str(paths.browser_profile),
         "JOB_PIPELINE_RUNS": str(paths.runs),
         "JOB_PIPELINE_RESUME_DIR": str(paths.resume),  # its own, never the server's resume/
+        "JOB_PIPELINE_RESUME_LINKS": "0",  # whose links its builds leave out
         "JOB_PIPELINE_ONBOARDING": str(paths.onboarding),  # its survey's templates
     }
     assert paths.resume == paths.folder / "resume"
@@ -981,6 +988,154 @@ def test_a_refresh_in_progress_does_not_restore_a_removed_copilot_credential(tmp
     cred.logins()
     assert cred.providers() == []
     assert not cred.saved()
+
+
+OLD_COPILOT, NEW_COPILOT = "ghu_" + "1" * 36, "ghu_" + "2" * 36
+OLD_SIGN_IN = {"refresh_token": "ghr_" + "r" * 60}
+
+
+class ExpiringGitHub:
+    """GitHub once a token was refreshed or ran out: each refresh token works once, and only the
+    new access token is accepted."""
+
+    def __init__(self, *, refreshes=True, delay=0.0):
+        self.refreshes, self.delay = refreshes, delay
+        self.refreshed, self.checked = [], []
+
+    def _refresh(self, refresh_token):
+        self.refreshed.append(refresh_token)
+        time.sleep(self.delay)
+        return self.refreshes and self.refreshed.count(refresh_token) == 1
+
+    def __call__(self, request, timeout=None):
+        if request.full_url == accounts.GITHUB_TOKEN_URL:
+            body = dict(urllib.parse.parse_qsl(request.data.decode()))
+            got = {"error": "bad_refresh_token"}
+            if self._refresh(body["refresh_token"]):
+                got = {"access_token": NEW_COPILOT, "refresh_token": "ghr_" + "s" * 60,
+                       "expires_in": 28800}  # fmt: skip
+            return io.BytesIO(json.dumps(got).encode())
+        self.checked.append(request.get_header("Authorization").removeprefix("Bearer "))
+        if self.checked[-1] != NEW_COPILOT:
+            raise urllib.error.HTTPError(request.full_url, 401, "no", {}, None)
+        return io.BytesIO(b'{"login": "pat"}')
+
+    def bridge(self, token, **kw):
+        """The same refresh, as model-backends gives it: the token it was sent when it fails."""
+        if self._refresh(token["refreshToken"]):
+            token = {"accessToken": NEW_COPILOT, "refreshToken": "ghr_" + "s" * 60,
+                     "expiresAt": (time.time() + 28800) * 1000}  # fmt: skip
+        return {"token": token}
+
+
+def expiring_copilot(tmp_path, expires_in):
+    """An account whose saved Copilot token runs out in expires_in seconds."""
+    cred = copilot_credential(tmp_path, accounts.GitHubApp("Iv1.clientid", "the-secret"))
+    cred._store("copilot", OLD_COPILOT, OLD_SIGN_IN | {"expires_at": time.time() + expires_in})
+    return cred
+
+
+def test_validating_an_expired_copilot_token_refreshes_it_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", github := ExpiringGitHub())
+    cred = expiring_copilot(tmp_path, -60)
+    assert cred.validate("copilot") is True
+    assert github.checked == [NEW_COPILOT]
+    assert cred.key("copilot") == NEW_COPILOT
+
+
+def test_validating_an_expired_copilot_token_that_cant_be_refreshed_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", ExpiringGitHub(refreshes=False))
+    cred = expiring_copilot(tmp_path, -60)
+    with pytest.raises(accounts.CredentialError, match="expired.*sign in again") as refused:
+        cred.validate("copilot")
+    assert OLD_COPILOT not in str(refused.value) and "ghr_" not in str(refused.value)
+    assert cred.key("copilot") == OLD_COPILOT  # kept: a later try may refresh it
+
+
+def test_a_refused_copilot_token_that_hasnt_expired_is_reported_as_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", github := ExpiringGitHub())
+    with pytest.raises(accounts.CredentialError, match="GitHub Copilot refused that key"):
+        expiring_copilot(tmp_path, 3600).validate("copilot")
+    assert github.refreshed == []
+
+
+@pytest.mark.parametrize("through_bridge", [False, True])
+def test_concurrent_uses_of_an_expiring_copilot_token_refresh_it_once(
+    tmp_path, monkeypatch, request, through_bridge
+):
+    github = ExpiringGitHub(delay=0.2)
+    if through_bridge:
+        request.getfixturevalue("fake_bridge").handlers["refresh_github"] = github.bridge
+    monkeypatch.setattr(accounts, "urlopen", github)
+    expiring_copilot(tmp_path, 60)
+    start = Barrier(4)
+
+    def use(_):  # a Credential each: no lock of the object's own can keep them apart
+        cred = copilot_credential(tmp_path, accounts.GitHubApp("Iv1.clientid", "the-secret"))
+        start.wait()
+        return cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"]
+
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(use, range(4))) == [NEW_COPILOT] * 4
+    assert github.refreshed == [OLD_SIGN_IN["refresh_token"]]
+
+
+REFRESHING_PROCESS = """
+import io, json, sys, time
+from pathlib import Path
+from job_pipeline import accounts
+
+folder, secret, new, signals = Path(sys.argv[1]), sys.argv[2], sys.argv[3], Path(sys.argv[4])
+
+def github(request, timeout=None):
+    assert request.full_url == accounts.GITHUB_TOKEN_URL
+    (signals / "asked").touch()
+    deadline = time.monotonic() + 30
+    while not (signals / "answer").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return io.BytesIO(json.dumps(
+        {"access_token": new, "refresh_token": "ghr_" + "s" * 60, "expires_in": 28800}
+    ).encode())
+
+accounts.urlopen = github
+app = accounts.GitHubApp("Iv1.clientid", "the-secret")
+accounts.Credential(folder, secret, github=app).logins()
+"""
+
+
+def test_a_copilot_token_another_process_is_refreshing_is_waited_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", github := ExpiringGitHub())
+    cred = expiring_copilot(tmp_path, 60)
+    other = subprocess.Popen(
+        [sys.executable, "-c", REFRESHING_PROCESS, cred.path.parent, SECRET, NEW_COPILOT, tmp_path],
+        env=os.environ | {model_backends.SWITCH_VAR: "off"},
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "asked").exists():
+            assert other.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        with ThreadPoolExecutor(1) as pool:
+            using = pool.submit(cred.logins)
+            time.sleep(0.2)
+            waited = not using.done()
+            (tmp_path / "answer").touch()
+            assert using.result(30)["copilot"]["COPILOT_GITHUB_TOKEN"] == NEW_COPILOT
+        assert waited and github.refreshed == []
+        assert other.wait(30) == 0
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_copilot_token_is_not_refreshed_without_the_lock(tmp_path, monkeypatch):
+    # Its refresh token works once: whoever holds the lock may be spending it.
+    monkeypatch.setattr(accounts, "urlopen", github := ExpiringGitHub())
+    monkeypatch.setattr(accounts, "REFRESH_WAIT", 0.05)
+    cred = expiring_copilot(tmp_path, 60)
+    with locked(cred.refresh_path):
+        assert cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"] == OLD_COPILOT
+    assert github.refreshed == []
 
 
 class SignedIn:

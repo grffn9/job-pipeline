@@ -105,7 +105,8 @@ Build application packet now? [Y/n]:
 - **Posting.** It reads the link. If the page can't be read, is too short or isn't a posting
   (many career sites need JavaScript), it asks you to paste the posting and end with a line
   saying `END`. Press Enter to skip it, or use `--posting-file PATH`. A pasted posting is saved
-  as the packet's `job_description.md`, and `apply` keeps it.
+  as the packet's `job_description.md`, and `apply` keeps it, also after you correct the job's
+  title or company.
 - **Job boards.** A Greenhouse, Lever, Ashby or Workable posting link is read from that board,
   with no `sources.yaml` entry needed. Its title and location become the draft's defaults, and
   `apply` also reads its application form for essay questions and AI rules. A company-site link with `gh_jid` or
@@ -165,15 +166,18 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so the job is rated again after they change; one ending `-no-posting` was rated from the company and title alone, and a rescan rates it from the posting |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
+| `stability_from` | where that signal came from: `posting` or `employer` (empty = no signal, or stored before this was kept) |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
+| `posting_folder` | the folder there that holds a posting saved before any build (by `add`, or a stub `apply` left for you to paste into), so correcting `title` or `company` doesn't lose it; the first build uses that folder |
 | `removed` | the day you removed the job (`remove`, or the ui's Remove button); empty while it shows. Scans leave removed jobs out |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 
 A database from an older job-pipeline is upgraded the first time a command writes to it: it
 gains the columns added since, blank or 0 until a scan or `apply` fills them (`scan --rescan`
-fills the scores of older rows). The old file is copied first to `runs/<date>/backup/` as
+fills the scores of older rows, and corrects `balance` and `stability` as
+[PREFERENCES.md](PREFERENCES.md) describes). The old file is copied first to `runs/<date>/backup/` as
 `jobs-<hash>-v<N>.db`: the database's name, a short hash of its path, and the version it had.
 Rescanning a job whose form wasn't read before fills
 `form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added, unless
@@ -184,7 +188,7 @@ the old row as it was. `job-pipeline check-links` checks each saved job's link a
 (`--company` for some of them, `--account` for a ui account's): its board is asked first whether
 it still lists the posting, then the link itself is opened, a few seconds apart on the same site
 (Workday blocks quick runs of requests). It lists the dead ones (`x`) with the reason, and those
-whose page couldn't be read (`?`, which may still be fine), and removes nothing: `remove` the
+whose page couldn't be read or whose board didn't answer (`?`, which may still be fine), and removes nothing: `remove` the
 ones you choose. Jobs you have started on are left out.
 
 ## Moving from the Excel log

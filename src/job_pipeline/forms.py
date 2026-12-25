@@ -127,14 +127,18 @@ def is_link(label: str) -> bool:
     )
 
 
+_COUNTRY_RE = re.compile(r"\bu\.(?:s\.(?:a\.)?|k\.)")
+
+
 def _first_sentence(label: str) -> str:
     """The question itself: the rest of a long label is guidance ("Write it yourself...")."""
     return re.split(r"(?<=[?.!:])\s", label, maxsplit=1)[0]
 
 
 def question(label: str) -> str:
-    """A label's question, tidied and lowercased for matching: its first sentence."""
-    return _first_sentence(_clean(label))
+    """A label's question, tidied and lowercased for matching: its first sentence. "U.S." loses
+    its periods, which would end the sentence before "without sponsorship"."""
+    return _first_sentence(_COUNTRY_RE.sub(lambda m: m[0].replace(".", ""), _clean(label)))
 
 
 def is_essay(f: Field) -> bool:

@@ -99,6 +99,19 @@ def test_piece_file_falls_back_to_the_packet_name_without_an_applicant_name(tmp_
     )
 
 
+def test_only_a_plain_file_is_a_piece(tmp_path, make_link):
+    outside = tmp_path / "outside.docx"
+    outside.write_bytes(b"x")
+    folder = tmp_path / "3_Google_SWE"
+    (folder / "A_Resume.docx").mkdir(parents=True)
+    assert apply.plain_file(outside)
+    assert not apply.plain_file(folder / "missing.docx")
+    assert not apply.plain_file(folder / "A_Resume.docx")
+    assert not apply.plain_file(make_link(folder / "B_Resume.docx", outside))
+    (folder / "C_Resume.docx").write_bytes(b"x")
+    assert apply.piece_file(folder, "resume") == "C_Resume.docx"
+
+
 def test_piece_file_keeps_the_name_a_built_packet_already_uses(tmp_path):
     folder = tmp_path / "3_Google_SoftwareEngineerII"
     folder.mkdir()
@@ -448,6 +461,18 @@ def test_run_note_for_a_resume_without_an_upload_writes_it_from_the_experiences(
     assert "`personal` and `education` in resume/setup-answers.json" in note
     assert STANDARD not in apply.run_note("resume", output="Jane_Doe_Resume.docx")
     assert STANDARD not in apply.run_note("letter", output="L.docx", standard_layout=True)
+
+
+@pytest.mark.parametrize("kind", ["resume", "letter", "questions", "answers"])
+def test_run_note_for_a_survey_packet_says_what_an_experiences_skills_are(kind):
+    given = {
+        "output": "out",
+        "questions": [Field("Why us?", "long", True)] if kind == "questions" else (),
+        "request": "Shorten it" if kind == "answers" else None,
+    }
+    note = apply.run_note(kind, style_only=True, **given)
+    assert "An experience in resume/setup-answers.json may also have `skills`" in note
+    assert "`skills`" not in apply.run_note(kind, **given)  # a resume folder has no such file
 
 
 def test_run_note_for_a_letter_names_letter_mode_and_the_resume_being_sent():

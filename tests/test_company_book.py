@@ -1,7 +1,13 @@
 import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 
+from job_pipeline import company_book, file_lock
 from job_pipeline.company_book import BOOK_FILE, NOTES_LIMIT, CompanyBook
 from job_pipeline.onboarding import OnboardingError, SurveyError
 
@@ -48,6 +54,42 @@ def test_a_scan_keeps_the_jobs_it_left_out_for_their_link_until_the_next(tmp_pat
     assert CompanyBook(tmp_path).entry("Acme")["scan"]["left_out"] == gone
     book.record_scan("Acme", {"state": "done", "jobs": 1, "message": "1 job"})
     assert "left_out" not in book.entry("Acme")["scan"]
+
+
+def test_removing_a_company_waits_for_what_is_being_saved_for_it(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.survey.answer("companies", [{"name": "Acme"}, {"name": "Zeta"}])
+    remover = threading.Thread(target=book.remove, args=("Acme",))
+    with book.saving("ACME") as listed:
+        assert listed
+        remover.start()
+        remover.join(0.2)
+        assert remover.is_alive()  # so it goes on to delete what was saved
+    remover.join(10)
+    with book.saving("Acme") as listed:
+        assert not listed
+    with book.saving("Zeta") as listed:
+        assert listed
+
+
+def test_removing_a_company_waits_for_what_another_process_is_saving(tmp_path, monkeypatch):
+    # A scan run is its own process, so its book shares only the file's lock with the server's.
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    server, scan = CompanyBook(tmp_path), CompanyBook(tmp_path)
+    server.survey.answer("companies", [{"name": "Acme"}, {"name": "Zeta"}])
+    with scan.saving("Acme") as listed:
+        assert listed
+        with pytest.raises(TimeoutError):
+            server.forget("Acme")
+    server.forget("Acme")
+
+
+def test_only_a_ticked_company_is_wanted_once_there_is_a_list(tmp_path):
+    book = CompanyBook(tmp_path)
+    assert book.wanted("Acme")
+    book.survey.answer("companies", [{"name": "Acme", "selected": True},
+                                     {"name": "Zeta", "selected": False}])  # fmt: skip
+    assert [n for n in ("ACME", "Zeta", "Globex") if book.wanted(n)] == ["ACME"]
 
 
 def test_forgetting_a_company_drops_its_notes_and_scan(tmp_path):
@@ -121,22 +163,11 @@ def test_add_map_toggle_and_remove_companies_in_book(tmp_path):
     assert book.remove("Civic Arts") is False
 
 
-def test_the_book_changes_the_survey_list_the_scan_reads_and_maps_boards_in_sources(tmp_path):
-    import yaml
-
+def test_the_book_changes_the_survey_list_the_scan_reads(tmp_path):
     from job_pipeline.onboarding import Onboarding
 
-    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
-    sources.write_text(
-        "# Kept as written.\n"
-        "Fidelity:\n"
-        "  source: workday\n"
-        "  host: fmr.wd1.myworkdayjobs.com\n"
-        "  tenant: fmr\n"
-        "  site: FidelityCareers\n",
-        encoding="utf-8",
-    )
-    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+    survey = Onboarding(tmp_path)
+    book = CompanyBook(tmp_path, survey=survey)
 
     acme = book.add(url="https://acme.wd5.myworkdayjobs.com/en-US/Careers")
     jpmc = book.add(
@@ -155,10 +186,8 @@ def test_the_book_changes_the_survey_list_the_scan_reads_and_maps_boards_in_sour
         "name": "Acme", "why": "", "selected": True, "custom": True, "type": "",
         "careers": "https://acme.wd5.myworkdayjobs.com/en-US/Careers",
     }  # fmt: skip
-    # Each board is saved where the scan finds it, the file's own comments kept.
-    text = sources.read_text(encoding="utf-8")
-    assert text.startswith("# Kept as written.\nFidelity:\n")
-    saved = yaml.safe_load(text)
+    # Each board is saved where the scan finds it.
+    saved = book.with_boards({})
     assert saved["Acme"]["source"] == "workday" and saved["Jpmc"]["source"] == "oracle_hcm"
     assert saved["Beacon Builders"] == {
         "source": "llm",
@@ -192,16 +221,8 @@ def test_a_name_read_from_a_link_never_takes_over_another_listed_company(tmp_pat
     assert len(book.companies()) == 1
 
 
-def test_book_accepts_flat_and_nested_source_entries_and_reads_sources_fallback(tmp_path):
-    from job_pipeline.onboarding import Onboarding
-
-    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
-    sources.write_text(
-        "Fidelity:\n  source: workday\n  host: fmr.wd1.myworkdayjobs.com\n"
-        "  tenant: fmr\n  site: FidelityCareers\n",
-        encoding="utf-8",
-    )
-    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+def test_book_accepts_flat_and_nested_source_entries(tmp_path):
+    book = CompanyBook(tmp_path)
 
     # Flat sources.yaml dict works in both add(source=...) and map_source(entry=...)
     added = book.add("GridCo", source={"source": "greenhouse", "board": "gridco"})
@@ -211,108 +232,62 @@ def test_book_accepts_flat_and_nested_source_entries_and_reads_sources_fallback(
     remapped = book.map_source("GridCo", entry={"source": "lever", "params": {"site": "gridco"}})
     assert remapped["source"] == {"source": "lever", "site": "gridco"}
 
-    # Adding a company already in sources.yaml by name surfaces its board from sources.yaml
-    fid = book.add("Fidelity")
-    assert fid["source"] == {
-        "source": "workday",
-        "host": "fmr.wd1.myworkdayjobs.com",
-        "tenant": "fmr",
-        "site": "FidelityCareers",
-    }
-
     # Derived name from URL never overwrites an existing board mapped without a careers URL
     with pytest.raises(SurveyError, match="already mapped"):
         book.add(url="https://boards.greenhouse.io/gridco")
     assert book.company("GridCo")["source"] == {"source": "lever", "site": "gridco"}
 
 
-def test_a_failed_add_or_map_leaves_the_list_sources_and_book_as_they_were(tmp_path):
-    from job_pipeline.onboarding import Onboarding
-
-    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
-    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+def test_a_mapping_that_cant_be_saved_leaves_the_list_and_book_as_they_were(tmp_path, monkeypatch):
+    book = CompanyBook(tmp_path)
     book.add("Existing Co", source={"source": "greenhouse", "board": "existingco"})
     book.add("Other Co")
+    book.toggle("Existing Co", False)
 
     def state():
-        return (
-            survey.answers().get("companies"),
-            sources.read_text(encoding="utf-8"),
-            (tmp_path / BOOK_FILE).read_text(encoding="utf-8"),
-        )
+        return book.survey.answers()["companies"], (tmp_path / BOOK_FILE).read_bytes()
 
-    good = state()
-    sources.write_text("- not\n- a mapping\n", encoding="utf-8")  # sources.yaml can't be edited
-    broken = state()
+    before = state()
 
-    # A new company, named, with a valid ATS link: not left ticked for scans.
-    with pytest.raises(SurveyError):
-        book.add("New Co", url="https://boards.greenhouse.io/newco")
-    assert book.company("New Co") is None
-    assert state() == broken
+    def refuse(path, data):
+        raise OSError("disk trouble")
 
-    # A name read from the link takes the same path.
-    with pytest.raises(SurveyError):
-        book.add(url="https://jobs.lever.co/civic-arts")
-    assert book.company("Civic Arts") is None
-    assert state() == broken
+    with monkeypatch.context() as m:
+        m.setattr(company_book, "_write_atomic", refuse)
+        for change in (
+            # a new company, named or not: not left ticked for scans
+            lambda: book.add("New Co", url="https://boards.greenhouse.io/newco"),
+            lambda: book.add(url="https://jobs.lever.co/civic-arts"),
+            # a listed one keeps its tick and careers link
+            lambda: book.map_source("Existing Co", url="https://jobs.lever.co/existingco"),
+            lambda: book.add("Existing Co", url="https://jobs.lever.co/existingco"),
+        ):
+            with pytest.raises(OSError, match="disk trouble"):
+                change()
+            assert state() == before
 
-    # A listed company keeps its tick and careers link when its new mapping can't be saved.
-    book.toggle("Existing Co", False)  # sources.yaml isn't touched by a toggle
-    unticked = state()
-    with pytest.raises(SurveyError):
-        book.map_source("Existing Co", url="https://jobs.lever.co/existingco")
-    with pytest.raises(SurveyError):
-        book.add("Existing Co", selected=True, url="https://jobs.lever.co/existingco")
-    assert state() == unticked
-    assert book.company("Existing Co")["selected"] is False
-    assert book.company("Existing Co")["careers"] == ""
-
-    # Once sources.yaml can be written again the same add works.
-    sources.write_text(good[1], encoding="utf-8")
+    # Once the file can be written again the same add works.
     added = book.add("New Co", url="https://boards.greenhouse.io/newco")
     assert added["source"] == {"source": "greenhouse", "board": "newco"}
-    assert "New Co" in sources.read_text(encoding="utf-8")
-
-
-def test_a_book_mapping_that_cant_be_kept_here_restores_sources_yaml(tmp_path, monkeypatch):
-    from job_pipeline.onboarding import Onboarding
-
-    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
-    sources.write_text("# mine\nExisting Co:\n  source: greenhouse\n  board: existingco\n")
-    before = sources.read_text(encoding="utf-8")
-    book = CompanyBook(tmp_path, survey=survey, sources=sources)
-
-    def refuse(self, name, change):
-        raise OnboardingError("companies.json can't be written")
-
-    monkeypatch.setattr(CompanyBook, "_change", refuse)
-    with pytest.raises(OnboardingError):
-        book.add("New Co", url="https://boards.greenhouse.io/newco")
-    assert sources.read_text(encoding="utf-8") == before
-    assert book.company("New Co") is None
 
 
 def test_a_company_the_list_refuses_is_not_left_mapped(tmp_path, monkeypatch):
-    from job_pipeline.onboarding import Onboarding
-
-    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
-    sources.write_text("# mine\nExisting Co:\n  source: greenhouse\n  board: existingco\n")
-    before = sources.read_text(encoding="utf-8")
-    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+    book = CompanyBook(tmp_path)
+    book.add("Existing Co", source={"source": "greenhouse", "board": "existingco"})
+    before = (tmp_path / BOOK_FILE).read_bytes()
 
     def refuse(self, name, *, selected, careers):
         raise SurveyError("Companies: at most 100")
 
     monkeypatch.setattr(CompanyBook, "_put", refuse)
-    for add in (
+    for change in (
         lambda: book.add("New Co", url="https://boards.greenhouse.io/newco"),
         lambda: book.map_source("New Co", url="https://boards.greenhouse.io/newco"),
+        lambda: book.map_source("Existing Co", url="https://jobs.lever.co/existingco"),
     ):
         with pytest.raises(SurveyError, match="at most"):
-            add()
-        assert sources.read_text(encoding="utf-8") == before
-        assert book._read() == {}  # no mapping kept for the company the list refused
+            change()
+        assert (tmp_path / BOOK_FILE).read_bytes() == before  # no mapping kept or changed
     monkeypatch.undo()
     assert book.company("New Co") is None
 
@@ -476,3 +451,86 @@ def test_the_judgement_lives_beside_the_culture_score_and_notes_until_forgotten(
     assert book.entry("Acme") == {"notes": "keep me", "scan": None}
     book.forget("acme")
     assert book.stability_signal("Acme") is None
+
+
+# --- the ui server and the scan processes it starts write the same file ---
+
+SCORES = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from job_pipeline import file_lock
+from job_pipeline.company_book import CompanyBook
+file_lock.WAIT = 60.0
+book = CompanyBook(Path(sys.argv[2]))
+print("ready", flush=True)
+sys.stdin.readline()
+for i in range(int(sys.argv[3])):
+    book.record_culture(f"Company {i}", 2)
+    time.sleep(0.002)
+"""
+
+
+def test_two_processes_writing_at_once_lose_no_update(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_lock, "WAIT", 60.0)  # a loaded machine is slow, not stuck
+    times = 60
+    src = Path(company_book.__file__).resolve().parent.parent
+    child = subprocess.Popen(
+        [sys.executable, "-c", SCORES, str(src), str(tmp_path), str(times)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        child.stdin.write("go\n")
+        child.stdin.flush()
+        book = CompanyBook(tmp_path)
+        for i in range(times):
+            book.save_notes(f"Company {i}", f"note {i}")
+            time.sleep(0.002)
+        assert child.wait(120) == 0
+    finally:
+        child.kill()
+        child.wait()
+        child.stdin.close()
+        child.stdout.close()
+    names = [f"Company {i}" for i in range(times)]
+    assert [n for i, n in enumerate(names) if book.entry(n)["notes"] != f"note {i}"] == []
+    assert [n for n in names if book.culture_score(n) != 2] == []
+
+
+def test_every_change_waits_for_the_files_lock_and_a_read_does_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    monkeypatch.setattr(company_book.redact, "saved", lambda text: text.replace("KEY", "[key]"))
+    book = CompanyBook(tmp_path)
+    book.save_notes("Acme", "keep me")
+    book.record_scan("Acme", {"state": "failed", "message": "KEY"})
+    before = book.path.read_bytes()
+    changes = {
+        "save_notes": lambda: book.save_notes("Acme", "new"),
+        "record_scan": lambda: book.record_scan("Acme", {"state": "done"}),
+        "record_culture": lambda: book.record_culture("Acme", 2),
+        "record_stability": lambda: book.record_stability("Acme", 1),
+        "forget": lambda: book.forget("Acme"),
+        "remove": lambda: book.remove("Acme"),
+        "clean_saved": book.clean_saved,
+    }
+    with file_lock.locked(book.path):
+        for name, change in changes.items():
+            with pytest.raises(TimeoutError):
+                change()
+                pytest.fail(f"{name} didn't wait for the lock")
+        assert book.entry("Acme")["notes"] == "keep me"
+        assert book.path.read_bytes() == before
+    for change in changes.values():  # each lets go of the lock it took
+        change()
+
+
+def test_cleaning_a_book_with_nothing_to_clean_takes_no_lock(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.clean_saved()
+    assert list(tmp_path.iterdir()) == []
+    book.save_notes("Acme", "x")
+    with file_lock.locked(book.path):
+        book.clean_saved()

@@ -23,7 +23,8 @@ def run_survey(
     views: dict, actions: list[str], fake_timers: bool = False, connected: bool = False
 ) -> dict:
     """Show the survey with each API path answering views[path] (views["*"] otherwise). With
-    fake_timers each "wait" action runs one round of the page's pending timers; with
+    fake_timers each "wait" action runs one round of the page's pending timers, and each
+    "timer" action only the oldest; with
     connected the page's nodes know they are on the page (isConnected)."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
@@ -537,6 +538,33 @@ def test_a_skippable_answer_can_be_skipped_from_its_editor():
     assert question("cover_letter") not in shown["text"]
 
 
+SAVE_TITLES = ["click:Edit Job titles", "submit"]
+SKIP_LETTER = ["click:Edit Cover letter style", "click:Skip: use a standard style"]
+
+
+@pytest.mark.parametrize("actions", [SAVE_TITLES, SKIP_LETTER])
+def test_an_answer_changed_on_the_profile_reloads_the_jobs_table(actions):
+    assert run_survey(DONE, actions[:1])["reloads"] == 0  # opening the editor changes nothing
+    shown = run_survey(DONE, actions)
+    assert shown["reloads"] == 1  # ranked again by the new answers
+    assert shown["scans"] == 0
+
+
+@pytest.mark.parametrize(("actions", "path"), [(SAVE_TITLES, "answer"), (SKIP_LETTER, "skip")])
+def test_a_change_the_server_refused_leaves_the_jobs_table_alone(actions, path):
+    refused = {f"POST /api/onboarding/{path}": {"fails": "try later"}}
+    shown = run_survey(DONE | refused, actions)
+    assert "try later" in shown["error"]
+    assert shown["reloads"] == 0
+
+
+def test_an_answer_saved_or_skipped_during_setup_does_not_reload_the_jobs_table():
+    before = {i: ["x"] for i in IDS[: IDS.index("cover_letter")]}
+    views = {"*": survey_view(before, at="cover_letter")}
+    assert run_survey(views, [SKIP_LETTER[1]])["reloads"] == 0
+    assert run_survey({"*": survey_view({}, at="titles")}, ["submit"])["reloads"] == 0
+
+
 def test_an_unneeded_question_left_unanswered_is_answered_in_place():
     answers = {k: v for k, v in ALL_ANSWERED.items() if k != "causes"}
     view = survey_view(answers, at=None, complete=True)
@@ -729,6 +757,149 @@ def test_no_commute_status_shows_before_there_is_a_home():
         [],
     )
     assert "ommute tiers" not in shown["text"]
+
+
+# --- work that changes the ranking after the answer was saved ---
+
+COMMUTE = "/api/onboarding/commute"
+MISSIONS = "/api/onboarding/missions"
+READY = commute("ready", sizes={"A": 4})
+
+
+def asked(shown: dict, path: str) -> int:
+    return [c["path"] for c in shown["calls"]].count(path)
+
+
+def drafting_tiers(*sequence: dict, actions: list[str]) -> dict:
+    views = DONE | {COMMUTE: {"sequence": list(sequence)}}
+    return run_survey(views, actions, fake_timers=True, connected=True)
+
+
+def test_the_jobs_table_reloads_once_when_the_commute_tiers_are_drafted():
+    drafts = [commute("drafting"), commute("drafting"), READY]
+    assert drafting_tiers(*drafts, actions=["wait"])["reloads"] == 0  # still drafting
+    shown = drafting_tiers(*drafts, actions=["wait"] * 5)
+    assert shown["reloads"] == 1
+    assert asked(shown, COMMUTE) == 3  # nothing left to wait for: no more polls
+
+
+def test_tiers_drafted_before_the_page_opened_are_neither_reloaded_nor_polled():
+    shown = drafting_tiers(READY, actions=["wait"] * 3)
+    assert (shown["reloads"], asked(shown, COMMUTE)) == (0, 1)
+
+
+def test_a_failed_commute_draft_ends_the_polling_without_a_reload():
+    failed = commute("failed", error="over quota")
+    shown = drafting_tiers(commute("drafting"), failed, actions=["wait"] * 3)
+    assert (shown["reloads"], asked(shown, COMMUTE)) == (0, 2)
+    assert "over quota" in shown["text"]
+
+
+def test_a_failed_redraft_says_why_and_that_the_earlier_tiers_are_used_without_a_reload():
+    kept = READY | {"error": "over quota"}
+    views = DONE | {
+        COMMUTE: {"sequence": [READY, kept]},
+        f"POST {COMMUTE}": commute("drafting", sizes={"A": 4}),
+    }
+    run = {"fake_timers": True, "connected": True}
+    shown = run_survey(views, ["click:Draft again"], **run)
+    assert "Until they're ready, the earlier tiers are still used" in shown["text"]
+    shown = run_survey(views, ["click:Draft again", "wait", "wait"], **run)
+    assert "Couldn't draft commute tiers around Boston, MA again: over quota" in shown["text"]
+    assert "The earlier tiers are still used: tier A: 4 places." in shown["text"]
+    assert "counts as nearby" not in shown["text"]
+    assert shown["reloads"] == 0
+
+
+def test_a_redraft_that_works_reloads_the_jobs():
+    views = DONE | {
+        COMMUTE: {"sequence": [READY | {"error": "over quota"}, READY]},
+        f"POST {COMMUTE}": commute("drafting", sizes={"A": 4}),
+    }
+    shown = run_survey(views, ["click:Try again", "wait"], fake_timers=True, connected=True)
+    assert shown["reloads"] == 1
+    assert "over quota" not in shown["text"]
+
+
+def test_a_redraft_the_server_refuses_leaves_the_earlier_tiers_shown():
+    views = DONE | {COMMUTE: READY, f"POST {COMMUTE}": {"fails": "sign in again"}}
+    shown = run_survey(views, ["click:Draft again"], fake_timers=True, connected=True)
+    assert "again: sign in again" in shown["text"]
+    assert "The earlier tiers are still used: tier A: 4 places." in shown["text"]
+    assert shown["reloads"] == 0
+
+
+def test_a_commute_draft_is_followed_after_its_screen_is_left():
+    before = {i: ["x"] for i in IDS[: IDS.index("personal")]} | {"personal": BASICS}
+    views = {
+        "*": survey_view(before, at="personal"),
+        COMMUTE: {"sequence": [commute("drafting"), READY]},
+    }
+    shown = run_survey(views, ["submit", "wait", "wait"], fake_timers=True, connected=True)
+    assert shown["question"] != question("personal")
+    assert (shown["reloads"], asked(shown, COMMUTE)) == (1, 2)
+
+
+def test_a_late_answer_about_the_old_home_does_not_end_the_wait_for_the_new_one():
+    denver = {"home": "Denver, CO"}
+    shown = drafting_tiers(
+        commute("drafting"),
+        {"held": commute("failed", error="too slow")},  # asked before the new home was saved
+        commute("drafting", **denver),
+        commute("ready", **denver),
+        actions=["wait", *SAVE_TITLES, "release", "wait"],
+    )
+    assert "too slow" not in shown["text"]
+    assert shown["reloads"] == 2  # the save's own, and the new home's tiers
+
+
+SAVE_CAUSES = ["click:Edit Causes", "submit"]
+
+
+def rating(state: str, rated: int = 0) -> dict:
+    return {"mission_rating": {"state": state, "rated": rated}}
+
+
+def saving_causes(*sequence: dict, actions: list[str]) -> dict:
+    views = DONE | {
+        "POST /api/onboarding/answer": DONE["*"] | rating("running"),
+        MISSIONS: {"sequence": list(sequence)},
+    }
+    return run_survey(views, [*SAVE_CAUSES, *actions], fake_timers=True, connected=True)
+
+
+def test_the_jobs_table_reloads_once_when_the_jobs_are_rated_against_new_causes():
+    ratings = [rating("running"), rating("done", 3)]
+    assert saving_causes(*ratings, actions=["wait"])["reloads"] == 1  # the save's own reload
+    shown = saving_causes(*ratings, actions=["wait"] * 4)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (2, 2)
+
+
+@pytest.mark.parametrize("ended", [rating("failed"), rating("done", 0), rating("idle")])
+def test_a_rating_that_changed_nothing_ends_the_polling_without_a_reload(ended):
+    shown = saving_causes(ended, actions=["wait"] * 3)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (1, 1)
+
+
+def test_a_rating_still_running_when_the_page_opens_is_followed_to_its_end():
+    views = DONE | {"/api/onboarding": DONE["*"] | rating("running"), MISSIONS: rating("done", 1)}
+    shown = run_survey(views, ["wait", "wait"], fake_timers=True)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (1, 1)
+
+
+def test_ratings_are_not_polled_when_none_is_running():
+    views = DONE | {"/api/onboarding": DONE["*"] | rating("done", 2)}
+    shown = run_survey(views, ["wait", "wait"], fake_timers=True)
+    assert (shown["reloads"], asked(shown, MISSIONS)) == (0, 0)
+
+
+def test_a_late_rating_answer_does_not_end_the_wait_for_newer_causes():
+    shown = saving_causes(
+        {"held": rating("failed")},
+        rating("done", 2),
+        actions=["wait", *SAVE_CAUSES, "release", "wait"],
+    )
+    assert shown["reloads"] == 3  # each save's own, and the newer causes' ratings
 
 
 TYPE_LABELS = dict(onboarding.COMPANY_TYPES)
@@ -1087,6 +1258,92 @@ def test_a_skill_typed_but_not_added_is_still_saved_with_the_experience():
     assert sent_answer(shown)["value"][0]["skills"] == ["Estimating", "Conduit bending"]
 
 
+def test_a_link_typed_but_not_added_is_still_saved_with_the_experience():
+    saved = [{**TRADE, "links": ["https://ada.example.com"]}]
+    link = "https://github.com/ada/grasp"
+    shown = experiences([f"set:exp-0-link={link}", "submit"], saved)
+    assert sent_answer(shown)["value"] == [{**TRADE, "links": ["https://ada.example.com", link]}]
+    again = experiences(["set:exp-0-link=https://ADA.example.com", "submit"], saved)
+    assert sent_answer(again)["value"] == saved  # there already: not saved twice
+
+
+@pytest.mark.parametrize("saved", [[TRADE], None])
+def test_a_bad_link_typed_but_not_added_stops_next_with_its_error_and_stays(saved):
+    shown = experiences(["set:exp-0-link=github.com/ada", "submit"], saved)
+    assert not posts_to(shown, "/api/onboarding/answer")
+    assert "Start the link with https://" in shown["text"]
+    assert shown["inputs"]["exp-0-link"] == "github.com/ada"
+
+
+def test_a_link_typed_on_an_untouched_card_is_not_dropped_as_an_empty_card():
+    link = "set:exp-1-link=https://github.com/ada"
+    shown = experiences(["click:Add another experience", link, "submit"], [TRADE])
+    assert not posts_to(shown, "/api/onboarding/answer")  # it still needs a title
+    assert shown["inputs"]["exp-1-link"] == "https://github.com/ada"
+
+
+def test_a_redraw_of_the_card_keeps_the_link_being_typed_and_its_error():
+    typed = ["set:exp-0-link=github.com/ada", "set:exp-0-skills=Welding"]
+    skill = "click:Add skill to experience 1"
+    shown = experiences([*typed, skill], [TRADE])
+    assert shown["inputs"]["exp-0-link"] == "github.com/ada"
+    assert "Start the link with https://" not in shown["text"]  # not asked to add it yet
+    shown = experiences([*typed, "click:Add link to experience 1", skill], [TRADE])
+    assert shown["inputs"]["exp-0-link"] == "github.com/ada"
+    assert "Start the link with https://" in shown["text"]
+    added = ["set:exp-0-link=https://github.com/ada", "click:Add link to experience 1"]
+    assert experiences(added, [TRADE])["inputs"]["exp-0-link"] == ""  # added: the box empties
+
+
+@pytest.mark.parametrize("picked", [TITLE_PICKS, []])
+def test_a_title_typed_but_not_added_is_saved_last_in_the_order(picked):
+    view = {"*": survey_view(BEFORE_TITLES | {"titles": picked}, at="titles")}
+    shown = run_survey(view, ["set:survey-custom=  Robot   Trainer ", "submit"])
+    assert sent_answer(shown)["value"] == [*picked, "Robot Trainer"]
+
+
+def test_a_typed_title_already_picked_is_saved_once():
+    view = {"*": survey_view(BEFORE_TITLES | {"titles": TITLE_PICKS}, at="titles")}
+    shown = run_survey(view, ["set:survey-custom=ai engineer", "submit"])
+    assert sent_answer(shown)["value"] == TITLE_PICKS
+
+
+def test_showing_more_titles_keeps_the_title_being_typed():
+    view = {"*": survey_view(BEFORE_TITLES | {"titles": TITLE_PICKS}, at="titles")}
+    shown = run_survey(view, ["set:survey-custom=Robot Trainer", "click:Show more titles"])
+    assert shown["inputs"]["survey-custom"] == "Robot Trainer"
+
+
+def test_a_company_typed_but_not_added_is_saved_as_the_persons_own():
+    view = {"*": companies_view(0, [company(1)])}
+    shown = run_survey(view, ["set:survey-company=Acme  Robotics", "submit"])
+    assert sent_answer(shown)["value"] == [
+        company(1), {"name": "Acme Robotics", "why": "", "selected": True, "custom": True},
+    ]  # fmt: skip
+    alone = run_survey({"*": counted_view(0)}, ["set:survey-company=Acme", "submit"])
+    assert [c["name"] for c in sent_answer(alone)["value"]] == ["Acme"]
+
+
+def test_a_typed_company_already_listed_is_ticked_not_listed_twice():
+    view = {"*": companies_view(0, [company(1), company(2, selected=False)])}
+    shown = run_survey(view, ["set:survey-company=co2", "submit"])
+    assert sent_answer(shown)["value"] == [company(1), company(2)]
+
+
+def test_a_redraw_of_the_companies_keeps_the_name_being_typed():
+    view = {"*": companies_view(0, [company(1)])}
+    shown = run_survey(view, ["set:survey-company=Acme", "click:Select none"])
+    assert shown["inputs"]["survey-company"] == "Acme"
+
+
+def test_a_refused_save_shows_why_and_keeps_the_typed_company():
+    refused = {"fails": "at most 300"}
+    view = {"*": companies_view(0, [company(1)]), "/api/onboarding/answer": refused}
+    shown = run_survey(view, ["set:survey-company=Acme", "submit"])
+    assert shown["error"] == "Couldn't save this answer: at most 300"
+    assert shown["inputs"]["survey-company"] == "Acme"
+
+
 def test_removing_the_last_saved_skill_saves_the_experience_without_skills():
     saved = [{**TRADE, "skills": ["Estimating"]}]
     shown = experiences(["click:Remove skill Estimating", "submit"], saved)
@@ -1142,6 +1399,62 @@ def test_a_computer_scientist_sees_neither_and_a_saved_value_stays_editable():
 def test_the_survey_can_be_finished_with_no_work_history():
     shown = experiences(["submit"])
     assert sent_answer(shown) == {"step": "experiences", "value": []}
+
+
+ENTRY, MID = "click:Entry level (0-2 years)", "click:Mid level (2-5 years)"
+LEVELS = {
+    o["label"]: o["value"]
+    for s in onboarding.STEPS
+    if s["id"] == "experience"
+    for o in s["options"]
+}
+
+
+def pick_experience(*actions: str, **views: dict) -> dict:
+    """The experience question, whose pick submits itself after a moment, under fake timers."""
+    before = {i: ["x"] for i in IDS[: IDS.index("experience")]}
+    page = {"*": survey_view(before, at="experience")} | views
+    return run_survey(page, list(actions), fake_timers=True)
+
+
+def experience_saved(label: str) -> dict:
+    return {
+        "path": "/api/onboarding/answer",
+        "body": {"step": "experience", "value": LEVELS[label.removeprefix("click:")]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("actions", "saved"),
+    [
+        ([ENTRY, "timer"], ENTRY),
+        ([ENTRY, ENTRY, "timer", "timer"], ENTRY),  # a double-click
+        ([ENTRY, MID, "timer", "timer"], MID),  # the last choice counts
+        ([ENTRY, "submit", "timer"], ENTRY),  # Next before the pick submits itself
+    ],
+)
+def test_picking_an_experience_level_saves_that_question_only(actions, saved):
+    shown = pick_experience(*actions)
+    assert shown["posted"] == [experience_saved(saved)]
+    assert shown["question"] == question("authorization")  # shown, and left for the person
+
+
+def test_back_right_after_a_pick_submits_nothing():
+    shown = pick_experience(ENTRY, "click:Back", "timer")
+    assert shown["posted"] == []
+    assert shown["question"] == question("workplace")
+
+
+def test_a_failed_save_is_not_sent_again_by_the_pick_before_it():
+    refused = {"POST /api/onboarding/answer": {"fails": "try later"}}
+    shown = pick_experience(ENTRY, "submit", "timer", **refused)
+    assert shown["posted"] == [experience_saved(ENTRY)]
+    assert "try later" in shown["error"]
+
+
+def test_cancel_right_after_a_pick_on_the_profile_saves_nothing():
+    shown = run_survey(DONE, ["click:Edit Experience", MID, "click:Cancel", "timer"], True)
+    assert shown["posted"] == []
 
 
 def _screen(step_id: str, fields: list[str], saved=None, actions=()) -> dict:

@@ -25,6 +25,10 @@ from cryptography.fernet import Fernet
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OWNER_EMAIL = "owner@example.com"
 DEFAULT_PASSWORD = "correct-horse-battery-staple"
+# Generous, for a loaded PC: a server that exits early is reported at once, so only one that hangs
+# takes this long to fail.
+START_SECONDS = 120.0
+ANSWER_SECONDS = 15.0  # for one request the server has accepted
 
 
 def free_port() -> int:
@@ -93,24 +97,27 @@ class ServerHandle:
         self.env = env
         self.proc: subprocess.Popen[str] | None = None
 
+    def command(self) -> list[str]:
+        return [
+            sys.executable,
+            "-m",
+            "job_pipeline.cli",
+            "ui",
+            "--no-browser",
+            "--port",
+            str(self.port),
+        ]
+
     def start(self) -> None:
         self.proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "job_pipeline.cli",
-                "ui",
-                "--no-browser",
-                "--port",
-                str(self.port),
-            ],
+            self.command(),
             cwd=str(REPO_ROOT),
             env=self.env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + START_SECONDS
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 out, err = self.proc.communicate(timeout=2)
@@ -119,6 +126,8 @@ class ServerHandle:
                 )
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1.0)
+                conn.connect()
+                conn.sock.settimeout(ANSWER_SECONDS)
                 conn.request("GET", "/signin")
                 resp = conn.getresponse()
                 resp.read()

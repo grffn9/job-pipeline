@@ -33,6 +33,11 @@ TUNNEL_TOKEN=<the tunnel token>
 
 Put every allowed email in both the Access policy and `ALLOWED_EMAILS`.
 
+The app fetches Access's signing keys again once they are an hour old. While that fetch fails, it
+tries once a minute and keeps using the keys it has for at most one more hour, then refuses every
+request until a fetch works. So a key Cloudflare withdraws during such an outage may be accepted
+for up to that extra hour; restart the app to drop the keys it holds at once.
+
 The AI steps (company suggestions, job titles, commute tiers, scans) use API keys. Put at least
 one of `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` in `.env`; those two can search the web, which
 company suggestions and commute tiers need (`GEMINI_API_KEY`'s free tier can't). With `OPENROUTER_API_KEY` as well, TypeSafe Jev
@@ -80,7 +85,8 @@ form in a headless Chromium. Compose turns it on (`JOB_PIPELINE_BROWSER_AGENT=on
 server's start log says so: `Browser form reads: on`. Set `JOB_PIPELINE_BROWSER_AGENT=off` in
 `.env` to stop the review offering it. Each read runs on the account's own browser profile,
 `/data/profiles/<account>/browser-profile/`, never a shared one, so one account's cookies or
-sign-ins never reach another's reads.
+sign-ins never reach another's reads. That browser opens public sites only: never the server
+itself, the compose network or the host's network (see "Agent lockdown" in [APPLY.md](APPLY.md)).
 
 The image installs `@playwright/mcp` at the version `agent_fill.PLAYWRIGHT_MCP_VERSION` names
 (the Dockerfile's `PLAYWRIGHT_MCP_VERSION`, which `tests/test_deploy.py` keeps equal to it), and

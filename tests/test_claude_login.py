@@ -10,7 +10,7 @@ import pytest
 
 from job_pipeline import claude_login
 
-pytestmark = pytest.mark.skipif(claude_login.pty is None, reason="needs a POSIX pseudo-terminal")
+needs_pty = pytest.mark.skipif(claude_login.pty is None, reason="needs a POSIX pseudo-terminal")
 
 FAKE = """#!{python}
 import json, os, sys
@@ -64,6 +64,7 @@ def wait_for(cl, check, seconds=10):
     pytest.fail(f"never got there: {cl.snapshot()}")
 
 
+@needs_pty
 def test_signing_in_shows_claude_codes_link_and_passes_the_typed_code_to_it(tmp_path, fake_claude):
     cl = login(tmp_path, fake_claude)
     assert not cl.connected() and cl.unavailable() == ""
@@ -80,6 +81,7 @@ def test_signing_in_shows_claude_codes_link_and_passes_the_typed_code_to_it(tmp_
     assert cl.environ() == {"CLAUDE_CONFIG_DIR": str(cl.folder)}
 
 
+@needs_pty
 def test_a_wrong_code_signs_nothing_in(tmp_path, fake_claude):
     cl = login(tmp_path, fake_claude)
     cl.start()
@@ -90,6 +92,7 @@ def test_a_wrong_code_signs_nothing_in(tmp_path, fake_claude):
     assert not cl.connected()
 
 
+@needs_pty
 def test_the_sign_in_gets_none_of_the_servers_sign_ins_or_secrets(tmp_path, fake_claude):
     server = {"PATH": os.defpath, "HOME": str(tmp_path), "CLAUDE_CODE_OAUTH_TOKEN": "owner's",
               "ANTHROPIC_API_KEY": "owner's", "JOB_PIPELINE_SECRET_KEY": "secret",
@@ -107,6 +110,7 @@ def test_the_sign_in_gets_none_of_the_servers_sign_ins_or_secrets(tmp_path, fake
         assert var not in env
 
 
+@needs_pty
 def test_signing_out_signs_claude_code_out_and_deletes_the_folder(tmp_path, fake_claude):
     cl = login(tmp_path, fake_claude)
     cl.start()
@@ -122,6 +126,7 @@ def test_typing_with_no_sign_in_open_is_refused(tmp_path, fake_claude):
         login(tmp_path, fake_claude).send("x")
 
 
+@needs_pty
 def test_without_claude_code_it_says_so(tmp_path):
     cl = claude_login.ClaudeLogin(tmp_path, exe=lambda: None)
     assert "isn't installed" in cl.unavailable()
@@ -132,3 +137,80 @@ def test_without_claude_code_it_says_so(tmp_path):
 def test_a_terminal_uis_redrawn_lines_show_once_without_escape_codes():
     raw = "\x1b[?25l\x1b[2K\x1b[1GWaiting…\r\x1b[2K\x1b[1GWaiting…\r\n\x1b]0;title\x07Done\r\n"
     assert claude_login.screen_lines(raw) == ["Waiting…", "Done"]
+
+
+# What stands in for Claude Code on every OS: run as `python auth login --claudeai` in the folder.
+PIPED = """import json, os, sys, time
+if sys.argv[1] == "status":
+    time.sleep(float(os.environ.get("FAKE_STATUS_SECONDS", "0")))
+    print(json.dumps({"loggedIn": True}))
+elif os.environ.get("FAKE_LOGIN") != "done":
+    print("Paste code here if prompted > ", flush=True)
+    time.sleep(60)
+"""
+
+
+@pytest.fixture
+def piped(tmp_path, monkeypatch):
+    """Makes a ClaudeLogin whose terminal is a pipe, so its time limit is checked on Windows too."""
+    made = []
+
+    def make(limit, **environ):
+        monkeypatch.setattr(claude_login, "pty", object())
+        monkeypatch.setattr(claude_login, "_open_terminal", os.pipe)
+        monkeypatch.setattr(claude_login, "ENV_ALLOW", (*claude_login.ENV_ALLOW, *environ))
+        monkeypatch.setattr(claude_login, "SESSION_SECONDS", limit)
+        cl = claude_login.ClaudeLogin(
+            tmp_path / "acct", exe=lambda: sys.executable, environ={**os.environ, **environ}
+        )
+        cl.folder.mkdir(parents=True)
+        (cl.folder / "auth").write_text(PIPED, encoding="utf-8")
+        made.append(cl)
+        return cl
+
+    yield make
+    for cl in made:
+        cl.cancel()
+
+
+def assert_timed_out(cl, proc):
+    shown = wait_for(cl, lambda s: s["state"] != "running")
+    assert shown["state"] == "failed" and "timed out" in shown["error"]
+    assert proc.wait(timeout=10) != 0  # stopped, not left to finish
+    assert not cl.connected()
+    with pytest.raises(RuntimeError, match="start one"):
+        cl.send("late-code")
+
+
+def test_an_idle_sign_in_ends_at_its_time_limit(piped):
+    cl = piped(limit=2)
+    cl.start()
+    assert_timed_out(cl, cl._proc)
+
+
+@needs_pty
+def test_an_idle_sign_in_in_a_real_terminal_ends_at_its_time_limit(
+    tmp_path, fake_claude, monkeypatch
+):
+    monkeypatch.setattr(claude_login, "SESSION_SECONDS", 2)
+    cl = login(tmp_path, fake_claude)
+    cl.start()
+    assert_timed_out(cl, cl._proc)
+
+
+def test_a_sign_in_finished_just_before_the_limit_still_counts(piped):
+    cl = piped(limit=3, FAKE_LOGIN="done", FAKE_STATUS_SECONDS="5")
+    cl.start()  # Claude Code is done at once; asking whether it signed in outlasts the limit
+    shown = wait_for(cl, lambda s: s["state"] != "running", seconds=30)
+    assert shown["state"] == "signed-in" and cl.connected()
+
+
+def test_an_ended_sign_ins_time_limit_leaves_the_next_one_open(piped, monkeypatch):
+    cl = piped(limit=2)
+    cl.start()
+    first = cl._proc
+    monkeypatch.setattr(claude_login, "SESSION_SECONDS", 60)
+    cl.start()
+    assert first.poll() is not None
+    time.sleep(3)
+    assert cl.snapshot()["state"] == "running" and cl._proc.poll() is None

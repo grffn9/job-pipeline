@@ -63,6 +63,7 @@ const state = {
   answered: new Set(), // "run:ask" rounds sent, which read as running until the run moves on
   questionDrafts: {}, // each job's custom application questions typed in the review, by job id
   review: null, // the packet open for review: {id, data, piece}
+  packetBusy: new Set(), // ids of the jobs whose packet's revision or approval request is out
   scan: null,
   discover: null, // the account's online discovery run, as /api/discover last gave it
   pull: null, // the setup survey's running company pull: {done, total, jobs}, from onboarding.js
@@ -135,6 +136,51 @@ async function api(path, body) {
     throw error;
   }
   return data;
+}
+
+// --- answers that come late ---
+
+// The server's answers don't always come back in the order they were asked for. Each list the
+// page shows (the jobs, the companies, the interviews, the runs) keeps when, on the page's own
+// count, its latest read was asked, the read it shows was asked, and a change to it was last
+// answered: an answer asked for before either of the last two may hold an older list than the
+// one shown.
+let clock = 0;
+const jobsSeen = { asked: 0, shown: 0, changed: 0 };
+const companiesSeen = { asked: 0, shown: 0, changed: 0 };
+const interviewsSeen = { asked: 0, shown: 0, changed: 0 };
+const runsSeen = { asked: 0, shown: 0, changed: 0 };
+
+function isStale(seen, began) {
+  return began < seen.shown || began < seen.changed;
+}
+
+// Read a list: what ask() answers, asked again while a change was answered meanwhile. null when a
+// newer read was asked for, whose answer is the one to show.
+async function readLatest(seen, ask) {
+  for (;;) {
+    const began = (seen.asked = ++clock);
+    let data;
+    try {
+      data = await ask();
+    } catch (e) {
+      if (isStale(seen, began) && began !== seen.asked) return null;
+      throw e;
+    }
+    if (!isStale(seen, began)) {
+      seen.shown = began;
+      return data;
+    }
+    if (began !== seen.asked) return null;
+  }
+}
+
+// A change to a list, begun at began, was answered. True when the list in its answer can be
+// shown; false when another answer came meanwhile, so the list has to be read again.
+function changeAnswered(seen, began) {
+  const current = !isStale(seen, began);
+  seen.changed = ++clock;
+  return current;
 }
 
 // The "connect an AI first" prompt every web AI action shows on ai_setup_required: the server's
@@ -414,22 +460,46 @@ function moveRow(id, target, how) {
 // Show ids as your order ([]: rank order) at once, then save it. Saves go one at a time in the
 // order made, so the last move is the one kept; one the server refuses puts the rows back.
 let orderSaves = Promise.resolve();
+let ordersOut = 0; // saves not answered yet: until they are, the rows stay as last moved
+let lastOrder = new Map(); // job id -> position, as last moved
 function saveOrder(ids, done) {
   const before = new Map(state.jobs.map((j) => [j.id, j.position || 0]));
   const position = new Map(ids.map((id, n) => [id, n + 1]));
   for (const j of state.jobs) j.position = position.get(j.id) || 0;
+  lastOrder = position;
+  ordersOut++;
   state.sort = null;
   renderGrid();
   orderSaves = orderSaves.then(async () => {
     try {
       await api("/api/order", { ids });
+      changeAnswered(jobsSeen, clock);
       toast(done);
     } catch (e) {
       for (const j of state.jobs) if (before.has(j.id)) j.position = before.get(j.id);
       showError(`Couldn't save the order: ${e.message}`);
       renderGrid();
+    } finally {
+      ordersOut--;
     }
   });
+}
+
+// Take the server's jobs, keeping the order the person moved them into while it is being saved.
+function setJobs(jobs) {
+  if (ordersOut) for (const j of jobs) j.position = lastOrder.get(j.id) || 0;
+  state.jobs = jobs;
+}
+
+// A change to the jobs, begun at began, was answered: show the table it answers with, or read the
+// jobs again when that table may be older than the one shown. False when the page has to make the
+// change to its own rows (until that read answers, or for a server that sends no table).
+function takeJobs(data, began) {
+  const current = changeAnswered(jobsSeen, began);
+  if (!Array.isArray(data.jobs)) return false;
+  if (current) setJobs(data.jobs);
+  else loadJobs();
+  return current;
 }
 
 function resetOrder() {
@@ -524,6 +594,7 @@ function renderGrid() {
     rowDrag.redraw = true; // a reload mid-drag would take away the row being dragged: wait
     return;
   }
+  const focusBack = keepFocus(); // before state.shown changes: it says which column a cell is in
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
   const cols = state.shown;
@@ -560,6 +631,42 @@ function renderGrid() {
   renderFilteredToggle();
   renderStatus();
   showCell();
+  focusBack();
+}
+
+// A redraw replaces the header, the rows and the status chips. Returns what puts the focus back
+// after it: on the control drawn in place of the one that had it, else (its row is gone, or an
+// editor closed) on the table, where the arrow keys work. It does nothing when the focus was
+// elsewhere.
+function keepFocus() {
+  const control = document.activeElement;
+  const grid = $("#grid");
+  const chips = $("#status-chips");
+  let find;
+  if (control && chips.contains(control)) {
+    const status = control.getAttribute("data-status"); // null: All
+    find = () => [...chips.children].find((c) => c.getAttribute("data-status") === status) || chips.children[0];
+  } else if (control && grid.contains(control)) {
+    const cell = cellAt(control);
+    const id = control.closest("tr[data-id]")?.getAttribute("data-id");
+    const key = control.closest("th[data-key]")?.getAttribute("data-key");
+    find = () => {
+      if (grid.contains(control)) return control; // in the open editor, put back as it was
+      // A cell holds one control, whose class may change (a status picker's names its status).
+      if (cell) return cellElement(cell)?.querySelector(control.tagName);
+      const within = id ? `tbody tr[data-id="${id}"]` : key ? `th[data-key="${key}"]` : "thead";
+      return [...(grid.querySelector(within)?.querySelectorAll(control.tagName) || [])].find(
+        (c) => c.className === control.className,
+      );
+    };
+  } else {
+    return () => {};
+  }
+  return () => {
+    const next = find();
+    if (next) next.focus({ preventScroll: true });
+    if (!next || document.activeElement !== next) $("#grid-wrap").focus({ preventScroll: true });
+  };
 }
 
 // Jobs your prefs rule out (prefs changed since they were found, or added by hand) are kept,
@@ -571,7 +678,8 @@ function renderFilteredToggle() {
 }
 
 // A redraw (a finished scan, run or pull reloads the table at any time) puts the open cell
-// editor back in its cell as it was: what has been typed, the caret and the focus.
+// editor back in its cell as it was: what has been typed and the caret (keepFocus does the focus
+// of a dropdown or checklist).
 function keepEditor(open, [start, end]) {
   const td = cellElement(open);
   if (!td) {
@@ -868,10 +976,11 @@ function actionsFor(job) {
   return out;
 }
 
-// A job you started on (moved its status on, or had its packet built) can go too, but its
-// confirm says what goes with it: it was the record of that application.
+// A job you started on (its status moved on, or it has a packet, a stage, an interview or notes:
+// db.started) can go too, but its confirm says what goes with it: it was the record of that
+// application.
 function isStarted(job) {
-  return job.status !== "new" || Boolean(job.can_open);
+  return Boolean(job.started) || job.status !== "new" || Boolean(job.can_open);
 }
 
 // The jobs a confirm names, one per line, up to 12.
@@ -885,7 +994,7 @@ async function removeJob(job) {
   const record = isStarted(job)
     ? `
 
-You've marked it ${job.status}: it leaves the table with what you recorded on it ` +
+${job.status === "new" ? "You've started on it" : `You've marked it ${job.status}`}: it leaves the table with what you recorded on it ` +
       "(its packet's files stay)."
     : "";
   const ok = window.confirm(
@@ -926,9 +1035,9 @@ async function removeJobs(jobs) {
   const ids = jobs.map((j) => j.id);
   const which = jobRefs(ids);
   try {
+    const began = ++clock;
     const data = await api("/api/jobs/remove", ids.length === 1 ? { id: ids[0] } : { ids });
-    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-    else state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
+    if (!takeJobs(data, began)) state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
     state.removedCount = typeof data.removed === "number" ? data.removed : state.removedCount + ids.length;
     ids.forEach((id) => state.selected.delete(id));
     undoToast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, ids, () => restoreJobs(ids));
@@ -942,8 +1051,9 @@ async function removeJobs(jobs) {
 async function restoreJobs(ids) {
   const which = jobRefs(ids);
   try {
+    const began = ++clock;
     const data = await api("/api/jobs/restore", { ids });
-    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    takeJobs(data, began);
     state.removedCount =
       typeof data.removed === "number" ? data.removed : Math.max(0, state.removedCount - ids.length);
     if (state.removedList) {
@@ -960,9 +1070,9 @@ async function restoreJobs(ids) {
 
 async function toggleJob(job, active) {
   try {
+    const began = ++clock;
     const data = await api("/api/jobs/toggle", { id: job.id, active });
-    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-    else if (!data.active) state.jobs = state.jobs.filter((j) => j.id !== job.id);
+    if (!takeJobs(data, began) && !data.active) state.jobs = state.jobs.filter((j) => j.id !== job.id);
     if (typeof data.removed === "number") state.removedCount = data.removed;
     if (!data.active) state.selected.delete(job.id);
     if (data.active) toast(`Restored #${job.id}`);
@@ -1241,9 +1351,9 @@ async function saveEdit(job, fields, done) {
   // and the whole table ranked again, since a correction changes what is worked out from it
   // (effort, where, rank); marking a job applied fills in its submitted date.
   try {
+    const began = ++clock;
     const data = await api("/api/update", { id: job.id, ...fields });
-    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-    else Object.assign(job, data.job);
+    if (!takeJobs(data, began)) Object.assign(job, data.job);
     toast(done);
   } catch (e) {
     showError(`Couldn't update #${job.id}: ${e.message}`);
@@ -1253,9 +1363,9 @@ async function saveEdit(job, fields, done) {
 
 async function unmarkEdited(job, col, fields) {
   try {
+    const began = ++clock;
     const data = await api("/api/jobs/unmark", { id: job.id, fields });
-    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-    else Object.assign(job, data.job);
+    if (!takeJobs(data, began)) Object.assign(job, data.job);
     toast(`Scans can update #${job.id}'s ${col.label.toLowerCase()} again`);
   } catch (e) {
     showError(`Couldn't reset #${job.id}'s ${col.label.toLowerCase()}: ${e.message}`);
@@ -1482,6 +1592,7 @@ function renderChips() {
     el("button", {
       type: "button",
       class: "chip",
+      "data-status": value === null ? undefined : value,
       "aria-pressed": String(value === null ? state.statusFilter.size === 0 : state.statusFilter.has(value)),
       text: `${label} ${n}`,
       onclick: () => {
@@ -1600,7 +1711,8 @@ function openColumnMenu(key, e) {
   const shown = state.shown;
   const at = shown.findIndex((c) => c.key === key);
   const hidden = state.columns.filter((c) => state.hidden.has(c.key));
-  const item = (text, disabled, act) =>
+  // An action redraws the header: the keyboard goes to focusKey's sort button, not the hidden menu.
+  const item = (text, disabled, act, focusKey = key) =>
     el("button", {
       type: "button",
       role: "menuitem",
@@ -1610,11 +1722,13 @@ function openColumnMenu(key, e) {
       onclick: () => {
         closeColumnMenu();
         act();
+        focusHeader(focusKey);
       },
     });
   const sep = () => el("div", { class: "column-menu-sep", role: "separator" });
+  const neighbour = shown[at + 1] || shown[at - 1]; // none when it is the only one: Hide is off
   const items = [
-    item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true)),
+    item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true), neighbour?.key),
     item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
     item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
   ];
@@ -1636,11 +1750,13 @@ function closeColumnMenu(back = false) {
   menu.hidden = true;
   const key = columnMenuFor;
   columnMenuFor = null;
-  if (back && key !== null) {
-    const th = $("#grid thead").querySelector(`th[data-key="${key}"]`);
-    const sort = th && th.querySelector("button.sort");
-    if (sort) sort.focus();
-  }
+  if (back && key !== null) focusHeader(key);
+}
+
+// Put the keyboard on a column's sort button, or on the table when that column isn't shown.
+function focusHeader(key) {
+  const sort = $("#grid thead").querySelector(`th[data-key="${key}"]`)?.querySelector("button.sort");
+  (sort || $("#grid-wrap")).focus();
 }
 
 function setHidden(keys, hide) {
@@ -1679,7 +1795,7 @@ function openCellMenu(cell, td, e) {
     tabindex: "-1",
     text: "Let scans update this again",
     onclick: () => {
-      closeCellMenu(false);
+      closeCellMenu(true);
       unmarkEdited(job, col, fields);
     },
   });
@@ -1728,18 +1844,27 @@ function showCell() {
   const cell = state.cell;
   const job = cell && state.jobs.find((j) => j.id === cell.id);
   const col = cell && state.columns.find((c) => c.key === cell.key);
-  const reset = $("#cell-reset");
   if (!job || !col) {
     $("#cell-ref").textContent = "—";
     $("#cell-value").textContent = "Click a cell to see all of it here.";
     $("#cell-value").classList.add("muted");
-    if (reset) reset.hidden = true;
+    showCellReset(false);
     return;
   }
   $("#cell-ref").textContent = `#${job.id} ${col.label}`;
   $("#cell-value").textContent = display(job, col.key, true);
   $("#cell-value").classList.remove("muted");
-  if (reset) reset.hidden = editedFields(job, col.key).length === 0;
+  showCellReset(editedFields(job, col.key).length > 0);
+}
+
+// Show or hide the formula bar's reset button. Hiding it while it has the focus (it was just
+// pressed) puts the keyboard on the table, where the arrow keys go on from the selected cell.
+function showCellReset(show) {
+  const reset = $("#cell-reset");
+  if (!reset) return;
+  const focused = document.activeElement === reset;
+  reset.hidden = !show;
+  if (!show && focused) $("#grid-wrap").focus({ preventScroll: true });
 }
 
 function moveCell(dRow, dCol) {
@@ -1917,14 +2042,20 @@ async function sendAnswers(skip) {
 
 // --- the review: a built packet's pieces to read, change with the AI and download ---
 
+let reviewsAsked = 0; // only the latest review asked for opens
+let reviewTextOf = null; // id of the job whose review last opened: the text in its boxes is for it
 async function openReview(job) {
+  const asked = ++reviewsAsked;
   try {
     const data = await api(`/api/review/${job.id}`);
-    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed});
+    if (asked !== reviewsAsked) return;
+    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed}, and
+    // once ready the version of the file it was made from and the frame showing it);
     // withPdfs: whether Download for submission includes them
     const piece = data.pieces.length ? data.pieces[0].piece : null;
-    state.review = {
+    const r = {
       id: job.id, data, piece, pdfs: {}, withPdfs: true, packet: null,
+      reloads: 0, // the latest reload asked for: only its answer is shown
       upload: null, // the resume/CV uploaded here: {upload_id, name}
       uploadSeq: 0, // the latest file chosen: only its answer may set upload
       uploading: false, // that file is still on its way
@@ -1932,13 +2063,22 @@ async function openReview(job) {
       answering: false, // a questions request is out
       questions: (state.questionDrafts[job.id] ||= []), // this job's own questions, until answered
     };
-    resetPacketBuild(state.review);
-    await loadPacket(state.review);
+    await loadPacket(r);
+    if (asked !== reviewsAsked) return;
+    state.review = r;
+    resetPacketBuild(r);
     $("#review-request").value = "";
-    $("#review-error").hidden = true;
+    if (reviewTextOf !== r.id) {
+      // typed for another job's packet; the same job's stays when its review opens again
+      $("#packet-revise-notes").value = "";
+      $("#review-add-details").value = "";
+    }
+    reviewTextOf = r.id;
+    for (const slot of ["#review-error", "#packet-revise-error", "#review-add-error"]) $(slot).hidden = true;
     openDialog($("#review-dialog")); // open first: a Word page is laid out by measuring it
     renderReview();
   } catch (e) {
+    if (asked !== reviewsAsked) return;
     showError(`Couldn't open #${job.id}'s packet: ${e.message}`);
   }
 }
@@ -1946,18 +2086,44 @@ async function openReview(job) {
 async function reloadReview() {
   const r = state.review;
   if (!r) return;
+  const asked = ++r.reloads;
+  const current = () => state.review === r && r.reloads === asked;
   try {
     const data = await api(`/api/review/${r.id}`);
-    if (state.review !== r) return; // closed or another opened meanwhile
+    if (!current()) return; // closed, another opened or this one reloaded again meanwhile
     r.data = data;
+    r.pdfs = currentPdfs(r.pdfs, data.pieces);
     await loadPacket(r);
-    if (state.review !== r) return;
-    r.pdfs = {}; // a revision may have changed a document: its PDF is made again
+    if (!current()) return;
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
   } catch (e) {
+    if (!current()) return;
     showError(`Couldn't reload #${r.id}'s packet: ${e.message}`);
   }
+}
+
+// The PDFs still right for these pieces: each one made from its document's file as it is now.
+// Any other is made again: a changed document's, one of an unknown version, and one still
+// rendering, since nothing says yet which version it will be.
+function currentPdfs(pdfs, pieces) {
+  const kept = pieces.filter((p) => {
+    const pdf = pdfs[p.piece];
+    return p.pdf && p.version && pdf && pdf.state === "ready" && pdf.version === p.version;
+  });
+  return Object.fromEntries(kept.map((p) => [p.piece, pdfs[p.piece]]));
+}
+
+// Why something asked for in review r failed: in its error line (slot), or on the page once
+// another review is open or it is closed.
+function reviewFailed(r, slot, message) {
+  if (state.review !== r) {
+    showError(`#${r.id}'s packet: ${message}`);
+    return;
+  }
+  const error = $(slot);
+  error.textContent = message;
+  error.hidden = false;
 }
 
 function renderReview() {
@@ -2000,15 +2166,26 @@ function renderReview() {
   const showPdf = pdf && pdf.state === "ready";
   const showPage = !showPdf && piece && piece.page;
   preview.className = showPdf ? "review-preview pdf" : showPage ? "review-preview page" : "review-preview";
-  preview.replaceChildren(
-    ...(!piece
-      ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
-      : showPdf
-        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece), title: `${piece.label} (PDF)` })]
-        : showPage
-          ? []
-          : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
-  );
+  // A frame put in the page again loads its PDF again and loses the reader's place, so one already
+  // showing this PDF stays as it is. It is kept with its PDF's entry in r.pdfs, which a reload
+  // drops once the document has changed. Its address names the version it shows, so the file
+  // changing as the frame loads can't pass another version off as this one.
+  if (!showPdf || preview.querySelector("iframe") !== pdf.frame) {
+    if (showPdf) {
+      const version = pdf.version ? `?version=${encodeURIComponent(pdf.version)}` : "";
+      const src = pdfPath(data.id, piece) + version + PAGE_ONLY;
+      pdf.frame = el("iframe", { class: "review-pdf", src, title: `${piece.label} (PDF)` });
+    }
+    preview.replaceChildren(
+      ...(!piece
+        ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
+        : showPdf
+          ? [pdf.frame]
+          : showPage
+            ? []
+            : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
+    );
+  }
   if (showPage) drawPages(preview, piece.page, `/api/review/${data.id}/image/${piece.piece}/`);
   const note = $("#review-pdf-note");
   note.textContent = pdfNote(data, piece, pdf);
@@ -2262,7 +2439,7 @@ function renderPacket(r, zip) {
     : "Not approved yet: read the preview, then approve the packet to enable the download.";
   const approve = $("#review-approve");
   approve.hidden = !packet;
-  approve.disabled = approved;
+  renderPacketButtons();
   approve.textContent = approved ? "Approved" : "Approve packet";
   const link = $("#review-zip");
   if (approved) {
@@ -2276,22 +2453,43 @@ function renderPacket(r, zip) {
   }
 }
 
-async function approvePacket() {
+// Revise packet and Approve packet: both off while either's request for this job is out, even
+// if its review was closed and opened again meanwhile.
+function renderPacketButtons() {
   const r = state.review;
   if (!r) return;
+  const busy = state.packetBusy.has(r.id);
+  $("#packet-revise-submit").disabled = busy;
+  $("#review-approve").disabled = busy || Boolean(r.packet && r.packet.approved);
+}
+
+function setPacketBusy(id, busy) {
+  if (busy) state.packetBusy.add(id);
+  else state.packetBusy.delete(id);
+  renderPacketButtons();
+}
+
+async function approvePacket() {
+  const r = state.review;
+  if (!r || state.packetBusy.has(r.id)) return;
+  setPacketBusy(r.id, true);
   try {
     await api("/api/review/approve", { job_id: r.id });
-    await loadPacket(r);
+    const open = state.review;
+    if (!open || open.id !== r.id) return;
+    await loadPacket(open);
     renderReview();
   } catch (e) {
     showError(`Couldn't approve #${r.id}'s packet: ${e.message}`);
+  } finally {
+    setPacketBusy(r.id, false);
   }
 }
 
 async function revisePacket(event) {
   event.preventDefault();
   const r = state.review;
-  if (!r) return;
+  if (!r || state.packetBusy.has(r.id)) return;
   const error = $("#packet-revise-error");
   const notes = $("#packet-revise-notes").value.trim();
   if (!notes) {
@@ -2301,15 +2499,18 @@ async function revisePacket(event) {
   }
   error.hidden = true;
   showAiSetup("packet-ai-setup", "");
+  setPacketBusy(r.id, true);
   try {
     await api("/api/review/revise", { job_id: r.id, piece: $("#packet-revise-piece").value || "resume", notes });
-    $("#packet-revise-notes").value = "";
+    if (!state.review || state.review.id !== r.id) return; // what is typed now is for another job's packet
+    const box = $("#packet-revise-notes");
+    if (state.review === r || box.value.trim() === notes) box.value = ""; // opened again: keep newer notes
     await reloadReview(); // the revision cleared the approval: approve again to download
   } catch (e) {
-    if (state.review !== r) return;
-    if (aiSetupFailure("packet-ai-setup", e)) return;
-    error.textContent = `Couldn't revise: ${e.message}`;
-    error.hidden = false;
+    if (state.review === r && aiSetupFailure("packet-ai-setup", e)) return;
+    reviewFailed(r, "#packet-revise-error", `Couldn't revise: ${e.message}`);
+  } finally {
+    setPacketBusy(r.id, false);
   }
 }
 
@@ -2489,7 +2690,7 @@ async function addPiece(event) {
     const known = new Set(state.runs.map((x) => x.id));
     await api("/api/review/add", { id: r.id, piece: piece.piece, details });
     r.adding = piece; // tellEnded says how it went and shows it once it's written
-    $("#review-add-details").value = "";
+    if (state.review === r) $("#review-add-details").value = ""; // else it is another job's
     r.filled = "";
     toast(
       piece.more
@@ -2500,8 +2701,7 @@ async function addPiece(event) {
     schedulePoll();
     await tellIfEnded(r, "revise", known);
   } catch (e) {
-    error.textContent = `Couldn't ask for that: ${e.message}`;
-    error.hidden = false;
+    reviewFailed(r, "#review-add-error", `Couldn't ask for that: ${e.message}`);
   }
 }
 
@@ -2518,18 +2718,22 @@ function reviewPdf(r, piece) {
 }
 
 async function renderPdf(r, piece) {
-  const pdfs = r.pdfs;
+  const asked = r.pdfs[piece];
   let done;
   try {
-    await api(`/api/review/${r.id}/pdf/${piece}`);
-    done = { state: "ready" };
+    const { version } = await api(`/api/review/${r.id}/pdf/${piece}`);
+    done = { state: "ready", version };
   } catch (e) {
     done = { state: "failed", message: e.message };
   }
-  if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
-  pdfs[piece] = done;
+  if (r.pdfs[piece] !== asked) return; // reloaded meanwhile: the new version renders on its own
+  r.pdfs[piece] = done;
   if (state.review === r) renderReview(); // the document shown, or what Download offers
 }
+
+// Opens the browser's PDF viewer on the page alone. LibreOffice's PDFs ask for its sidebar, which
+// covers the page in Firefox (pagemode) and narrows it in Chrome (navpanes).
+const PAGE_ONLY = "#pagemode=none&navpanes=0";
 
 function pdfPath(id, piece) {
   return `/api/review/${id}/${piece.piece}.pdf`;
@@ -3061,14 +3265,13 @@ async function revisePiece(event) {
   try {
     const known = new Set(state.runs.map((x) => x.id));
     await api("/api/review/revise", { id: r.id, piece: r.piece, request });
-    $("#review-request").value = "";
+    if (state.review === r) $("#review-request").value = ""; // else it is another job's
     toast("The AI is making your change: the review shows it once it's done");
     await refreshRuns();
     schedulePoll();
     await tellIfEnded(r, "revise", known);
   } catch (e) {
-    error.textContent = `Couldn't ask for that change: ${e.message}`;
-    error.hidden = false;
+    reviewFailed(r, "#review-error", `Couldn't ask for that change: ${e.message}`);
   }
 }
 
@@ -3089,8 +3292,7 @@ async function undoPiece() {
     await reloadReview();
   } catch (e) {
     renderReviewBusy();
-    error.textContent = `Couldn't undo that change: ${e.message}`;
-    error.hidden = false;
+    reviewFailed(r, "#review-error", `Couldn't undo that change: ${e.message}`);
   }
 }
 
@@ -3111,8 +3313,7 @@ async function removePiece() {
     await reloadReview();
   } catch (e) {
     renderReviewBusy();
-    error.textContent = `Couldn't remove it: ${e.message}`;
-    error.hidden = false;
+    reviewFailed(r, "#review-error", `Couldn't remove it: ${e.message}`);
   }
 }
 
@@ -3390,6 +3591,7 @@ async function addJob(event) {
       learned_via: $("#add-learned-via").value,
       notes: $("#add-notes").value,
     });
+    changeAnswered(jobsSeen, clock);
     closeAddJobDialog();
     await loadJobs();
     loadCompanies();
@@ -3411,29 +3613,12 @@ async function addJob(event) {
 async function loadJobs() {
   if (state.locked) return;
   try {
-    const data = await api("/api/jobs");
-    if (!state.columns.length) {
-      let layout = data.layout || { order: [], hidden: [] };
-      const local = localLayout();
-      let moved = true;
-      const none = !layout.order.length && !layout.hidden.length;
-      if (none && local && (local.order.length || local.hidden.length)) {
-        const saved = await saveLayout(local.order, local.hidden);
-        moved = saved !== null;
-        layout = saved || local;
-      }
-      if (moved) {
-        // keep the old keys until the account has them, so a failed move is tried again
-        localStorage.removeItem(HIDDEN_KEY);
-        localStorage.removeItem(ORDER_KEY);
-      }
-      state.layoutOrder = layout.order;
-      state.hidden = new Set(layout.hidden);
-    }
+    const data = await readLatest(jobsSeen, readJobs);
+    if (!data) return;
+    setJobs(data.jobs);
     Object.assign(state, {
       columns: orderColumns(data.columns, state.layoutOrder),
       serverColumns: data.columns,
-      jobs: data.jobs,
       statuses: data.statuses,
       ai: data.ai !== false,
       agent: canBuild(data),
@@ -3449,6 +3634,30 @@ async function loadJobs() {
   } catch (e) {
     showError(`Couldn't load jobs: ${e.message}`);
   }
+}
+
+// The server's jobs view, with the account's column layout taken from the first one.
+async function readJobs() {
+  const data = await api("/api/jobs");
+  if (!state.columns.length) {
+    let layout = data.layout || { order: [], hidden: [] };
+    const local = localLayout();
+    let moved = true;
+    const none = !layout.order.length && !layout.hidden.length;
+    if (none && local && (local.order.length || local.hidden.length)) {
+      const saved = await saveLayout(local.order, local.hidden);
+      moved = saved !== null;
+      layout = saved || local;
+    }
+    if (moved) {
+      // keep the old keys until the account has them, so a failed move is tried again
+      localStorage.removeItem(HIDDEN_KEY);
+      localStorage.removeItem(ORDER_KEY);
+    }
+    state.layoutOrder = layout.order;
+    state.hidden = new Set(layout.hidden);
+  }
+  return data;
 }
 
 // --- the account's own AI: keys sent once when saved, never shown or sent back ---
@@ -3971,6 +4180,11 @@ async function tellEnded(id, runId) {
     else showError(`Couldn't change #${id}'s packet: ${why}`);
     return;
   }
+  // A review open on the packet a build may have rewritten shows it as it is now.
+  if (state.review && state.review.id === id) {
+    state.review.done = null; // what it said of an earlier change is no longer what it shows
+    await reloadReview();
+  }
   if (result && result.state === "built") toast(`#${id}'s packet is ready: press Review to check it`);
   else if (result && result.state === "skipped") toast(`Skipped #${id}: ${result.message}`);
   else if (result || run.state === "failed") showError(`Couldn't build #${id}'s packet: ${why}`);
@@ -3982,7 +4196,9 @@ function activeKey(active) {
 
 async function refreshRuns() {
   if (state.locked) return;
-  const { runs } = await api("/api/runs");
+  const data = await readLatest(runsSeen, () => api("/api/runs"));
+  if (!data) return; // the page already shows newer runs than this answer's
+  const { runs } = data;
   const before = state.active;
   const active = activeJobs(runs);
   state.runs = runs;
@@ -4262,11 +4478,14 @@ function openLeftOut(c) {
 // shown or hidden (jobs: false for a note, which changes none).
 async function companyChange(path, body, done, jobs = true) {
   try {
+    const began = ++clock;
     const data = await api(path, body);
-    state.companies = data.companies || [];
-    renderCompanies();
+    let finished = false;
+    if (changeAnswered(companiesSeen, began)) finished = showCompanies(data.companies || []);
+    else loadCompanies(); // another answer came meanwhile: this list may be older
+    if (jobs) changeAnswered(jobsSeen, clock);
     toast(typeof done === "function" ? done(data) : done);
-    if (jobs) await loadJobs();
+    if (jobs || finished) await loadJobs();
     schedulePoll(); // poll at the busy pace while a company it queued is scanned
     return data;
   } catch (e) {
@@ -4327,19 +4546,25 @@ async function addCompany(event) {
 
 async function loadCompanies() {
   if (state.locked) return;
-  const wasBusy = new Set(state.companies.filter((c) => COMPANY_BUSY.has(c.status)).map((c) => companyKey(c.name)));
+  let data;
   try {
-    const data = await api("/api/companies");
-    state.companies = data.companies || [];
-    state.canRescan = data.can_rescan !== false;
+    data = await readLatest(companiesSeen, () => api("/api/companies"));
   } catch (e) {
     showError(`Couldn't load your companies: ${e.message}`);
     return;
   }
+  if (!data) return;
+  state.canRescan = data.can_rescan !== false;
+  if (showCompanies(data.companies || [])) await loadJobs();
+}
+
+// Show the server's companies. True when one that was being scanned is done: the jobs it found
+// go on the Jobs tab.
+function showCompanies(companies) {
+  const wasBusy = new Set(state.companies.filter((c) => COMPANY_BUSY.has(c.status)).map((c) => companyKey(c.name)));
+  state.companies = companies;
   renderCompanies();
-  // A company that was being scanned is done: the jobs it found go on the Jobs tab.
-  const finished = state.companies.some((c) => wasBusy.has(companyKey(c.name)) && !COMPANY_BUSY.has(c.status));
-  if (finished) await loadJobs();
+  return companies.some((c) => wasBusy.has(companyKey(c.name)) && !COMPANY_BUSY.has(c.status));
 }
 
 // --- Interview Prep: each tracked job's stage, upcoming interviews, the interviews it has had
@@ -4397,7 +4622,8 @@ function jobName(job) {
 async function loadInterviews() {
   if (state.locked) return;
   try {
-    const data = await api("/api/interviews");
+    const data = await readLatest(interviewsSeen, () => api("/api/interviews"));
+    if (!data) return;
     state.interviews.stages = data.stages && data.stages.length ? data.stages : STAGES;
     state.interviews.jobs = data.jobs || [];
     state.interviews.others = data.others || [];
@@ -4411,23 +4637,64 @@ async function loadInterviews() {
 function renderInterviews() {
   const iv = state.interviews;
   const pick = $("#interview-track-job");
+  const stagePick = $("#interview-track-stage");
+  const picked = iv.others.some((job) => String(job.id) === pick.value) ? [pick.value, stagePick.value] : null;
   pick.replaceChildren(
     el("option", { value: "", text: iv.others.length ? "Pick a job to track…" : "Every job is tracked" }),
     ...iv.others.map((job) => el("option", { value: job.id, text: jobName(job) })),
   );
-  pick.value = "";
+  pick.value = picked ? picked[0] : "";
   $("#interview-track").disabled = !iv.others.length;
-  $("#interview-track-stage").replaceChildren(
-    ...iv.stages.map((s) => el("option", { value: s, text: stageLabel(s) })),
-  );
+  stagePick.replaceChildren(...iv.stages.map((s) => el("option", { value: s, text: stageLabel(s) })));
+  if (picked && iv.stages.includes(picked[1])) stagePick.value = picked[1];
   $("#interviews-empty").hidden = iv.jobs.length > 0;
-  $("#interview-list").replaceChildren(...iv.jobs.map(interviewCard));
+  const list = $("#interview-list");
+  const focus = document.activeElement;
+  const again = list.contains(focus) ? sameControl(list, focus) : null;
+  redrawAround(list, el("div", {}, ...iv.jobs.map(interviewCard)));
+  if (again && document.activeElement !== focus) again()?.focus();
+}
+
+// Give shown the children of fresh, leaving in place each form and "add" section it already has
+// (matched by data-keep, as are the elements around them): what has been typed, the caret and
+// the focus stay as they are, since the boxes never leave the page.
+function redrawAround(shown, fresh) {
+  const kept = new Map([...shown.children].filter((c) => c.dataset.keep).map((c) => [c.dataset.keep, c]));
+  const next = [...fresh.children].map((child) => {
+    const was = kept.get(child.dataset.keep);
+    if (!was) return child;
+    if (!was.closest("form, details")) redrawAround(was, child);
+    return was;
+  });
+  for (const child of [...shown.children]) if (!next.includes(child)) child.remove();
+  next.forEach((child, i) => {
+    if (shown.children[i] !== child) shown.insertBefore(child, shown.children[i] || null);
+  });
+}
+
+// Finds, after a redraw, the control that had the focus: itself if it is still shown, else the
+// one drawn in its place (its job's or interview's control of that class).
+function sameControl(list, control) {
+  const job = control.closest("article")?.getAttribute("data-id");
+  const interview = control.closest("li")?.getAttribute("data-interview");
+  return () => {
+    if (list.contains(control)) return control;
+    const card = list.querySelector(`article[data-id="${job}"]`);
+    const within = interview ? card?.querySelector(`li[data-interview="${interview}"]`) : card;
+    return within?.querySelector(`${control.tagName}[class="${control.className}"]`);
+  };
+}
+
+// Empty and close the "add" section a form was just saved from: the redraw puts a new one there.
+function clearSaved(form) {
+  delete form.closest("details").dataset.keep;
+  renderInterviews();
 }
 
 function interviewCard(job) {
   return el(
     "article",
-    { class: "interview-job", "data-id": job.id },
+    { class: "interview-job", "data-id": job.id, "data-keep": `job-${job.id}` },
     el(
       "header",
       { class: "interview-job-head" },
@@ -4436,7 +4703,7 @@ function interviewCard(job) {
     ),
     el(
       "div",
-      { class: "interview-columns" },
+      { class: "interview-columns", "data-keep": "columns" },
       upcomingSection(job),
       priorSection(job),
     ),
@@ -4459,6 +4726,7 @@ function stagePicker(job) {
 async function saveStage(job, stage) {
   try {
     const data = await api("/api/interviews/stage", { job_id: job.id, stage });
+    changeAnswered(interviewsSeen, clock);
     job.stage = data.stage;
     toast(`${jobName(job)} is at ${stageLabel(data.stage)}`);
   } catch (e) {
@@ -4476,7 +4744,7 @@ async function trackJob(event) {
 }
 
 // A form of labeled boxes, one per field ([key, label]), filled from values; send gets what
-// was typed ({key: text}).
+// was typed ({key: text}) and the form.
 function interviewForm(kind, fields, values, submitText, send, cancel) {
   const boxes = {};
   const rows = fields.map(([key, label]) => {
@@ -4492,7 +4760,7 @@ function interviewForm(kind, fields, values, submitText, send, cancel) {
   });
   const form = el(
     "form",
-    { class: `interview-form ${kind}` },
+    { class: `interview-form ${kind}`, "data-keep": kind },
     ...rows,
     el(
       "div",
@@ -4503,7 +4771,7 @@ function interviewForm(kind, fields, values, submitText, send, cancel) {
   );
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])));
+    send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])), form);
   });
   return form;
 }
@@ -4513,16 +4781,16 @@ function upcomingSection(job) {
   const editing = state.interviews.editing;
   return el(
     "section",
-    { class: "interview-upcoming" },
+    { class: "interview-upcoming", "data-keep": "upcoming" },
     el("h4", { text: "Upcoming interviews" }),
     rows.length
       ? el(
           "ul",
-          { class: "interview-entries" },
+          { class: "interview-entries", "data-keep": "entries" },
           ...rows.map((iv) =>
             el(
               "li",
-              { class: "interview-entry", "data-interview": iv.id },
+              { class: "interview-entry", "data-interview": iv.id, "data-keep": `interview-${iv.id}` },
               editing === iv.id
                 ? interviewForm("edit-upcoming", UPCOMING_FIELDS, iv, "Save", (v) => saveUpcoming(job, iv, v), () => {
                     state.interviews.editing = null;
@@ -4547,9 +4815,9 @@ function upcomingSection(job) {
       : el("p", { class: "muted small", text: "No upcoming interviews." }),
     el(
       "details",
-      { class: "interview-add" },
+      { class: "interview-add", "data-keep": "add" },
       el("summary", { text: "Add an upcoming interview" }),
-      interviewForm("new-upcoming", UPCOMING_FIELDS, {}, "Add interview", (v) => saveUpcoming(job, null, v)),
+      interviewForm("new-upcoming", UPCOMING_FIELDS, {}, "Add interview", (v, form) => saveUpcoming(job, null, v, form)),
     ),
   );
 }
@@ -4566,12 +4834,14 @@ function interviewLines(iv, when) {
   ];
 }
 
-async function saveUpcoming(job, iv, values) {
+async function saveUpcoming(job, iv, values, form) {
   const path = iv ? "/api/interviews/upcoming/edit" : "/api/interviews/upcoming";
   const body = iv ? { id: iv.id, ...values } : { job_id: job.id, ...values };
   try {
     await api(path, body);
-    state.interviews.editing = null;
+    changeAnswered(interviewsSeen, clock);
+    if (!iv) clearSaved(form);
+    else if (state.interviews.editing === iv.id) state.interviews.editing = null;
     toast(iv ? "Interview updated" : "Interview added");
   } catch (e) {
     showError(`Couldn't save the interview: ${e.message}`);
@@ -4584,7 +4854,7 @@ function priorSection(job) {
   const rows = chronological(job.prior || [], "occurred_at");
   return el(
     "section",
-    { class: "interview-prior" },
+    { class: "interview-prior", "data-keep": "prior" },
     el("h4", { text: "Interview history" }),
     rows.length
       ? el(
@@ -4595,16 +4865,18 @@ function priorSection(job) {
       : el("p", { class: "muted small", text: "No interviews logged yet." }),
     el(
       "details",
-      { class: "interview-add" },
+      { class: "interview-add", "data-keep": "add" },
       el("summary", { text: "Log an interview you've had" }),
-      interviewForm("log-prior", PRIOR_FIELDS, {}, "Log interview", (v) => logPrior(job, v)),
+      interviewForm("log-prior", PRIOR_FIELDS, {}, "Log interview", (v, form) => logPrior(job, v, form)),
     ),
   );
 }
 
-async function logPrior(job, values) {
+async function logPrior(job, values, form) {
   try {
     await api("/api/interviews/prior", { job_id: job.id, ...values });
+    changeAnswered(interviewsSeen, clock);
+    clearSaved(form);
     toast("Interview logged");
   } catch (e) {
     showError(`Couldn't log the interview: ${e.message}`);
@@ -4678,6 +4950,7 @@ async function makePrep(job, refresh) {
   renderInterviews();
   try {
     const data = await api(refresh ? "/api/interviews/prep/refresh" : "/api/interviews/prep", { job_id: job.id });
+    changeAnswered(interviewsSeen, clock);
     const shown = state.interviews.jobs.find((j) => j.id === job.id);
     if (shown) shown.prep = data.prep;
     showInterviewAiSetup("");
@@ -4993,7 +5266,10 @@ function wire() {
       moveSelectedRow(e.key === "ArrowUp" ? -1 : 1);
     } else if (moves[e.key]) {
       e.preventDefault();
+      if (e.target !== grid) grid.focus({ preventScroll: true }); // off a link: Enter is the cell's now
       moveCell(...moves[e.key]);
+    } else if (e.key === "Enter" && e.target.closest("a")) {
+      // the browser follows the link
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);

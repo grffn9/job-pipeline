@@ -1,7 +1,7 @@
 """Python bridge to the Node.js `model-backends` package.
 
-All secrets and prompts are passed over stdin JSON (never argv), and `model-backends`'s
-UsageLedger never stores prompt text.
+All secrets and prompts are passed over stdin JSON (never argv). `model-backends` keeps no usage
+ledger here: spend and pauses are the router's (ai_usage.py).
 """
 
 from __future__ import annotations
@@ -20,12 +20,20 @@ REPO_NODE_MODULES = Path(__file__).resolve().parents[2] / "node_modules"
 
 
 class ModelBackendsError(RuntimeError):
-    """An error returned by `model-backends` (ConnectError or BackendError)."""
+    """An error returned by `model-backends` (ConnectError or BackendError). used is what the
+    failed call used, as a reply's own fields (inputTokens, outputTokens, ...), when known."""
 
-    def __init__(self, kind: str, message: str, retry_after: float | None = None):
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        retry_after: float | None = None,
+        used: dict | None = None,
+    ):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
+        self.used = used or {}
 
 
 LOCAL_VAR = "MODEL_BACKENDS_DIR"  # a model-backends checkout to use instead of the installed one
@@ -175,6 +183,7 @@ def call(
             str(data.get("kind") or "unavailable"),
             redact.keys(said, _keys(payload, given)),
             retry_after=retry_s,
+            used=data.get("used"),
         )
     return data
 
@@ -303,7 +312,6 @@ def run(
     effort: str = "",
     max_output_tokens: int = 0,
     user: dict | None = None,
-    ledger_path: Path | None = None,
     timeout: float = 600.0,
     env: Mapping[str, str] | None = None,
 ) -> dict:
@@ -318,7 +326,6 @@ def run(
         prompt=prompt,
         effort=effort or None,
         maxOutputTokens=max_output_tokens or None,
-        ledgerPath=str(ledger_path) if ledger_path is not None else None,
         timeoutMs=int(timeout * 1000),
     )
 
