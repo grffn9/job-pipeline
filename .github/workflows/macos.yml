@@ -1,7 +1,7 @@
 name: macOS
 
-# The tests that need no browser, on a Mac: CI (ci.yml) runs on Linux only. Weekly and by hand, not
-# on each pull request, where it would add minutes; one that changes this file runs it too.
+# The tests on a Mac: CI (ci.yml) runs them on Linux. Weekly and by hand, not on each pull request,
+# where it would add minutes; one that changes this file runs it too.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -59,5 +59,19 @@ jobs:
       # For tests/test_libreoffice.py, which is skipped without it.
       - if: matrix.libreoffice
         run: brew install --cask libreoffice
-      # The browser tests aren't run here yet: #311.
+      # The browser tests have a job of their own, below.
       - run: uv run pytest -rs --durations=10 -m "not browser" ${{ matrix.paths }}
+
+  browser:
+    name: macOS browser tests
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      # The Chromium the locked Playwright expects, not the runner's own Chrome.
+      - run: uv run playwright install chromium
+      - run: uv run pytest -m browser -rs --durations=10
+        env:
+          REQUIRE_BROWSER: "1" # fail, don't skip, if no browser starts

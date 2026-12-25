@@ -7456,7 +7456,12 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
         "from test_ui import browser  # noqa: F401\n",
         encoding="utf-8",
     )
+    # The failing test waits for the trace's first screenshot: on macOS, a Chrome just started
+    # may take longer to send it than the rest of so short a test. page.screencast shares the
+    # frames the trace records.
     (suite / "test_probe.py").write_text(
+        "import time\n"
+        "\n"
         "def test_passing(browser):\n"
         "    page = browser.new_page()\n"
         "    page.set_content(\"<p>ok</p><script>console.log('ok-msg')</script>\")\n"
@@ -7466,6 +7471,11 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
         "    page = browser.new_page()\n"
         "    page.set_content(\"<p>bad</p><script>console.error('trace-boom')</script>\")\n"
         '    page.click("p")\n'
+        "    frames = []\n"
+        "    page.screencast.start(on_frame=lambda frame: frames.append(frame))\n"
+        "    deadline = time.monotonic() + 30\n"
+        "    while not frames and time.monotonic() < deadline:\n"
+        "        page.wait_for_timeout(20)\n"
         "    assert False, 'boom'\n"
         "\n"
         "def test_failing_before_opening_a_page(browser):\n"
@@ -7481,6 +7491,7 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
     if "1 skipped" in result.stdout or "3 skipped" in result.stdout:
         pytest.skip("no browser available to run Playwright trace test")
     assert result.returncode == 1
+    assert "AssertionError: boom" in result.stdout, result.stdout
     zips = list(traces.rglob("*.zip"))
     assert len(zips) == 1
     assert zips[0].name == "page-1.zip"
@@ -9089,8 +9100,8 @@ def start_notes(page, form: str, text: str) -> None:
     page.locator(form).locator("xpath=ancestor::details/summary").click()
     page.click(f"{form} textarea")
     page.keyboard.type(text)
-    page.keyboard.press("Home")
-    page.keyboard.press("ArrowRight")
+    # not with the Home key, which doesn't always move the caret on macOS
+    page.locator(f"{form} textarea").evaluate("box => box.setSelectionRange(1, 1)")
 
 
 def test_a_prep_arriving_keeps_half_typed_interview_forms(site, browser):
