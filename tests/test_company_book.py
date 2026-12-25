@@ -1,7 +1,12 @@
 import json
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
+from job_pipeline import company_book, file_lock
 from job_pipeline.company_book import BOOK_FILE, NOTES_LIMIT, CompanyBook
 from job_pipeline.onboarding import OnboardingError, SurveyError
 
@@ -476,3 +481,86 @@ def test_the_judgement_lives_beside_the_culture_score_and_notes_until_forgotten(
     assert book.entry("Acme") == {"notes": "keep me", "scan": None}
     book.forget("acme")
     assert book.stability_signal("Acme") is None
+
+
+# --- the ui server and the scan processes it starts write the same file ---
+
+SCORES = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from job_pipeline import file_lock
+from job_pipeline.company_book import CompanyBook
+file_lock.WAIT = 60.0
+book = CompanyBook(Path(sys.argv[2]))
+print("ready", flush=True)
+sys.stdin.readline()
+for i in range(int(sys.argv[3])):
+    book.record_culture(f"Company {i}", 2)
+    time.sleep(0.002)
+"""
+
+
+def test_two_processes_writing_at_once_lose_no_update(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_lock, "WAIT", 60.0)  # a loaded machine is slow, not stuck
+    times = 60
+    src = Path(company_book.__file__).resolve().parent.parent
+    child = subprocess.Popen(
+        [sys.executable, "-c", SCORES, str(src), str(tmp_path), str(times)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        child.stdin.write("go\n")
+        child.stdin.flush()
+        book = CompanyBook(tmp_path)
+        for i in range(times):
+            book.save_notes(f"Company {i}", f"note {i}")
+            time.sleep(0.002)
+        assert child.wait(120) == 0
+    finally:
+        child.kill()
+        child.wait()
+        child.stdin.close()
+        child.stdout.close()
+    names = [f"Company {i}" for i in range(times)]
+    assert [n for i, n in enumerate(names) if book.entry(n)["notes"] != f"note {i}"] == []
+    assert [n for n in names if book.culture_score(n) != 2] == []
+
+
+def test_every_change_waits_for_the_files_lock_and_a_read_does_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    monkeypatch.setattr(company_book.redact, "saved", lambda text: text.replace("KEY", "[key]"))
+    book = CompanyBook(tmp_path)
+    book.save_notes("Acme", "keep me")
+    book.record_scan("Acme", {"state": "failed", "message": "KEY"})
+    before = book.path.read_bytes()
+    changes = {
+        "save_notes": lambda: book.save_notes("Acme", "new"),
+        "record_scan": lambda: book.record_scan("Acme", {"state": "done"}),
+        "record_culture": lambda: book.record_culture("Acme", 2),
+        "record_stability": lambda: book.record_stability("Acme", 1),
+        "forget": lambda: book.forget("Acme"),
+        "remove": lambda: book.remove("Acme"),
+        "clean_saved": book.clean_saved,
+    }
+    with file_lock.locked(book.path):
+        for name, change in changes.items():
+            with pytest.raises(TimeoutError):
+                change()
+                pytest.fail(f"{name} didn't wait for the lock")
+        assert book.entry("Acme")["notes"] == "keep me"
+        assert book.path.read_bytes() == before
+    for change in changes.values():  # each lets go of the lock it took
+        change()
+
+
+def test_cleaning_a_book_with_nothing_to_clean_takes_no_lock(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.clean_saved()
+    assert list(tmp_path.iterdir()) == []
+    book.save_notes("Acme", "x")
+    with file_lock.locked(book.path):
+        book.clean_saved()

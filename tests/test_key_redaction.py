@@ -882,7 +882,7 @@ def test_files_with_no_key_in_them_are_not_written_again(tmp_path):
     book = CompanyBook(store.folder, survey=store)
     book.record_scan("Acme", {"state": "failed", "message": "HTTP 500: try again"})
     ai_usage.Ledger(folder / "runs" / "ai-usage.jsonl").pause("acct", 600, "HTTP 429: wait")
-    files = [p for p in folder.rglob("*") if p.is_file()]
+    files = [p for p in folder.rglob("*") if p.is_file() and p.suffix != ".lock"]
     before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files}
     start_clean_up(tmp_path)
     assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files} == before
