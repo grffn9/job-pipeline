@@ -3493,11 +3493,18 @@ def test_apply_builds_into_the_accounts_packets_from_its_uploaded_resume(applyin
     assert kw.row["url"] == "https://acme/1"
     assert kw.applications == pat.applications
     assert kw.resume_dir == pat.resume  # its own resume/, never the server's
+    assert kw.opts.resume_links is False  # and, once it has one, not what links there lead to
     assert kw.survey.folder == pat.onboarding  # which it hasn't got: so its Setup uploads
     # its agent can't read the server's own database and runs, nor its own
     for path in (cli.ROOT / "jobs.db", cli.ROOT / "runs", pat.db, pat.runs):
         assert path in kw.runner.private
     assert os.environ["JOB_PIPELINE_RESUME_DIR"] == str(applying.tmp / "resume")  # restored
+
+
+def test_apply_from_your_own_resume_folder_follows_its_links(applying):
+    assert run_apply(applying, "1") == 0
+    (kw,) = applying.built
+    assert kw.opts.resume_links is True
 
 
 def test_apply_for_an_account_without_a_resume_builds_nothing(applying, capsys):

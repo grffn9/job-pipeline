@@ -138,6 +138,7 @@ class Paths:
             "JOB_PIPELINE_BROWSER_PROFILE": str(self.browser_profile),
             "JOB_PIPELINE_RUNS": str(self.runs),
             "JOB_PIPELINE_RESUME_DIR": str(self.resume),
+            "JOB_PIPELINE_RESUME_LINKS": "0",  # a link there could lead outside its files
             "JOB_PIPELINE_ONBOARDING": str(self.onboarding),
         }
 

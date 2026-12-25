@@ -55,6 +55,7 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_PROMPTS_DIR",
         "PROMPTS_DIR",
         "JOB_PIPELINE_RESUME_DIR",
+        "JOB_PIPELINE_RESUME_LINKS",
         "JOB_PIPELINE_APPLICATIONS",
         "JOB_PIPELINE_APPLICANT",
         "JOB_PIPELINE_BROWSER",
