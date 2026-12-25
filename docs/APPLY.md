@@ -194,11 +194,18 @@ run stops, and `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off here too. What it d
   folder stay readable, as does copilot's own folder with its sign-in.
 - **Copilot's own folder**: a script can change its settings, which your next copilot session
   reads.
-- **Programs outside it**: a script can still ask one that is already running, such as Docker or
-  a Linux desktop's systemd, to do something, which could be reading a hidden file.
-- **Other programs' environment, on macOS**: Seatbelt lets a script read the variables of your
-  other running programs, job-pipeline's own and any API key in them included. On Linux it can't
-  see them.
+- **Programs outside it, on Linux**: one that is already running could read a hidden file for a
+  script that asks. Docker's socket (`/run/docker.sock`, your own Docker's, and `DOCKER_HOST`'s) is
+  hidden. With a token variable to sign in with, so is your runtime folder (`/run/user/<uid>`),
+  which holds your desktop's session bus and systemd. Without one, copilot may need that bus for the
+  keyring its sign-in is in, so a script can use it too: set a token variable to close it. Sockets
+  elsewhere stay open. macOS refuses every program's socket but the system's DNS and those in the
+  folders copilot may write.
+- **Other programs' environment, on macOS**: a script can read the variables of your other running
+  programs, job-pipeline's own and any API key in them included. No sandbox rule stops it: macOS
+  hands them over (the `kern.procargs2` sysctl) without asking the sandbox. Rules naming it, an
+  allow list of sysctl names, denying every sysctl and denying everything by default were all
+  tried on macOS 26. On Linux a script can't see them.
 
 Sign copilot in with `copilot` itself or a token variable: it can't fall back on `gh`'s sign-in,
 which is hidden. On Windows and in `--interactive` sessions there is no sandbox. That is why

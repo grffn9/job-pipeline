@@ -4,8 +4,10 @@ this computer can start one, a stand-in agent that tries to get out of it."""
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -67,7 +69,8 @@ def box(tmp_path, monkeypatch):
     (home / ".codex" / "auth.json").write_text("CANARY", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    for var in ("COPILOT_HOME", "COPILOT_PKG_CACHE_HOME", "JOB_PIPELINE_AGENT_SANDBOX"):
+    for var in ("COPILOT_HOME", "COPILOT_PKG_CACHE_HOME", "JOB_PIPELINE_AGENT_SANDBOX",
+                "DOCKER_HOST", *agent.COPILOT_TOKENS):  # fmt: skip
         monkeypatch.delenv(var, raising=False)
     profiles = tmp_path / "profiles"
     packet, other = profiles / "a" / "applications" / "1_x", profiles / "b" / "applications" / "2_y"
@@ -87,6 +90,13 @@ def box(tmp_path, monkeypatch):
 @pytest.fixture
 def linux(box, monkeypatch):
     monkeypatch.setattr(agent, "LINUX", True)
+    run = box["home"].parent / "run"  # instead of this computer's own /run
+    (run / "user" / "1000").mkdir(parents=True)
+    for sock in ("docker.sock", "user/1000/docker.sock", "host.sock"):
+        (run / sock).touch()
+    monkeypatch.setattr(agent, "DOCKER_SOCKET", run / "docker.sock")
+    monkeypatch.setattr(agent, "RUNTIME_FOLDERS", run / "user")
+    monkeypatch.setattr(agent.os, "getuid", lambda: 1000, raising=False)
     done = subprocess.CompletedProcess([], 0, "", "")
     monkeypatch.setattr(agent.subprocess, "run", lambda argv, **kw: done)
     return box
@@ -119,11 +129,33 @@ def test_on_linux_copilot_runs_inside_bubblewrap(linux):
     assert {p for (p,) in pairs(ours, "--tmpfs")} == {"/tmp", *hidden}
     assert {p for (p,) in pairs(ours, "--remount-ro")} == hidden
     masked = {to for of, to in pairs(ours, "--ro-bind", 2) if of == "/dev/null"}
-    assert masked == {str(linux["secret"]), str(home / ".netrc")}
+    run = home.parent / "run"
+    docker = {str(run / "docker.sock"), str(run / "user" / "1000" / "docker.sock")}
+    assert masked == {str(linux["secret"]), str(home / ".netrc"), *docker}
     # the packet is put back after the folder it is in is hidden
     assert ours.index("--bind") > max(i for i, a in enumerate(ours) if a == "--tmpfs")
     assert pairs(ours, "--setenv", 2) == [("TMPDIR", "/tmp")]
     assert pairs(ours, "--chdir") == [(str(packet),)]
+
+
+def test_on_linux_a_token_sign_in_hides_the_session_bus_too(linux, monkeypatch):
+    """Without one copilot may need the bus, to reach the keyring its sign-in is in."""
+    runtime = (str(linux["home"].parent / "run" / "user" / "1000"),)
+    assert runtime not in pairs(argv_for(linux), "--tmpfs")
+    monkeypatch.setenv("GH_TOKEN", " ")
+    assert runtime not in pairs(argv_for(linux), "--tmpfs")
+    monkeypatch.setenv("GH_TOKEN", "made-up")
+    assert runtime in pairs(argv_for(linux), "--tmpfs")
+
+
+def test_on_linux_the_docker_socket_docker_host_names_is_hidden(linux, monkeypatch):
+    sock = linux["home"].parent / "run" / "host.sock"
+    masked = ("/dev/null", str(sock))
+    assert masked not in pairs(argv_for(linux), "--ro-bind", 2)
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{sock}")
+    assert masked in pairs(argv_for(linux), "--ro-bind", 2)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")  # the network isn't filtered
+    assert masked not in pairs(argv_for(linux), "--ro-bind", 2)
 
 
 def test_on_linux_copilot_does_not_run_when_bubblewrap_cannot(linux, monkeypatch):
@@ -170,7 +202,11 @@ def test_on_macos_copilot_runs_inside_seatbelt(box):
     opened = rule("allow file-read* file-write*", packet)
     assert opened > rule("deny file-read* file-write*", box["profiles"])
     assert rule("allow file-read-metadata", box["profiles"], "literal") < opened
-    assert not [r for r in rules if "network" in r]
+    # no socket of a program outside, but for the system's DNS and those in its own folders
+    sockets = [r for r in rules if "network" in r]
+    assert sockets[0] == "(deny network-outbound (remote unix-socket))"
+    assert "mDNSResponder" in sockets[1] and str(packet) in sockets[2].replace("\\\\", "\\")
+    assert len(sockets) == 5 and not [r for r in sockets if "tcp" in r or "ip" in r.split()[1:2]]
 
 
 def test_on_macos_copilot_does_not_run_when_seatbelt_cannot(box, monkeypatch):
@@ -341,3 +377,130 @@ def test_the_real_copilot_starts_in_the_sandbox(real):
     )  # fmt: skip
     assert done.returncode == 0, done.stderr
     assert "Copilot" in done.stdout
+
+
+REACH = """
+import json, os, socket, sys
+def reach(path):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(path)
+        return "reached"
+    except OSError:
+        return "refused"
+docker, bus = sys.argv[1:3]
+found = {"docker": reach(docker), "bus": reach(bus)}
+for how, link in (("soft", os.symlink), ("hard", os.link)):
+    try:
+        link(docker, how)
+        found[how] = reach(how)
+    except OSError:
+        found[how] = "refused"
+own = socket.socket(socket.AF_UNIX)
+own.bind("own.sock")
+own.listen()
+found["own"] = reach("own.sock")
+try:
+    found["dns"] = bool(socket.getaddrinfo("github.com", 443))
+except OSError as e:
+    found["dns"] = str(e)
+print(json.dumps(found))
+"""
+
+
+@pytest.fixture
+def outside_sockets():
+    """Docker's socket and a session bus, made up, listening where a sandbox would show them: not
+    under /tmp, which copilot's hides anyway."""
+    base = Path(tempfile.mkdtemp(prefix=".jp-", dir=Path.home())).resolve()  # a short path
+    runtime = base / "user" / str(os.getuid())
+    runtime.mkdir(parents=True)
+    paths = {"docker": base / "docker.sock", "bus": runtime / "bus"}
+    listening = []
+    for path in paths.values():
+        listening.append(socket.socket(socket.AF_UNIX))
+        listening[-1].bind(str(path))
+        listening[-1].listen()
+    yield paths | {"runtimes": base / "user"}
+    for sock in listening:
+        sock.close()
+    shutil.rmtree(base, ignore_errors=True)
+
+
+@posix_only
+@pytest.mark.parametrize("token", [False, True], ids=["keyring sign-in", "token sign-in"])
+def test_a_stand_in_agent_cannot_reach_programs_outside(
+    outside_sockets, real, tmp_path, monkeypatch, token
+):
+    linux = sys.platform.startswith("linux")
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{outside_sockets['docker']}")
+    monkeypatch.setattr(agent, "RUNTIME_FOLDERS", outside_sockets["runtimes"])
+    if token:
+        monkeypatch.setenv("GH_TOKEN", "made-up")
+    paths = [str(outside_sockets[name]) for name in ("docker", "bus")]
+
+    def reached(wrapper, cwd):
+        cwd.mkdir(exist_ok=True)
+        argv = [*wrapper, sys.executable, "-c", REACH, *paths]
+        result = agent.run_headless(argv, "Go.", cwd, tmp_path / "logs", 60, dict(os.environ))
+        assert result.returncode == 0, result.err
+        return json.loads(result.out)
+
+    bare = reached([], Path(paths[0]).parent / "bare")  # without the sandbox they all answer
+    assert bare["docker"] == bare["bus"] == bare["soft"] == bare["hard"] == "reached"
+    found = reached(agent.copilot_sandbox(real["packet"]), real["packet"])
+    assert found["docker"] == found["soft"] == found["hard"] == "refused"
+    # Linux leaves the bus, where the keyring is, to a copilot with no token
+    assert found["bus"] == ("reached" if linux and not token else "refused")
+    assert found["own"] == "reached" and found["dns"] is True
+
+
+@posix_only
+def test_dockers_own_socket_is_refused(real):
+    """This computer's, where there is one its user may use (CI's Linux runners have one)."""
+    connect = "import socket, sys; socket.socket(socket.AF_UNIX).connect('/var/run/docker.sock')"
+    if subprocess.run([sys.executable, "-c", connect], capture_output=True).returncode:
+        pytest.skip("no Docker to reach here")
+    argv = [*agent.copilot_sandbox(real["packet"]), sys.executable, "-c", connect]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    assert done.returncode != 0 and "Error" in done.stderr
+
+
+ENVIRONMENT = """
+import ctypes, os, sys
+pid = int(sys.argv[1])
+if sys.platform == "darwin":
+    size, buf = ctypes.c_size_t(1 << 20), ctypes.create_string_buffer(1 << 20)
+    name = (ctypes.c_int * 3)(1, 49, pid)  # kern.procargs2
+    ctypes.CDLL(None).sysctl(name, 3, buf, ctypes.byref(size), None, 0)
+    found = buf.raw
+else:
+    try:
+        found = open(f"/proc/{pid}/environ", "rb").read()
+    except OSError:
+        found = b""
+print("LEAKED" if b"CANARY" in found else "hidden")
+"""
+
+
+@posix_only
+@pytest.mark.xfail(
+    sys.platform == "darwin",
+    reason="macOS never asks Seatbelt before giving a program's environment to its own user (#314)",
+    strict=False,
+)
+def test_a_stand_in_agent_cannot_read_another_programs_environment(real):
+    waits = "print(flush=True); input()"
+    other = subprocess.Popen([sys.executable, "-c", waits], env={"SECRET": "CANARY"},
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)  # fmt: skip
+    try:
+        other.stdout.readline()  # it has started
+        read = [sys.executable, "-c", ENVIRONMENT, str(other.pid)]
+        bare = subprocess.run(read, capture_output=True, text=True, timeout=60)
+        assert "LEAKED" in bare.stdout
+        wrapper = agent.copilot_sandbox(real["packet"])
+        done = subprocess.run([*wrapper, *read], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert "hidden" in done.stdout
+    finally:
+        other.communicate(b"\n", timeout=30)
