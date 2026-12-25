@@ -86,13 +86,35 @@ _LEGAL_RE = re.compile(
     r"non-?compete|non-?solicit\w*|signature|e-?sign\w*|initials|export control\w*|itar|"
     r"government official|conflict of interest|confirm\w*|withh[eo]ld\w*|declar\w*)\b"
 )
-_AUTHORIZED_RE = re.compile(
-    r"\b(authori[sz]ed|eligible|entitled|permitted|legally able|right) to work\b|"
-    r"\bwork (authori[sz]ation|permit)\b"
+_AUTHORIZED = (
+    r"\b(?:(?:authori[sz]ed|eligible|entitled|permitted|legally able|right) to work|"
+    r"work (?:authori[sz]ation|permit))\b"
+)
+_AUTHORIZED_RE = re.compile(_AUTHORIZED)
+# Whether the person needs a permit or authorization, which the profile's "authorized" doesn't
+# say. Needing sponsorship "for a work permit" is a sponsorship question instead.
+_NEEDS_PERMIT_RE = re.compile(
+    r"\byou(?:r|rself)?\b[^.?!;]*\b(?:need(?:s|ing)?|requir(?:e|es|ing)|required to)\b"
+    rf"(?:(?!\bsponsor)[^.?!;])*?{_AUTHORIZED}|"
+    r"\b(?:is|will|would)(?: an?| any)? work (?:authori[sz]ation|permit) (?:be )?"
+    r"(?:needed|required)\b"
 )
 _SPONSORSHIP_RE = re.compile(r"\bsponsor\w*")
 # Authorized "without the need for sponsorship": one answer that both of the profile's decide.
+# "Can you work" or "able to work" without it asks the same; anything between "work" and
+# "without" must be a place, so "work onsite without sponsorship" doesn't count.
 _WITHOUT_SPONSORSHIP_RE = re.compile(r"\b(without|with no|no need (for|of))\b[^,;]*\bsponsor")
+_ABLE_TO_WORK_RE = re.compile(
+    r"\b(?:can you|able to) (?:legally |lawfully |currently )*work "
+    r"(?:legally |lawfully )?(?:(?:in|within|for|here)\b[^,;]*)?(?:without|with no|no need)\b"
+)
+# A "without sponsorship" question whose Yes means something else: asked in the negative, or
+# with a second question about what the person needs.
+_UNCLEAR_WITHOUT_RE = re.compile(
+    r"\b(?:unable|cannot|can['\u2019]t|"
+    r"not (?:\w+ )?(?:able|authori[sz]ed|eligible|entitled|permitted))\b|"
+    r"\b(?:do|will|would) you\b(?:(?!\bwith(?:out| no)\b|\bno\b)[^.?!;])*\b(?:need|require)\b"
+)
 # Willing to move for the job: "relocate", "relocating", or open/willing to "relocation".
 _RELOCATE_RE = re.compile(
     r"\brelocat(e|ing)\b|\b(willing|open|able|prepared|happy|interested)\b.*\brelocation\b"
@@ -165,16 +187,24 @@ def _link_kinds(question: str) -> str:
 
 def _answer(question: str, person: Applicant) -> tuple[str, str]:
     """A choice question's (option, why left): the work-authorization or willing-to-relocate
-    answer the profile states, or ("", why) for anything else. Authorized "without the need
-    for sponsorship" is Yes only when the person is authorized and won't need sponsorship."""
+    answer the profile states, or ("", why) for anything else. Authorized or able to work
+    "without the need for sponsorship" is Yes only when the person is authorized and won't
+    need sponsorship."""
     authorized = bool(_AUTHORIZED_RE.search(question))
     sponsorship = bool(_SPONSORSHIP_RE.search(question))
     relocate = bool(_RELOCATE_RE.search(question))
     if relocate and (authorized or sponsorship):
         return "", "two questions in one (relocation and work authorization): yours to answer"
-    if authorized and sponsorship:
-        if not _WITHOUT_SPONSORSHIP_RE.search(question):
-            return "", "two questions in one (authorization and sponsorship): yours to answer"
+    if authorized and _NEEDS_PERMIT_RE.search(question):
+        return "", f"whether you need a work permit or authorization: {YOURS}"
+    without = bool(_WITHOUT_SPONSORSHIP_RE.search(question))
+    if authorized and sponsorship and not without:
+        return "", "two questions in one (authorization and sponsorship): yours to answer"
+    if without:
+        if _UNCLEAR_WITHOUT_RE.search(question) or not (
+            authorized or _ABLE_TO_WORK_RE.search(question)
+        ):
+            return "", f"working without sponsorship: {YOURS}"
         if person.authorized is None or person.sponsorship is None:
             return "", f"work authorization: {NOT_STATED}"
         return ("Yes" if person.authorized and not person.sponsorship else "No"), ""

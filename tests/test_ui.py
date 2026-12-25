@@ -5892,6 +5892,36 @@ def test_ui_reads_sources_yaml_again_when_windows_refuses_the_first_open(served,
     assert refused == [Path("sources.yaml").resolve(), own]  # each read refused once
 
 
+def test_ui_scans_checked_companies_on_the_accounts_own_boards(served, monkeypatch):
+    # Scan checked companies runs a `scan` process: it must know the boards a Rescan does.
+    scanned = []
+
+    def fake_scan(company, *args, **kw):
+        scanned.append((company.name, company.source, company.params))
+        return cli.Result(company, fetched=1, matches=[])
+
+    def launch(args, log, *, environ, **kw):  # the process, run here with its own settings
+        with cli._environ(environ):
+            return cli.main(args)
+
+    monkeypatch.setattr(cli, "scan_company", fake_scan)
+    monkeypatch.setattr(ui, "launch", launch)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    for ws in (me, friend):
+        ws.onboarding.answer("companies", [{"name": "Zeta Labs", "selected": True}])
+    me.book.own_sources.write_text(
+        "Zeta Labs:\n  source: greenhouse\n  board: zetalabs\n", encoding="utf-8"
+    )
+    for ws in (me, friend):
+        ws.scan_run.start(["Zeta Labs"])
+        assert ws.scan_run.wait_idle(10)
+    assert scanned == [("Zeta Labs", "greenhouse", {"board": "zetalabs"})]  # ME's, once
+    assert me.book.entries()["zeta labs"]["scan"]["state"] == "done"
+    assert friend.book.entries()["zeta labs"]["scan"]["state"] == "skipped"
+
+
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
     server_db = tmp_path / "jobs.db"
     with JobDB(server_db) as db:

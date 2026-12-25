@@ -9,6 +9,7 @@ from job_pipeline.comp import Pay
 from job_pipeline.forms import Field
 from job_pipeline.http import FetchError
 from job_pipeline.location import judge
+from job_pipeline.match import clearance_status
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
 from job_pipeline.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
@@ -409,6 +410,24 @@ def test_lever_unspecified_fields_stay_empty(monkeypatch):
     monkeypatch.setattr(lever, "get_json", FakeHTTP([raw]))
     [job] = lever.fetch({"site": "palantir"}, [])
     assert (job.workplace, job.countries, job.pays) == ("", [], [])
+
+
+def test_lever_lists_become_plain_text_with_an_item_per_line(monkeypatch):
+    items = (
+        "<li>Python &amp; SQL</li>"
+        "<li>Must have an active&nbsp;<b>TS/SCI</b> clearance</li>"
+    )  # fmt: skip
+    lists = [{"text": "Requirements", "content": items}, {"text": "Benefits", "content": None}]
+    monkeypatch.setattr(lever, "get_json", FakeHTTP([lever_posting(lists=lists)]))
+    [job] = lever.fetch({"site": "palantir"}, [])
+    assert job.description.replace("\xa0", " ").splitlines() == [
+        "Deploy.",
+        "Requirements",
+        "Python & SQL",
+        "Must have an active TS/SCI clearance",
+        "Benefits",
+    ]
+    assert clearance_status(job.description) == "active"
 
 
 def lever_job():

@@ -103,6 +103,19 @@ def _dry_run_line(job, prefs: Prefs) -> str:
     return " — ".join(p for p in parts if p)
 
 
+def _sources(args, required: bool = True) -> dict[str, dict]:
+    """The boards a command reads: --sources, plus the own boards of the account it works for
+    (CompanyBook.with_boards), whose survey folder is --survey, else the one the settings name,
+    as they do in a run the ui starts and with --account. A missing --sources file is an error
+    only when required."""
+    path = Path(args.sources)
+    if required and not path.exists():
+        raise FileNotFoundError(f"no company sources file at {path}")
+    shared = boards.read_sources(path)
+    folder = getattr(args, "survey", None) or os.environ.get(apply.SURVEY_VAR, "").strip()
+    return CompanyBook(Path(folder)).with_boards(shared) if folder else shared
+
+
 def _survey_target(folder: str | None):
     """The job titles (with the variants an AI drafted for them) and level a --survey folder's
     answers ask for; None without --survey or before any title is answered (the scan then
@@ -153,7 +166,7 @@ def cmd_scan(args) -> int:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
             return 2
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
         companies = _survey_companies(args.survey, sources)
         if not companies:
             _print(
@@ -168,7 +181,7 @@ def cmd_scan(args) -> int:
         if not companies:
             _print(f"No '- [ ] Company' items found in {args.companies}")
             return 2
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
         unlisted = "Not in the checklist"
     missing = attach_sources(companies, sources)
 
@@ -659,29 +672,13 @@ def cmd_list(args) -> int:
     return 0
 
 
-def _check_sources(args) -> dict[str, dict]:
-    """--sources, plus with --account the boards that account's own scans found, as its ui
-    reads them (its survey folder's sources.yaml and companies.json)."""
-    path = Path(args.sources)
-    merged = load_sources(path) if path.exists() else {}
-    if not getattr(args, "account", None):
-        return merged
-    folder = accounts.existing(onboarding.profiles_folder(ROOT), args.account).onboarding
-    own = folder / "sources.yaml"
-    by_lower = {k.lower(): k for k in merged}
-    for extra in (load_sources(own) if own.exists() else {}, CompanyBook(folder).sources_map()):
-        for name, entry in extra.items():
-            merged[by_lower.setdefault(name.lower(), name)] = entry
-    return merged
-
-
 def cmd_check_links(args) -> int:
     """Check again that each saved job's link opens its posting, and list the ones that don't.
     Nothing is removed: `remove` takes away the ones you choose. Jobs you've started on are
     left alone."""
     with _open_db(args, create=False) as db:
         rows = [r for r in db.list(company=args.company) if link_check.checkable(r)]
-    sources = _check_sources(args)
+    sources = _sources(args, required=False)
     _print(f"Checking the links of {len(rows)} saved jobs (ones you've started on are skipped)")
 
     def say(c: link_check.Checked) -> None:
@@ -1073,7 +1070,7 @@ def cmd_read_form(args) -> int:
             _print(f"error: {e}")
             return 1
         label = _label(row)
-        on_file = load_sources(Path(args.sources)) if Path(args.sources).exists() else {}
+        on_file = _sources(args, required=False)
         url = posting.apply_url(row, posting.lookup(on_file, row.get("company") or ""))
         if not url:
             return failed(label, "the job has no link to its application form")
@@ -1387,13 +1384,13 @@ def _build_packets(
         if setup["survey"] is None and not resume_dir.is_dir():
             _print(f"error: {_no_resume(resume_dir)}")
             return 2
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
         _print(f"Building {todo} {packets} {where}")
         for line in prompt_lines:
             _print(line)
         _print(apply.sources_line(resume_dir, setup["survey"]))
     elif person is not None:
-        sources = load_sources(Path(args.sources))
+        sources = _sources(args)
     # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
     # like Ctrl+C. Not interactive: the agent shares the terminal, and Ctrl+C is meant for it.
     interactive = setup["opts"].interactive
@@ -2295,28 +2292,18 @@ def _ui_workspace(
             db.add(matches, date.today().isoformat())
 
     sources = Path(args.sources).resolve()
-    own_sources = paths.onboarding / "sources.yaml"
     own_companies = paths.onboarding / "companies.md"
     book = CompanyBook(paths.onboarding, survey=store)  # per-account notes, scans, and boards
+    own_sources = book.own_sources  # boards its rescans find, under profiles/
 
     def base_sources() -> dict:
         """The server's sources.yaml, which the pull's Finder appends boards to: read as the
         Finder reads it, so its save can't replace the file mid-read."""
         return boards.read_sources(sources)
 
-    def own_sources_map() -> dict:
-        """Boards learned during this account's own company scans (isolated under profiles/)."""
-        return boards.read_sources(own_sources)
-
     def on_file() -> dict:
         """sources.yaml plus this account's own boards (never shared across accounts)."""
-        merged = dict(base_sources())
-        by_lower = {k.lower(): k for k in merged}
-        for extra in (own_sources_map(), book.sources_map()):
-            for name, entry in extra.items():
-                key = by_lower.setdefault(name.lower(), name)
-                merged[key] = entry
-        return merged
+        return book.with_boards(base_sources())
 
     def propose(company: str, link: str) -> dict:
         return find_board(company, link, own_ai())

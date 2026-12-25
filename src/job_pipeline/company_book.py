@@ -36,6 +36,7 @@ from .onboarding import left_out as onboarding_left_out
 from .sources import registry
 
 BOOK_FILE = "companies.json"
+SOURCES_FILE = "sources.yaml"  # boards the account's own rescans found, beside it
 VERSION = 1
 NOTES_LIMIT = TEXT_LIMIT  # characters in one company's notes
 SCAN_KEYS = ("state", "jobs", "source", "message")  # a pull's outcome (onboarding.outcome)
@@ -132,6 +133,10 @@ class CompanyBook:
     @property
     def path(self) -> Path:
         return self.folder / BOOK_FILE
+
+    @property
+    def own_sources(self) -> Path:
+        return self.folder / SOURCES_FILE
 
     def _read(self) -> dict[str, dict]:
         return {k: _without_keys(v) for k, v in self._stored().items()}
@@ -545,3 +550,15 @@ class CompanyBook:
             if isinstance(src, dict) and src:
                 out[names.get(key, key)] = dict(src)
         return out
+
+    def with_boards(self, shared: Mapping[str, Mapping]) -> dict[str, dict]:
+        """shared (the server's sources.yaml) plus this account's own boards, which win: those
+        its rescans found (own_sources), then those in companies.json. A company in both keeps
+        shared's spelling of its name. Only returned: nothing is written, so no other account
+        sees them."""
+        merged = dict(shared)
+        by_lower = {name.lower(): name for name in merged}
+        for own in (boards.read_sources(self.own_sources), self.sources_map()):
+            for name, entry in own.items():
+                merged[by_lower.setdefault(name.lower(), name)] = entry
+        return merged

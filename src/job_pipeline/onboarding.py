@@ -1073,7 +1073,7 @@ _MAGIC = {
     ".odt": b"PK\x03\x04",
     ".pdf": b"%PDF",
     ".doc": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
-    ".rtf": b"{\rtf",
+    ".rtf": rb"{\rtf",
     ".pptx": b"PK\x03\x04",
     ".png": b"\x89PNG\r\n\x1a\n",
     ".jpg": b"\xff\xd8\xff",
