@@ -6821,6 +6821,47 @@ def test_ui_pull_has_an_ai_find_a_board_missing_from_the_sources_file_then_scans
         assert ("Globex", "Financial Analyst") in {(r["company"], r["title"]) for r in db.list()}
 
 
+@pytest.mark.parametrize("kept_in", ["sources.yaml", "companies.json"])
+def test_ui_pull_scans_the_accounts_own_board_without_asking_the_ai(
+    finance_board, tmp_path, served, monkeypatch, kept_in
+):
+    app, _ = own_key_server(served, monkeypatch, "--sources", str(finance_board),
+                            "--companies", str(tmp_path / "companies.md"))  # fmt: skip
+    ai_seams(monkeypatch)
+    before = finance_board.read_text(encoding="utf-8")
+    asked = []
+
+    def find_board(company, settings, backend, careers=""):
+        asked.append(company)
+        return {"source": "none"}
+
+    monkeypatch.setattr(cli.llm, "find_board", find_board)
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    for user, ws in ((ME, me), (FRIEND, friend)):
+        ws.credential.save(API_KEY)
+        survey_of(user, titles=["Budget Analyst"], experience="mid",
+                  companies=[company("Globex"), company("Initech")])  # fmt: skip
+    board = {"source": "fake", "board": "globex"}
+    if kept_in == "sources.yaml":  # found by a rescan
+        me.book.own_sources.write_text(json.dumps({"Globex": board}), encoding="utf-8")
+    else:
+        kept = {"companies": {"globex": {"source": board}}}
+        me.book.path.write_text(json.dumps(kept), encoding="utf-8")
+
+    me.pull.start(["Globex", "Initech"])
+    assert me.pull.wait_idle(10)
+    globex, initech = me.pull.snapshot()["companies"]
+    assert (globex["state"], globex["source"], globex["message"]) == ("done", "fake", "1 job")
+    assert (initech["state"], initech["message"]) == ("skipped", "no job board found")
+    assert asked == ["Initech"]  # only the company nobody has a board for
+
+    friend.pull.start(["Globex"])  # another account never gets ME's board
+    assert friend.pull.wait_idle(10)
+    assert friend.pull.snapshot()["companies"][0]["message"] == "no job board found"
+    assert asked == ["Initech", "Globex"]
+    assert finance_board.read_text(encoding="utf-8") == before
+
+
 def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
     assert cli.main(["ui", "--llm", "gpt"]) == 2
     assert "apply runs claude or copilot" in capsys.readouterr().out
