@@ -1,6 +1,6 @@
 name: macOS
 
-# The tests on a Mac: CI (ci.yml) runs on Linux only. Weekly and by hand, not on each pull request,
+# The tests on a Mac: CI (ci.yml) runs them on Linux. Weekly and by hand, not on each pull request,
 # where it would add minutes; one that changes this file runs it too.
 on:
   schedule:
