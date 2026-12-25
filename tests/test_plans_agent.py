@@ -249,7 +249,7 @@ def unlistable(packet, monkeypatch):
     blocked, scandir = {"a_shut"}, os.scandir
 
     def scan(path="."):
-        if os.path.basename(os.fspath(path)) in blocked:
+        if not isinstance(path, int) and os.path.basename(path) in blocked:  # int: rmtree's
             raise PermissionError(13, "Permission denied", str(path))
         return scandir(path)
 
