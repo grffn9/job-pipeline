@@ -347,6 +347,21 @@ def _country_town(comps: list[str], i: int) -> bool:
     return _is_us_state(state) and state != iso
 
 
+def _state_after_town(comps: list[str], i: int, cities: list[str]) -> bool:
+    """Whether comps[i], a name that is both a well-known city and a state ("New York"), is the
+    state of the town right before it ("Albany, New York") rather than another city in a list
+    ("Boston, New York"). cities are the ones found before it."""
+    if _key(comps[i]) not in _STATE_NAMES or len(cities) != 1 or comps[i - 1] != cities[0]:
+        return False
+    return not any(_well_known_city(c) for c in cities + comps[i + 1 :]) and not any(
+        _is_us_state(c) for c in comps[i + 1 :]
+    )
+
+
+def _well_known_city(comp: str) -> bool:
+    return _key(comp) in _US_CITIES or _key(comp) in _FOREIGN_CITIES
+
+
 def _resolve(comps: list[str]) -> tuple[str, str, str]:
     """(city, region, country) from the components of one place, in any order."""
     countries: list[str] = []
@@ -360,7 +375,7 @@ def _resolve(comps: list[str]) -> tuple[str, str, str]:
             cities.append(comp)
         elif k in _COUNTRY_NAMES and not comp.isupper():
             countries.append(_COUNTRY_NAMES[k])
-        elif k in _US_CITIES or k in _FOREIGN_CITIES:
+        elif _well_known_city(comp) and not _state_after_town(comps, i, cities):
             cities.append(comp)
         elif comp in _US_STATES:
             states.append((comp, False, i))
