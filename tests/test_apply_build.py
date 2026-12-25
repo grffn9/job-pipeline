@@ -3445,3 +3445,107 @@ def test_a_survey_build_follows_the_surveys_field_and_extras(env, rendered):
 def test_a_build_with_no_field_keeps_its_run_note_as_it_was(env):
     out, runner = env.build()
     assert "### Field conventions" not in runner.prompts[0]
+
+
+# --- pieces that aren't plain files ---
+
+
+def swapped(env, make_link, name, target):
+    """What an agent run does when it leaves a link to target where it was to save name."""
+
+    def swap():
+        path = env.folder() / name
+        path.unlink(missing_ok=True)
+        make_link(path, target)
+
+    return swap
+
+
+def test_a_build_refuses_a_link_the_run_left_as_its_document(env, make_link):
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    run = Run(save=False, during=swapped(env, make_link, RESUME, outside))
+    out, _ = env.build(FakeRunner([run]))
+    assert (out.status, out.message) == ("failed", f"the agent didn't save {RESUME}")
+
+
+def test_a_build_refuses_a_document_a_later_run_made_a_link(env, make_link):
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    runs = [Run(), Run(during=swapped(env, make_link, RESUME, outside))]
+    out, _ = env.build(FakeRunner(runs))
+    assert out.status == "failed" and RESUME in out.message
+
+
+def test_a_document_saved_through_a_linked_folder_is_not_lifted(env, make_link):
+    outside = write_docx(env.tmp / "elsewhere" / "x" / RESUME, ["Someone else"])
+
+    def link():
+        make_link(env.folder() / "applications", env.tmp / "elsewhere")
+
+    out, _ = env.build(FakeRunner([Run(save=False, during=link)]))
+    assert (out.status, out.message) == ("failed", f"the agent didn't save {RESUME}")
+    assert outside.is_file()
+
+
+def test_a_linked_piece_cant_be_revised_renamed_or_removed(env, make_link):
+    built(env)
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    swapped(env, make_link, RESUME, outside)()
+    before = outside.read_bytes()
+    out, runner = revise(env, "resume", "Shorter")
+    assert (out.status, out.message) == ("failed", "the packet has no resume to revise")
+    assert not runner.calls
+    assert remove(env, "resume").message == "the packet has no resume to remove"
+    rename(env)
+    assert (env.folder() / RESUME).is_symlink()
+    assert outside.read_bytes() == before
+
+
+def test_a_revision_that_leaves_a_link_is_undone(env, make_link):
+    built(env)
+    outside = env.tmp / "outside.docx"
+    write_docx(outside, ["Someone else"])
+    first = (env.folder() / RESUME).read_bytes()
+    run = Run(save=False, during=swapped(env, make_link, RESUME, outside))
+    out, _ = revise(env, "resume", "Shorter", FakeRunner([run]))
+    assert out.status == "failed"
+    path = env.folder() / RESUME
+    assert not path.is_symlink() and path.read_bytes() == first
+
+
+def test_adding_a_piece_replaces_a_link_in_its_place(env, make_link):
+    built(env, form=RESUME_FORM)
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    before = outside.read_bytes()
+    make_link(env.folder() / LETTER, outside)
+    out, _ = add(env, "letter")
+    assert out.status == "added", out.message
+    assert apply.plain_file(env.folder() / LETTER)
+    assert outside.read_bytes() == before
+
+
+def test_notes_and_answers_are_never_written_through_a_link(env, make_link):
+    built(env)
+    outside = env.tmp / "outside.md"
+    outside.write_text("Someone else's", encoding="utf-8")
+    swapped(env, make_link, apply.NOTES, outside)()
+    make_link(env.folder() / apply.ANSWERS, outside)
+    out, _ = add(env, "answers", "Why Acme?", FakeRunner([Run(answers=answers("Because."))]))
+    assert out.status == "added", out.message
+    assert outside.read_text(encoding="utf-8") == "Someone else's"
+    for name in (apply.NOTES, apply.ANSWERS):
+        path = env.folder() / name
+        assert apply.plain_file(path)
+        assert "Someone else" not in path.read_text(encoding="utf-8")
+
+
+def test_a_linked_posting_is_not_read_into_the_build(env, make_link):
+    env.folder().mkdir(parents=True)
+    outside = env.tmp / "outside.md"
+    outside.write_text("Someone else's text. " * 40, encoding="utf-8")
+    path = make_link(env.folder() / apply.DESCRIPTION, outside)
+    before = outside.read_bytes()
+    out, _ = env.build()
+    assert out.status == "built", out.message
+    assert apply.plain_file(path) and "Someone else" not in path.read_text(encoding="utf-8")
+    assert outside.read_bytes() == before

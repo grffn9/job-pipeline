@@ -85,12 +85,12 @@ def _folder_text(paths: Iterable[Path], limit: int) -> str:
 
 def _own_files(folder: Path, *, deep: bool = False) -> list[Path]:
     """The files in folder (and, with deep, in the folders under it) that really are inside it:
-    a link an agent left there could lead to another account's files."""
+    a link an agent left there (or a linked folder) could lead to another account's files."""
     if not folder.is_dir():
         return []
     root = folder.resolve()
     found = folder.rglob("*") if deep else folder.iterdir()
-    return [p for p in found if p.is_file() and p.resolve().is_relative_to(root)]
+    return [p for p in found if apply.plain_file(p) and p.resolve().is_relative_to(root)]
 
 
 def _packet_folder(job: dict, applications: Path) -> Path | None:

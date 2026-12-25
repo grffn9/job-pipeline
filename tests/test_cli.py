@@ -2535,6 +2535,21 @@ def test_apply_fill_needs_the_packets_resume(filling, capsys):
 GH = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token="
 
 
+@pytest.mark.parametrize("kind", ["Resume", "Cover_Letter"])
+def test_apply_fill_never_uploads_a_link(filling, tmp_path, make_link, kind):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    path = packet_files("3_Acme_AIEngineer") / f"3_Acme_AIEngineer_{kind}.docx"
+    path.unlink()
+    outside = tmp_path / "outside.docx"
+    outside.write_bytes(b"docx")
+    make_link(path, outside)
+    run_apply(filling, "3", "--fill")
+    uploads = [s.value for call in filling.fills for s in call.plan.steps]
+    assert str(path) not in uploads
+    assert len(filling.fills) == (0 if kind == "Resume" else 1)
+
+
 def test_apply_fill_fills_several_jobs_in_tabs_of_one_browser(filling, capsys):
     with JobDB(filling.db) as db:
         db.mark_ready(3, "3_Acme_AIEngineer")

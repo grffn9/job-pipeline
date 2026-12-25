@@ -236,6 +236,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `agent_fill.unavailable()` None; and
   `apply.rename_documents` names an older packet's documents after the applicant without the
   agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  a packet's files may be an agent's work, so whatever reads one checks it with `apply.plain_file`
+  (never `Path.is_file`, which follows links) or reads it with `apply.read_plain`,
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`

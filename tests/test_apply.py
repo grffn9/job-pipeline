@@ -99,6 +99,19 @@ def test_piece_file_falls_back_to_the_packet_name_without_an_applicant_name(tmp_
     )
 
 
+def test_only_a_plain_file_is_a_piece(tmp_path, make_link):
+    outside = tmp_path / "outside.docx"
+    outside.write_bytes(b"x")
+    folder = tmp_path / "3_Google_SWE"
+    (folder / "A_Resume.docx").mkdir(parents=True)
+    assert apply.plain_file(outside)
+    assert not apply.plain_file(folder / "missing.docx")
+    assert not apply.plain_file(folder / "A_Resume.docx")
+    assert not apply.plain_file(make_link(folder / "B_Resume.docx", outside))
+    (folder / "C_Resume.docx").write_bytes(b"x")
+    assert apply.piece_file(folder, "resume") == "C_Resume.docx"
+
+
 def test_piece_file_keeps_the_name_a_built_packet_already_uses(tmp_path):
     folder = tmp_path / "3_Google_SoftwareEngineerII"
     folder.mkdir()

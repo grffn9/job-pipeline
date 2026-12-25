@@ -325,15 +325,29 @@ class Tools:
 
     def _drop_links(self) -> list[str]:
         """Delete what a script left that isn't a plain file or folder: a link to a file outside
-        the packet, unreadable in the sandbox, would be read by whatever opens the packet next."""
-        dropped = []
-        for base, folders, files in os.walk(self.packet):
+        the packet, unreadable in the sandbox, would be read by whatever opens the packet next.
+        Refused, once the rest is done, when something couldn't be checked or deleted: a folder
+        that can't be listed may hold a link."""
+        dropped, failed = [], []
+
+        def inside(path: str | Path) -> str:
+            return Path(path).relative_to(self.packet).as_posix()
+
+        def unlisted(e: OSError) -> None:
+            failed.append(inside(e.filename))
+
+        for base, folders, files in os.walk(self.packet, onerror=unlisted):
             for name in (*folders, *files):
                 path = Path(base) / name
-                mode = path.lstat().st_mode
-                if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
-                    path.unlink()
-                    dropped.append(path.relative_to(self.packet).as_posix())
+                try:
+                    mode = path.lstat().st_mode
+                    if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+                        path.unlink()
+                        dropped.append(inside(path))
+                except OSError:
+                    failed.append(inside(path))
+        if failed:
+            raise Refused(f"these can't be checked for links: {', '.join(failed)}")
         return dropped
 
 
@@ -520,6 +534,10 @@ def run(
                 continue
             actions, reply = parsed
             if not actions and reply.strip():
+                try:  # an earlier script's folder may still be one that can't be listed
+                    tools._drop_links()
+                except Refused as e:
+                    return stopped(f"your plans' agent left files that can't be used: {e}")
                 return RunResult(0, False, redact.keys(reply, [key]), "")
             if not actions:
                 say("user", '{"error": "no actions and no reply: send one or the other"}')
