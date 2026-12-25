@@ -236,9 +236,15 @@ class CompanyBook:
         """Hold off forgetting any company while a scan's jobs are saved; False when this one
         was taken off the list, so they shouldn't be. A removal changes the list, forgets the
         company, then deletes its jobs, so it also deletes those saved here just before it.
-        Nothing inside may use the book."""
-        with self._lock:
+        Holds the file's lock, as a scan run saves from its own process; TimeoutError when
+        another keeps it. Nothing inside may use the book."""
+        with self._changing():
             yield not self._taken_off(name)
+
+    def wanted(self, name: str) -> bool:
+        """Whether to scan this company: it is ticked on the list, or there is no list yet."""
+        found = self._find(name)
+        return bool(found.get("selected")) if found is not None else not self._listed()
 
     def _taken_off(self, name: str) -> bool:
         """Whether there is a company list and this company isn't on it."""

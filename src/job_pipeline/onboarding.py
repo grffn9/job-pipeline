@@ -1918,11 +1918,19 @@ class Pull:
     """Pulls the approved companies' jobs in the background, one company at a time, so the
     page can show each one's progress. Asking again for the same companies carries on; a new
     list starts over, and the old pull stops after the company it is on. on_done(company,
-    outcome) is told each company's outcome as it finishes (the Companies tab keeps them)."""
+    outcome) is told each company's outcome as it finishes (the Companies tab keeps them).
+    wanted(company) is asked as each one's turn comes: one removed or unticked since the pull
+    started is skipped, on_done isn't told, and the pull then counts as one of the others."""
 
-    def __init__(self, fetch: Fetch, on_done: Callable[[str, dict], object] | None = None):
+    def __init__(
+        self,
+        fetch: Fetch,
+        on_done: Callable[[str, dict], object] | None = None,
+        wanted: Callable[[str], bool] | None = None,
+    ):
         self._fetch = fetch
         self._on_done = on_done
+        self._wanted = wanted
         self._lock = threading.Condition()
         self._run: dict | None = None
         self._generation = 0
@@ -1949,11 +1957,24 @@ class Pull:
             worker.start()
             return self._view()
 
+    def _still_wanted(self, company: str) -> bool:
+        try:
+            return self._wanted is None or self._wanted(company)
+        except Exception:  # noqa: BLE001 - the list can't be read: pull it as asked
+            logging.getLogger(__name__).exception("couldn't check %s is still wanted", company)
+            return True
+
     def _work(self, generation: int, run: dict) -> None:
         for company in run["companies"]:
+            wanted = self._still_wanted(company["name"])
             with self._lock:
                 if generation != self._generation:
                     return  # a newer pull replaced this one
+                if not wanted:
+                    company |= {"state": "skipped", "message": "no longer checked"}
+                    # asked for again once it is ticked, the pull starts over
+                    run["key"] = [n for n in run["key"] if n != company["name"]]
+                    continue
                 company["state"] = "running"
             result = fetch_once(self._fetch, company["name"])
             with self._lock:
