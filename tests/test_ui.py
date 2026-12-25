@@ -3006,6 +3006,81 @@ def test_a_connection_the_server_itself_loses_is_logged_and_answered(site, caplo
     assert [r.exc_info[1] for r in caplog.records if r.exc_info] == [lost]
 
 
+@pytest.mark.parametrize("body", [1, None, "job_id", ["job_id"]])
+def test_a_revision_whose_body_is_not_an_object_is_refused(site, body):
+    raw = json.dumps(body).encode()
+    headers = {"X-Job-Pipeline-Token": site.app.token, "Content-Type": "application/json"}
+    status, _, answer = call(site, "POST", "/api/review/revise", raw=raw, headers=headers)
+    assert status == 400 and answer["error"].startswith("send {")
+
+
+@pytest.mark.parametrize("path", ["/api/review/{}", "/api/packet/{}/resume.docx"])
+@pytest.mark.parametrize("job_id", ["100000000000000000000", "9" * 5000, "\u00b2"])
+def test_a_job_id_no_job_can_have_is_not_found(site, path, job_id):
+    # Sent as raw bytes: http.client refuses a path that isn't ASCII.
+    request = f"GET {path.format(job_id)} HTTP/1.0\r\nHost: 127.0.0.1:{site.port}\r\n\r\n"
+    status, body = raw_request(site, request.encode("latin-1"))
+    assert status == 404 and json.loads(body) == {"error": "no such job"}
+
+
+def test_a_posted_job_id_no_job_can_have_is_refused(site):
+    assert post(site, "/api/jobs/remove", {"id": 2**63})[0] == 400
+
+
+def raw_request(site, data: bytes) -> tuple[int, bytes]:
+    """Send data as it is and read until the server hangs up: (status, the answer's body)."""
+    with socket.create_connection(("127.0.0.1", site.port), timeout=10) as conn:
+        conn.sendall(data)
+        got = b"".join(iter(lambda: conn.recv(65536), b""))
+    head, _, body = got.partition(b"\r\n\r\n")
+    assert head, "the server hung up without an answer"
+    return int(head.split()[1]), body
+
+
+def test_an_unexpected_error_is_logged_and_answered_without_its_text(site, caplog, capsys):
+    key = "sk-ant-api03-" + "a1B2" * 10
+    path = str(site.tmp_path / "secret.txt")
+
+    def broken():
+        raise RuntimeError(f"lost {path} with {key}")
+
+    site.ws.prefs = broken
+    status, _, body = call(site, "GET", "/api/jobs?code=one-time")
+    assert status == 500 and body == {"error": ui.SERVER_TROUBLE}
+    assert "GET /api/jobs failed" in caplog.text and "Traceback" in caplog.text
+    assert f"RuntimeError: lost {path} with [key]" in caplog.text
+    assert key not in caplog.text and "one-time" not in caplog.text
+    assert capsys.readouterr().err == ""  # socketserver printed no traceback of its own
+    assert call(site, "GET", "/app.css")[0] == 200  # and the server carries on
+
+
+@pytest.mark.parametrize("error", [RuntimeError("late"), PermissionError(13, "late")])
+def test_an_error_after_the_answer_started_adds_no_second_one(
+    site, handled, monkeypatch, caplog, error
+):
+    def half(self):
+        self._start(ui.HTTPStatus.OK, "text/plain", 10, "")
+        self.wfile.write(b"half")
+        raise error
+
+    monkeypatch.setattr(ui.Handler, "_jobs", half)
+    request = f"GET /api/jobs HTTP/1.0\r\nHost: 127.0.0.1:{site.port}\r\n\r\n"
+    assert raw_request(site, request.encode()) == (200, b"half")
+    handled.wait()
+    assert handled.answers == [200]
+    assert "late" in caplog.text
+
+
+def test_an_error_while_the_headers_are_written_is_still_answered_once(site, monkeypatch):
+    def unsendable(self):  # a header http.server can't encode, after the 200 status line
+        self._start(ui.HTTPStatus.OK, "text/plain", 0, "caf\u0113.zip")
+
+    monkeypatch.setattr(ui.Handler, "_jobs", unsendable)
+    status, headers, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and body == {"error": ui.SERVER_TROUBLE}
+    assert "content-disposition" not in headers
+
+
 def test_a_broken_job_database_answers_without_its_path_and_logs_it(site, caplog):
     site.db_path.write_bytes(b"not a database " * 100)
     status, _, body = call(site, "GET", "/api/jobs")
