@@ -11,7 +11,7 @@ from pathlib import Path
 from . import balance, benefits, comp, growth, llm, match, posting, stability
 from .addresses import is_public_url
 from .apply import MIN_POSTING, is_web_link
-from .companies import is_job_board
+from .companies import is_job_board, job_board_refusal
 from .db import parse_date
 from .models import Company, Job
 from .scan import CultureBook, _company_culture
@@ -54,10 +54,7 @@ def clean_link(
                 and is_public_url(resolved)
             ):
                 return resolved
-        raise EntryError(
-            f"Direct aggregator URL is not allowed ({link!r}): provide the company's own "
-            "career site or ATS board link instead"
-        )
+        raise EntryError(job_board_refusal(link))
     if not is_public_url(link):
         raise EntryError(f"Not a link to a public site: {link!r}")
     return link

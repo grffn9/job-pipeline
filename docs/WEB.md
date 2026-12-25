@@ -112,7 +112,9 @@ fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workp
 `--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
 `--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
 each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
-the same error and saves nothing, even from other flags in the same command.
+the same error and saves nothing, even from other flags in the same command. A link must be to
+the company's own careers site or ATS board: one to LinkedIn, Indeed or another job board is
+refused.
 
 `--unmark FIELD` is the table's **Let scans update this again**: it clears the corrected mark
 from the fields you name (repeat it, or separate them with commas, as in `--unmark pay,title`)

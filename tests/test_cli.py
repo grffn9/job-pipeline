@@ -222,6 +222,16 @@ def test_update_to_other_statuses_leaves_submitted_empty(tmp_path):
         assert [db.get(i)["submitted"] for i in (1, 2)] == [None, None]
 
 
+def test_update_refuses_a_job_board_link_and_saves_nothing(tmp_path, capsys):
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        before = db.get(1)
+    assert update(path, 1, "--notes", "x", "--url", "https://www.linkedin.com/jobs/view/123") == 2
+    assert "aggregator URL is not allowed" in capsys.readouterr().out
+    with JobDB(path) as db:
+        assert db.get(1) == before
+
+
 def test_find_root_walks_up_to_the_project(tmp_path):
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "job-pipeline"\n', encoding="utf-8")
     deep = tmp_path / "src" / "job_pipeline"
