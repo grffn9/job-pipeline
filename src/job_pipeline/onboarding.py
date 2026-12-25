@@ -30,6 +30,7 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from . import redact
+from .addresses import is_public_url
 from .companies import attach_sources, is_job_board
 from .file_retry import retrying
 from .location import state_code
@@ -723,6 +724,8 @@ def _companies(spec: dict, value) -> list[dict]:
         )
         if careers and is_job_board(careers):
             raise SurveyError(f"{name}: give the company's own careers site, not a job board")
+        if careers and not is_public_url(careers):
+            raise SurveyError(f"{name}'s careers site must be a public one")
         out.setdefault(
             name.lower(),
             {"name": name, "why": why, "selected": selected, "custom": custom,
