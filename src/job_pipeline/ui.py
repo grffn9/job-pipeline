@@ -1732,6 +1732,7 @@ ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_at
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 # GET: the other ways each job title is written; + "/add", "/remove" or "/draft" (POST): edit them
 VARIANTS_PATH = "/api/onboarding/variants"
+MISSIONS_PATH = "/api/onboarding/missions"  # how rating the jobs against new causes stands
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 # The apply switches the page may turn on or off for one run (/api/apply), by request key.
@@ -2112,6 +2113,9 @@ class App:
     _drafting: set = field(default_factory=set, init=False)
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
+    # folder -> its latest mission re-rating: {"state": running|done|failed, "rated": jobs given
+    # a new score}
+    _rerating: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
 
@@ -2604,7 +2608,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/onboarding":
             # with what a finished survey's sync would keep, so a reload still shows it
             view = self._ws().sync_profile(self._onboarding().view(), dry_run=True)
-            self._json(view | self._variants(self._onboarding()))
+            store = self._onboarding()
+            self._json(view | self._variants(store) | self._mission_rating(store))
+        elif path == MISSIONS_PATH:
+            self._json(self._mission_rating(self._onboarding()))
         elif path == VARIANTS_PATH:
             self._json(self._variants(self._onboarding()))
         elif path == "/api/onboarding/companies":
@@ -2802,7 +2809,11 @@ class Handler(BaseHTTPRequestHandler):
                     ]
                 )
             view = self._ws().sync_profile(view)
-            self._json(view | self._variants(self._onboarding()) if step_id == "titles" else view)
+            if step_id == "titles":
+                view |= self._variants(self._onboarding())
+            elif step_id == "causes":
+                view |= self._mission_rating(self._onboarding())
+            self._json(view)
         elif path in (f"{VARIANTS_PATH}/add", f"{VARIANTS_PATH}/remove", f"{VARIANTS_PATH}/draft"):
             self._json(self._edit_variants(path.removeprefix(f"{VARIANTS_PATH}/"), body))
         elif path == "/api/onboarding/skip":
@@ -3501,6 +3512,7 @@ class Handler(BaseHTTPRequestHandler):
             if key in self.app._drafting:
                 return  # it looks at the causes again before it ends
             self.app._drafting.add(key)
+            self.app._rerating[key[0]] = {"state": "running", "rated": 0}
 
         def causes() -> str:
             return survey.prefs_for_answers(ws.prefs(), store.answers(), store.commute()).mission
@@ -3513,26 +3525,40 @@ class Handler(BaseHTTPRequestHandler):
 
         def work() -> None:
             done: str | None = None
+            state, rated = "failed", 0
+
+            def ended() -> None:  # with _drafting_lock held
+                self.app._drafting.discard(key)
+                self.app._rerating[key[0]] = {"state": state, "rated": rated}
+
             try:
                 own_ai = ws.own_ai()
                 while True:
                     with self.app._drafting_lock:  # so a save now is seen here or starts a run
                         now = causes()
                         if now == done:
-                            self.app._drafting.discard(key)
+                            state = "done"
+                            ended()
                             return
-                    mission.rerate(
+                    rated += mission.rerate(
                         open_db, now, lambda jobs, c: rate(jobs, c, own_ai), ws.applications
-                    )
+                    ).rated
                     done = now
             except NoDatabase:
-                pass  # no jobs yet
+                state = "done"  # no jobs yet
             except Exception:  # noqa: BLE001 - the old scores stay until the next save or scan
                 logging.getLogger(__name__).exception("couldn't rate the jobs' mission fit again")
             with self.app._drafting_lock:
-                self.app._drafting.discard(key)
+                ended()
 
         self.app.background(work)
+
+    def _mission_rating(self, store: survey.Onboarding) -> dict:
+        """How rating the stored jobs against the causes stands (_rerate_missions): idle,
+        running, done or failed, and how many jobs it gave a new score once it ended."""
+        with self.app._drafting_lock:
+            rating = self.app._rerating.get(str(store.folder)) or {"state": "idle", "rated": 0}
+        return {"mission_rating": rating}
 
     def _variants(self, store: survey.Onboarding) -> dict:
         """The other ways each job title is written, and whether an AI is drafting some now."""

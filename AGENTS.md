@@ -41,7 +41,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key; `mission.py`
-  rates stored jobs again once the causes change, after the page's causes answer or by
+  rates stored jobs again once the causes change, after the page's causes answer, whose run the
+  page follows at `ui.MISSIONS_PATH` to reload the jobs when it ends, or by
   `job-pipeline rerate-mission`),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
   when a posting gives none, an employer of the `public` kind in prefs `employer_types` is stable
