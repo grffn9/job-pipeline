@@ -4578,6 +4578,55 @@ def test_a_change_answered_after_another_review_opens_leaves_its_text_alone(fail
         assert ("#12" in shown["banner"] and "busy" in shown["banner"]) is failed
 
 
+TYPED_IN_REVIEW = [
+    {"type": "review-request", "text": "Lead with robots"},
+    {"type": "packet-revise-notes", "text": "Shorter"},
+    {"type": "review-add-details", "text": "To Dana Lee"},
+]
+
+
+def _typed_in_review(shown: dict) -> list[str]:
+    return [shown["review"][key] for key in ("request", "notes", "details")]
+
+
+@pytest.mark.parametrize("close", [[], [{"press": "review-done"}]])
+def test_another_jobs_review_opens_without_the_text_typed_for_the_last(close):
+    steps = [OPEN_REVIEW, *TYPED_IN_REVIEW, *close, {"click": "review", "id": 13}]
+    shown = run_page(_two_reviews(), actions=steps)
+    assert shown["review"]["title"].startswith("#13 ")
+    assert _typed_in_review(shown) == ["", "", ""]
+
+
+def test_another_jobs_review_opens_without_the_last_ones_errors():
+    shown = run_page(
+        _two_reviews() | {"/api/review/12": RESUME_ONLY},
+        failing={"/api/review/revise": "busy", "/api/review/add": "full"},
+        actions=[
+            OPEN_REVIEW,
+            {"packetRevise": "Shorter"},
+            {"add": "letter", "details": "To Dana Lee"},
+            {"click": "review", "id": 13},
+        ],
+    )
+    assert shown["packetRevise"]["error"] == ""
+    assert "Couldn't ask for that: full" not in shown["text"]
+
+
+def test_a_reload_of_the_review_keeps_what_is_being_typed():
+    page = review_views()
+    page["/api/review/generate"] = packet_preview(False)
+    page["/api/review/12"] = [REVIEW, REVIEW | {"title": "Reloaded"}]
+    shown = run_page(page, actions=[OPEN_REVIEW, *TYPED_IN_REVIEW, "generate-packet"])
+    assert shown["review"]["title"].endswith("Reloaded")
+    assert _typed_in_review(shown) == ["Lead with robots", "Shorter", "To Dana Lee"]
+
+
+def test_the_same_jobs_review_opened_again_keeps_its_packet_notes_and_details():
+    steps = [OPEN_REVIEW, *TYPED_IN_REVIEW, {"press": "review-done"}, OPEN_REVIEW]
+    shown = run_page(_two_reviews(), actions=steps)
+    assert _typed_in_review(shown)[1:] == ["Shorter", "To Dana Lee"]
+
+
 # --- a packet's revision or approval still out: a second press sends nothing ---
 
 REVISE, APPROVE = "/api/review/revise", "/api/review/approve"
