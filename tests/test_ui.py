@@ -1658,6 +1658,16 @@ def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
     assert companies_of(site)["Acme"]["notes"] == ""
 
 
+def test_the_jobs_view_says_which_jobs_are_started(site):
+    with JobDB(site.db_path) as db:
+        plain = insert(db, title="Plain Role", company="Solo")
+        staged = insert(db, title="Staged Role", company="Solo")
+        db.set_stage(staged, "screening")
+    rows = {r["id"]: r for r in call(site, "GET", "/api/jobs")[2]["jobs"]}
+    assert (rows[plain]["started"], rows[staged]["started"]) == (False, True)
+    assert not any(k.startswith("_") for r in rows.values() for k in r)
+
+
 def test_a_company_only_in_stored_jobs_can_take_notes_be_added_or_be_removed(site):
     with JobDB(site.db_path) as db:
         insert(db, title="Solo Role", company="Solo")
