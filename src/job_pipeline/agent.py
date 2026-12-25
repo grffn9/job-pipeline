@@ -219,6 +219,11 @@ def _allowed(name: str, backend: str) -> bool:
     return name in CLAUDE_ENV or name.startswith(CLAUDE_ENV_PREFIXES)
 
 
+def _copilot_token(env: Mapping[str, str]) -> str | None:
+    """The name of the token variable copilot itself would pick, None with none set."""
+    return next((t for t in COPILOT_TOKENS if any(k.upper() == t for k in env)), None)
+
+
 def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude") -> dict[str, str]:
     """The agent's environment, built from an allowlist (ENV_ALLOW and the `backend` CLI's own
     variables): nothing points it at the real job database, prefs or prompt files outside its
@@ -250,8 +255,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         drop |= set(SERVER_SIGN_INS) - ({"ANTHROPIC_AUTH_TOKEN"} if via_openrouter else set())
         if own_agent(env) == "claude":  # its Claude plan, in CLAUDE_CONFIG_DIR: no key wins
             drop |= {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
-    if backend == "copilot":  # the token copilot itself would pick, and no other
-        token = next((t for t in COPILOT_TOKENS if any(k.upper() == t for k in env)), None)
+    if backend == "copilot":
+        token = _copilot_token(env)
         allowed = {token} if token else set()
     else:
         allowed = set()
@@ -453,14 +458,36 @@ def check_seatbelt(argv: list[str]) -> None:
         raise ValueError((done.stderr or f"exit {done.returncode}").strip().rstrip("."))
 
 
+# On Linux, Docker's socket and the folder of each user's own programs: their session bus, a Docker
+# of their own. (macOS's sandbox refuses programs' sockets wherever they are.)
+DOCKER_SOCKET = Path("/run/docker.sock")
+RUNTIME_FOLDERS = Path("/run/user")
+
+
+def _outside_sockets() -> list[Path]:
+    """What to hide from copilot on Linux so its shell can't ask a program outside the sandbox to
+    read or run something for it. The session bus stays without a token variable to sign in with:
+    copilot may need it for the keyring that holds its sign-in."""
+    runtime = RUNTIME_FOLDERS / str(os.getuid())
+    sockets = [DOCKER_SOCKET, runtime / "docker.sock"]
+    kind, _, path = os.environ.get("DOCKER_HOST", "").strip().partition("://")
+    if kind == "unix" and path:
+        sockets.append(Path(path))
+    token = _copilot_token(os.environ)
+    if token and os.environ.get(token, "").strip():
+        sockets.append(runtime)
+    return sockets
+
+
 def copilot_sandbox(
     packet: Path | None = None, private: Iterable[Path] = (), home: Path | None = None
 ) -> list[str]:
     """The command a headless copilot runs under (agent_sandbox), [] with the sandbox off: it
     reads neither SANDBOX_DENY_READ, OTHER_AGENTS, other runs' folders nor the `private` paths
     except `packet`, and writes only the packet, a temp folder, the agents' uv cache and its own
-    folder: `home` (own_home), when copilot_home is hidden too, else copilot_home. LLMError where
-    it can't start, so copilot never runs without it unasked."""
+    folder: `home` (own_home), when copilot_home is hidden too, else copilot_home. Nor can it reach
+    Docker's socket or, but for a keyring sign-in on Linux, the session bus. LLMError where it
+    can't start, so copilot never runs without it unasked."""
     if sandbox_mode() == "off":
         return []
     cache = agent_uv_cache()
@@ -468,6 +495,8 @@ def copilot_sandbox(
     hidden = [*map(Path, (*SANDBOX_DENY_READ, *OTHER_AGENTS)), cache.parent, *private]
     if home is not None:
         hidden.append(copilot_home())
+    if LINUX:
+        hidden += _outside_sockets()
     try:
         for folder in own:
             folder.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in

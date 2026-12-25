@@ -2,7 +2,8 @@
 on macOS, around the whole CLI and everything it starts.
 
 Claude Code sandboxes its own shell (agent.sandbox_settings); Copilot has no such setting. Files
-only: copilot itself must reach GitHub, so the network is left open to its shell too. Paths are
+only, and the sockets of programs outside, which could read one for it: copilot itself must reach
+GitHub, so the network is left open to its shell too. Paths are
 resolved first, since both tools match real paths, not links to them."""
 
 from __future__ import annotations
@@ -19,6 +20,10 @@ _BWRAP = ("--unshare-user", "--unshare-pid", "--unshare-ipc", "--die-with-parent
 _MAC_DEVICES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/stdout", "/dev/stderr")
 # Ways to have a program outside the sandbox act for it: opening a file or app, or a signal.
 _MAC_OUTSIDE = ("(deny lsopen)", "(deny signal)", "(allow signal (target same-sandbox))")
+# Docker's socket, say. System DNS, though, is a socket too. Nothing here hides other programs'
+# environment (kern.procargs2): macOS gives it without asking Seatbelt, even under (deny default).
+_MAC_SOCKETS = ("(deny network-outbound (remote unix-socket))",
+                '(allow network-outbound (literal "/private/var/run/mDNSResponder"))')  # fmt: skip
 _MAC_TERMINALS = '(allow file-write* (regex #"^/dev/(ptmx|ttys[0-9]+)$"))'  # a shell of its own
 
 
@@ -92,7 +97,8 @@ def _quoted(path: Path | str) -> str:
 def seatbelt_profile(access: Access) -> str:
     """The Seatbelt profile for access, in which the last rule that matches wins: no writes but
     to the writable folders, no reads of the denied paths (whether they exist yet or not) but of
-    the writable folders inside them. The folders above those may be looked up, not listed. A
+    the writable folders inside them. The folders above those may be looked up, not listed. Of
+    other programs' sockets it reaches only those in the writable folders, and the system's DNS. A
     writable folder itself can't be moved or deleted: a link left in its place would make
     wherever that leads writable to the next run. (bubblewrap's are mounts, which can't be.)"""
     writable = access.writable
@@ -100,6 +106,10 @@ def seatbelt_profile(access: Access) -> str:
     lines += [f"(allow file-write* (subpath {_quoted(p)}))" for p in writable]
     lines += [f"(allow file-write* (literal {_quoted(p)}))" for p in _MAC_DEVICES]
     lines.append(_MAC_TERMINALS)
+    lines += _MAC_SOCKETS
+    lines += [
+        f"(allow network-outbound (remote unix-socket (subpath {_quoted(p)})))" for p in writable
+    ]
     lines += [f"(deny file-read* file-write* (subpath {_quoted(p)}))" for p in access.deny_read]
     for path in writable:
         for denied in access.deny_read:
