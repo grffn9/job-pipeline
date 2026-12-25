@@ -9594,7 +9594,7 @@ class FakeOwnAI:
 
 
 @pytest.fixture
-def interview_site(tmp_path):
+def interview_site(tmp_path, monkeypatch):
     """The server's own sign-in over profiles/, with two signed-in accounts (each with one job
     in its own profiles/<key>/jobs.db), every account allowed the server's AI account, which
     must never be asked for interview prep."""
@@ -9604,6 +9604,14 @@ def interview_site(tmp_path):
     store = app_users.UserStore(profiles / app_users.FILE, "owner@example.com")
     own_ais: dict[str, FakeOwnAI | None] = {}
     host_ai = FakeOwnAI()
+    reads: list[tuple[dict, dict | None]] = []
+
+    def read(row, entry, *, form=True, listings=None):
+        assert form is False  # prep needs only the text
+        reads.append((row, entry))
+        return ui.posting.Posting(text=f"The posting for {row['title']}. " * 20)
+
+    monkeypatch.setattr(ui.posting, "read", read)
 
     def make_ws(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
@@ -9623,6 +9631,7 @@ def interview_site(tmp_path):
             # without its own key, the AI it would otherwise get is the server's
             own_ai=lambda: own_ais.get(email) or host_ai,
             folder=paths.folder,
+            sources=lambda: {"Acme": {"source": "greenhouse", "token": "acme"}},
         )
 
     app = ui.App(workspace_for=ui.Workspaces(make_ws), suggest=FakeSuggest(), users=store)
@@ -9639,7 +9648,7 @@ def interview_site(tmp_path):
         cookies[email] = store.sign_in(email, "correct-password")
     site = SimpleNamespace(
         app=app, port=port, profiles=profiles, cookies=cookies, jobs=jobs, own_ais=own_ais,
-        host_ai=host_ai,
+        host_ai=host_ai, reads=reads,
     )  # fmt: skip
     yield site
     srv.shutdown()
@@ -9812,6 +9821,29 @@ def test_interview_prep_asks_only_the_signed_in_accounts_own_ai(interview_site):
     )
     assert status == 409 and answer["code"] == "ai_setup_required"
     assert site.host_ai.prompts == []
+
+
+def test_interview_prep_reads_the_posting_and_the_accounts_own_profile(
+    interview_site, monkeypatch
+):
+    site = interview_site
+    a = "a@example.com"
+    prep = {"job_id": site.jobs[a]}
+    assert as_member(site, a, "POST", "/api/interviews/prep", prep)[0] == 409
+    assert site.reads == []  # nothing is fetched for an account with no AI
+
+    site.own_ais[a] = mine = FakeOwnAI()
+    assert as_member(site, a, "POST", "/api/interviews/prep", prep)[0] == 200
+    assert f"The posting for Job for {a}." in mine.prompts[0]
+    assert "Built a risk model." in mine.prompts[0]  # the experience in its survey answers
+    [(row, entry)] = site.reads
+    assert row["id"] == site.jobs[a] and entry == {"source": "greenhouse", "token": "acme"}
+
+    # A page with no more than an error on it isn't passed off as the posting.
+    blank = ui.posting.Posting(text="Please turn on JavaScript")
+    monkeypatch.setattr(ui.posting, "read", lambda row, entry, **kw: blank)
+    assert as_member(site, a, "POST", "/api/interviews/prep/refresh", prep)[0] == 200
+    assert "JavaScript" not in mine.prompts[1]
 
 
 # --- packet approval gates the archive download ---
