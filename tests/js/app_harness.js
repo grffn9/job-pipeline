@@ -923,6 +923,10 @@ async function main() {
         disabled: Boolean(node("review-approve").disabled),
         status: node("review-approval").textContent,
       },
+      packetRevise: {
+        disabled: Boolean(node("packet-revise-submit").disabled),
+        error: node("packet-revise-error").hidden ? "" : node("packet-revise-error").textContent,
+      },
       reviewZip: {
         href: node("review-zip").attrs.href || "",
         disabled: node("review-zip").attrs["aria-disabled"] === "true",

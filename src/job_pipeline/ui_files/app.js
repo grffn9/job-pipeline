@@ -63,6 +63,7 @@ const state = {
   answered: new Set(), // "run:ask" rounds sent, which read as running until the run moves on
   questionDrafts: {}, // each job's custom application questions typed in the review, by job id
   review: null, // the packet open for review: {id, data, piece}
+  packetBusy: new Set(), // ids of the jobs whose packet's revision or approval request is out
   scan: null,
   discover: null, // the account's online discovery run, as /api/discover last gave it
   pull: null, // the setup survey's running company pull: {done, total, jobs}, from onboarding.js
@@ -2375,7 +2376,7 @@ function renderPacket(r, zip) {
     : "Not approved yet: read the preview, then approve the packet to enable the download.";
   const approve = $("#review-approve");
   approve.hidden = !packet;
-  approve.disabled = approved;
+  renderPacketButtons();
   approve.textContent = approved ? "Approved" : "Approve packet";
   const link = $("#review-zip");
   if (approved) {
@@ -2389,22 +2390,43 @@ function renderPacket(r, zip) {
   }
 }
 
-async function approvePacket() {
+// Revise packet and Approve packet: both off while either's request for this job is out, even
+// if its review was closed and opened again meanwhile.
+function renderPacketButtons() {
   const r = state.review;
   if (!r) return;
+  const busy = state.packetBusy.has(r.id);
+  $("#packet-revise-submit").disabled = busy;
+  $("#review-approve").disabled = busy || Boolean(r.packet && r.packet.approved);
+}
+
+function setPacketBusy(id, busy) {
+  if (busy) state.packetBusy.add(id);
+  else state.packetBusy.delete(id);
+  renderPacketButtons();
+}
+
+async function approvePacket() {
+  const r = state.review;
+  if (!r || state.packetBusy.has(r.id)) return;
+  setPacketBusy(r.id, true);
   try {
     await api("/api/review/approve", { job_id: r.id });
-    await loadPacket(r);
+    const open = state.review;
+    if (!open || open.id !== r.id) return;
+    await loadPacket(open);
     renderReview();
   } catch (e) {
     showError(`Couldn't approve #${r.id}'s packet: ${e.message}`);
+  } finally {
+    setPacketBusy(r.id, false);
   }
 }
 
 async function revisePacket(event) {
   event.preventDefault();
   const r = state.review;
-  if (!r) return;
+  if (!r || state.packetBusy.has(r.id)) return;
   const error = $("#packet-revise-error");
   const notes = $("#packet-revise-notes").value.trim();
   if (!notes) {
@@ -2414,14 +2436,18 @@ async function revisePacket(event) {
   }
   error.hidden = true;
   showAiSetup("packet-ai-setup", "");
+  setPacketBusy(r.id, true);
   try {
     await api("/api/review/revise", { job_id: r.id, piece: $("#packet-revise-piece").value || "resume", notes });
-    if (state.review !== r) return; // what is typed now is for another job's packet
-    $("#packet-revise-notes").value = "";
+    if (!state.review || state.review.id !== r.id) return; // what is typed now is for another job's packet
+    const box = $("#packet-revise-notes");
+    if (state.review === r || box.value.trim() === notes) box.value = ""; // opened again: keep newer notes
     await reloadReview(); // the revision cleared the approval: approve again to download
   } catch (e) {
     if (state.review === r && aiSetupFailure("packet-ai-setup", e)) return;
     reviewFailed(r, "#packet-revise-error", `Couldn't revise: ${e.message}`);
+  } finally {
+    setPacketBusy(r.id, false);
   }
 }
 
