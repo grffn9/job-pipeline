@@ -13,6 +13,7 @@ ui use it; an explicit `--llm copilot,claude` still runs llm.Chain.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -465,14 +466,24 @@ class Router:
         return ""
 
     def _record(self, b: BackendSpec, used) -> None:
+        """Keep what a call cost. A ledger that can't be written loses only this record, never
+        the answer that was paid for."""
         usd = b.cost(used)
         if usd > 0:
-            self.ledger.spend(b.account, b.id, usd)
             with self._lock:
                 self.spent += usd
+            try:
+                self.ledger.spend(b.account, b.id, usd)
+            except OSError as e:
+                logging.getLogger(__name__).warning("couldn't record what %s spent: %s", b.id, e)
 
     def _rest(self, b: BackendSpec, error: LimitError, web: bool = False) -> None:
-        self.ledger.pause(self._pause_key(b, web), error.retry_after, str(error))
+        """Pause the account that hit a limit. A ledger that can't be written loses only the
+        pause: the task still moves to the next model."""
+        try:
+            self.ledger.pause(self._pause_key(b, web), error.retry_after, str(error))
+        except OSError as e:
+            logging.getLogger(__name__).warning("couldn't record %s's limit: %s", b.id, e)
 
     def _task(self, task: str | None, web: bool) -> Task:
         if task is None:
