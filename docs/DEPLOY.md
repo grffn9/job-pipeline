@@ -33,6 +33,11 @@ TUNNEL_TOKEN=<the tunnel token>
 
 Put every allowed email in both the Access policy and `ALLOWED_EMAILS`.
 
+The app fetches Access's signing keys again once they are an hour old. While that fetch fails, it
+tries once a minute and keeps using the keys it has for at most one more hour, then refuses every
+request until a fetch works. So a key Cloudflare withdraws during such an outage may be accepted
+for up to that extra hour; restart the app to drop the keys it holds at once.
+
 The AI steps (company suggestions, job titles, commute tiers, scans) use API keys. Put at least
 one of `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` in `.env`; those two can search the web, which
 company suggestions and commute tiers need (`GEMINI_API_KEY`'s free tier can't). With `OPENROUTER_API_KEY` as well, TypeSafe Jev
