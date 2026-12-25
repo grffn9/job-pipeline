@@ -228,6 +228,28 @@ def test_packet_generation_for_a_user_with_no_ai_is_the_setup_error(web, provide
     assert provider.bridge.sent("run") == []
 
 
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("/api/review/generate", {}),
+        ("/api/review/tailor", {"upload_id": "a" * 32}),
+        ("/api/review/revise", {"piece": "resume", "notes": "Shorter"}),
+        ("/api/review/questions", {"questions": ["Why now?"]}),
+        ("/api/review/approve", {}),
+    ],
+)
+def test_packet_writes_wait_while_a_run_is_queued_for_the_job(
+    web, provider, monkeypatch, path, extra
+):
+    job_id = web.jobs[A["email"]]
+    assert ask(web, A, "POST", "/api/review/generate", {"job_id": job_id})[0] == 200
+    asked = len(provider.runs)
+    monkeypatch.setattr(web.app.workspace_for(A).runs, "active_ids", lambda: {job_id})
+    status, _, body = ask(web, A, "POST", path, {"job_id": job_id, **extra})
+    assert status == 409 and "a run is working on" in body["error"]
+    assert len(provider.runs) == asked
+
+
 def test_apply_builds_on_user_as_own_key_and_never_the_hosts(web):
     status, _, _ = ask(web, A, "POST", "/api/apply", {"ids": [web.jobs[A["email"]]]})
     assert status == 202
