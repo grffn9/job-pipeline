@@ -77,7 +77,7 @@ The same steps work on Windows, macOS and Linux.
      terminal to sign in.
 
    `apply` and `apply --agent-fill` run an agent, so they need Claude Code (or, experimentally
-   for `apply`, Copilot, which runs without an OS sandbox) whatever keys are set. `uv run job-pipeline models` lists which models
+   for `apply`, Copilot, whose OS sandbox leaves the network open) whatever keys are set. `uv run job-pipeline models` lists which models
    can run here and why the others can't. With none at all, scan with `--llm none` (regex only).
 5. **PDF export,** for `apply`'s one-page check, which job-pipeline runs itself: LibreOffice
    (`soffice`) anywhere, or Microsoft Word on Windows or macOS
@@ -120,7 +120,8 @@ Job postings are text written by strangers, and this app gives them to language 
 - Scans run every model with no tools, so a posting can't make one act.
 - The packet agent works in one folder on a copy of your resume sources. It gets an allowlist of
   environment variables and no web tools, and on macOS and Linux its shell runs in an OS sandbox.
-- Copilot as the packet agent, and every agent on Windows, run without that sandbox.
+- Copilot as the packet agent gets a sandbox for files only, with the network open, and every agent
+  on Windows runs without one.
   [Applying](docs/APPLY.md) lists the limits and what they don't cover.
 - `apply --fill` stops before Submit, and so does the experimental browser agent.
 

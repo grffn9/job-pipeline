@@ -117,6 +117,34 @@ jobs:
         env:
           REQUIRE_GEMINI: "1" # fail, don't skip, if gemini isn't there
 
+  copilot-sandbox:
+    name: Copilot sandbox (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: uv sync --locked
+      # The version the image installs. No Copilot account: a stand-in agent tries the sandbox, and
+      # the real CLI is only asked its version in it.
+      - run: npm install -g "@github/copilot@$(sed -n 's/^ARG COPILOT_CLI_VERSION=//p' Dockerfile)"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      # Ubuntu refuses unprivileged user namespaces, which bubblewrap needs.
+      - if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: uv run pytest -rs tests/test_agent_sandbox.py
+        env:
+          JOB_PIPELINE_REQUIRE_SANDBOX: "1" # fail, don't skip, if it can't start
+          REQUIRE_COPILOT: "1" # nor if copilot isn't there
+
   plans-sandbox:
     name: Plans agent sandbox
     runs-on: ubuntu-latest

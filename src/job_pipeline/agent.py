@@ -19,7 +19,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import codex_agent, redact
+from . import agent_sandbox, codex_agent, redact
 from .llm import (
     API_KEY_VARS,
     OPENROUTER_ANTHROPIC_URL,
@@ -41,7 +41,7 @@ AGENT_BACKENDS = ("claude", "copilot", "codex", "gemini", "plans")
 # itself (pages.py). Nothing whose job is fetching (curl, wget, git, pip), no uvx and no bare
 # python. This narrows accidents, not a determined attacker: uv run installs packages and runs
 # any script. What backs it up is the allowlisted environment (child_env) and, on macOS and
-# Linux, the OS sandbox (sandbox_settings).
+# Linux, the OS sandbox (sandbox_settings, and copilot_sandbox for copilot).
 SHELL_ALLOW = (
     "uv run --no-project",
     "ls",
@@ -107,16 +107,21 @@ def _model(spec: AgentSpec) -> list[str]:
 
 
 def headless_argv(
-    spec: AgentSpec, packet: Path | None = None, private: Iterable[Path] = ()
+    spec: AgentSpec,
+    packet: Path | None = None,
+    private: Iterable[Path] = (),
+    home: Path | None = None,
 ) -> list[str]:
     """argv for an unattended run in `packet`; the prompt arrives on stdin.
 
     Claude: --restricted and --strict-mcp-config keep the user's settings, hooks and MCP
     servers out, and dontAsk denies anything off the allow list instead of waiting for an
     answer; its reply comes as JSON, with what the run cost (read_result). Where its shell is
-    sandboxed, it can't read the `private` paths except `packet` (sandbox_settings). Copilot
-    support is experimental: its flags are less proven than Claude's. Codex: what it may do is
-    in the config its run_folder writes (codex_agent).
+    sandboxed, it can't read the `private` paths except `packet` (sandbox_settings). Copilot has
+    no sandbox of its own, so there it runs whole inside one (copilot_sandbox), keeping its own
+    files in `home` when the run has one (own_home). Its support is
+    experimental: its flags are less proven than Claude's. Codex: what it may do is in the config
+    its run_folder writes (codex_agent).
     """
     check_own_key(spec)
     if spec.name == "plans":
@@ -127,7 +132,8 @@ def headless_argv(
         return codex_agent.argv(spec.model)
     exe = _exe(spec.name)
     if spec.name == "copilot":
-        return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
+        return [*copilot_sandbox(packet, private, home), exe, "-s", "--no-ask-user",
+                *_copilot_allow(), *_model(spec)]  # fmt: skip
     return [exe, "-p", "--output-format", "json", "--no-session-persistence", "--restricted",
             "--strict-mcp-config", "--permission-mode", "dontAsk",
             *_sandbox(spec, packet, private), *_claude_allow(), *_model(spec)]  # fmt: skip
@@ -230,7 +236,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     the account's own keys.
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
-    (agent_uv_cache), the one place outside the packet the sandbox lets it write."""
+    (agent_uv_cache), the one place outside the packet the sandbox lets it write. Copilot's
+    sandbox also lets it write copilot's own folder, so its package cache goes there."""
     env = os.environ if environ is None else environ
     own = own_keys(env)
     drop = set(API_KEY_VARS)
@@ -253,9 +260,12 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         and k.upper() not in drop
         and (own is None or v.strip() or k.upper() in keep_blank)
     }
-    if backend == "claude" and sandbox_mode(env) != "off":
-        out = {k: v for k, v in out.items() if k.upper() != "UV_CACHE_DIR"}
-        out["UV_CACHE_DIR"] = str(agent_uv_cache())
+    if backend in ("claude", "copilot") and sandbox_mode(env) != "off":
+        own_places = {"UV_CACHE_DIR": str(agent_uv_cache())}
+        if backend == "copilot":
+            out.pop("COPILOT_PKG_CACHE_HOME", None)  # it would win over the one set here
+            own_places["COPILOT_CACHE_HOME"] = str(copilot_home(env))
+        out = {k: v for k, v in out.items() if k.upper() not in own_places} | own_places
     if backend == "codex" and own is not None and own.get("OPENAI_API_KEY"):
         out[codex_agent.KEY_VAR] = own["OPENAI_API_KEY"]
     if backend == "gemini" and own is not None and own.get("GEMINI_API_KEY"):
@@ -264,12 +274,31 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
 
 
 @contextmanager
+def own_home(spec: AgentSpec) -> Iterator[Path | None]:
+    """A copilot folder for one run on a ui account's own Copilot plan, deleted after it; None for
+    any other run. Copilot keeps its sessions (the prompt and the files it read), settings and
+    hooks there, so accounts sharing the server's could read or steer one another's runs."""
+    if spec.name != "copilot" or own_keys() is None:
+        yield None
+        return
+    folder = codex_agent.fresh_folder(agent_uv_cache().parent / "agent-copilot")
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@contextmanager
 def run_env(
-    spec: AgentSpec, packet: Path, private: Iterable[Path] = ()
+    spec: AgentSpec, packet: Path, private: Iterable[Path] = (), home: Path | None = None
 ) -> Iterator[dict[str, str]]:
-    """The environment for one headless run in `packet`: child_env, and for Codex the run's own
-    folder, whose config confines it to the packet (codex_agent.run_folder)."""
+    """The environment for one headless run in `packet`: child_env, with copilot's folder at
+    `home` (own_home) if there is one, and for Codex the run's own folder, whose config confines
+    it to the packet (codex_agent.run_folder)."""
     env = child_env(backend=spec.name)
+    if home is not None:
+        own = {"COPILOT_HOME": str(home), "COPILOT_CACHE_HOME": str(home)}
+        env = {k: v for k, v in env.items() if k.upper() not in own} | own
     if spec.name != "codex":
         yield env
         return
@@ -290,8 +319,13 @@ SANDBOX_DENY_READ = ("~/.ssh", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.con
                      "~/.pypirc", "~/.npmrc")  # fmt: skip
 
 
+# The other agents' sign-ins and sessions, which copilot's sandbox hides too.
+OTHER_AGENTS = ("~/.claude", "~/.claude.json", "~/.codex", "~/.gemini")
+
+
 def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
-    """'on' or 'off': whether the headless claude agent's shell runs in the OS sandbox.
+    """'on' or 'off': whether the headless claude agent's shell, or the whole headless copilot,
+    runs in the OS sandbox.
 
     Claude Code's sandbox (Seatbelt on macOS, bubblewrap and socat on Linux) has no native
     Windows support, so there it is always 'off'. Elsewhere JOB_PIPELINE_AGENT_SANDBOX picks,
@@ -350,17 +384,19 @@ BWRAP_PROBE = ("--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unsha
 PROBE_WAIT = 20  # seconds
 
 
-def check_linux_sandbox() -> None:
-    """Raise LLMError unless Claude Code's Linux sandbox can start here.
+def check_linux_sandbox(tools: tuple[str, ...] = ("bwrap", "socat")) -> None:
+    """Raise LLMError unless Claude Code's Linux sandbox, or copilot's (which needs only bwrap
+    of the tools), can start here.
 
     Claude Code's own check (failIfUnavailable) only looks for bwrap and socat: where the
     kernel or a container's seccomp profile refuses the namespaces bubblewrap needs (Docker's
     default does), it starts anyway and every shell command the agent runs fails, partway
     through a build. Probing bubblewrap first stops the run before it begins, saying why."""
     off = f"or set {SANDBOX_VAR}=off to run the agent's shell without it"
-    bwrap, socat = shutil.which("bwrap"), shutil.which("socat")
-    if not (bwrap and socat):
-        raise LLMError(f"the agent sandbox needs bubblewrap and socat installed, {off}")
+    bwrap = shutil.which("bwrap")
+    if not bwrap or not all(shutil.which(tool) for tool in tools):
+        needs = "bubblewrap and socat" if "socat" in tools else "bubblewrap"
+        raise LLMError(f"the agent sandbox needs {needs} installed, {off}")
     try:
         done = subprocess.run(
             [bwrap, *BWRAP_PROBE], capture_output=True, text=True, timeout=PROBE_WAIT
@@ -383,6 +419,66 @@ def _sandbox(spec: AgentSpec, packet: Path | None, private: Iterable[Path]) -> l
         check_linux_sandbox()
     settings = sandbox_settings(packet, private)
     return ["--settings", json.dumps(settings, separators=(",", ":"))]
+
+
+def copilot_home(environ: Mapping[str, str] | None = None) -> Path:
+    """Copilot's own config and state folder, where it also keeps its sign-in without a keychain
+    or token variable: COPILOT_HOME, else ~/.copilot."""
+    env = os.environ if environ is None else environ
+    value = (env.get("COPILOT_HOME") or "").strip()
+    return Path(value).expanduser().absolute() if value else Path.home() / ".copilot"
+
+
+def check_seatbelt(argv: list[str]) -> None:
+    """ValueError or OSError unless sandbox-exec takes argv's profile here, tried on a command
+    that does nothing."""
+    try:
+        done = subprocess.run(
+            [*argv, "/usr/bin/true"], capture_output=True, text=True, timeout=PROBE_WAIT
+        )
+    except subprocess.SubprocessError as e:
+        raise ValueError(str(e)) from None
+    if done.returncode != 0:
+        raise ValueError((done.stderr or f"exit {done.returncode}").strip().rstrip("."))
+
+
+def copilot_sandbox(
+    packet: Path | None = None, private: Iterable[Path] = (), home: Path | None = None
+) -> list[str]:
+    """The command a headless copilot runs under (agent_sandbox), [] with the sandbox off: it
+    reads neither SANDBOX_DENY_READ, OTHER_AGENTS, other runs' folders nor the `private` paths
+    except `packet`, and writes only the packet, a temp folder, the agents' uv cache and its own
+    folder: `home` (own_home), when copilot_home is hidden too, else copilot_home. LLMError where
+    it can't start, so copilot never runs without it unasked."""
+    if sandbox_mode() == "off":
+        return []
+    cache = agent_uv_cache()
+    own = (cache, home or copilot_home())
+    hidden = [*map(Path, (*SANDBOX_DENY_READ, *OTHER_AGENTS)), cache.parent, *private]
+    if home is not None:
+        hidden.append(copilot_home())
+    try:
+        for folder in own:
+            folder.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
+        access = agent_sandbox.Access.of(packet, own, hidden)
+        if LINUX:
+            check_linux_sandbox(("bwrap",))
+            return agent_sandbox.bwrap_argv(_exe("bwrap"), access)
+        sandbox_exec = shutil.which("sandbox-exec")
+        if not sandbox_exec:
+            raise ValueError("there is no sandbox-exec, which macOS has")
+        argv = agent_sandbox.seatbelt_argv(sandbox_exec, access)
+        check_seatbelt(argv)
+        if access.packet is None:
+            return argv
+        temp = access.packet / ".work" / "tmp"  # goes with the build's other scratch files
+        temp.mkdir(parents=True, exist_ok=True)
+        return [*argv, "/usr/bin/env", f"TMPDIR={temp}"]
+    except (OSError, ValueError) as e:
+        raise LLMError(
+            f"copilot's sandbox can't start here: {e}. Fix that or set {SANDBOX_VAR}=off to run "
+            "copilot without it"
+        ) from None
 
 
 def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
