@@ -274,23 +274,23 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
 
 def _company_stability(
     company: str, backend, book: CultureBook | None = None, kind: str = ""
-) -> Callable[[], int]:
+) -> Callable[[], int | None]:
     """How secure a job at company looks when a posting doesn't say, from the survey's kind of
     company for it (prefs employer_types) and the AI. A public one (government, a nonprofit, a
     university) is stable, with nothing asked. Any other takes the AI's judgement
-    (llm.company_stability_answer, with the kind as a hint), or no signal without the AI. It is
-    asked the first time it is wanted and remembered, so a scan judges each company once. With
-    a book, a judgement it keeps that is still fresh is used instead of asking, and a new one
-    is kept there; a failed or unusable answer is never kept, and an "unknown" one never
-    counts as fresh, so the next scan asks again. The book is best-effort, as in
-    _company_culture."""
-    judged: list[int] = []
+    (llm.company_stability_answer, with the kind as a hint), or None without the AI or when it
+    gives no usable answer, which unlike NO_SIGNAL says nothing of the employer. It is asked the
+    first time it is wanted and remembered, so a scan judges each company once. With a book, a
+    judgement it keeps that is still fresh is used instead of asking, and a new one is kept there;
+    a failed or unusable answer is never kept, and an "unknown" one never counts as fresh, so the
+    next scan asks again. The book is best-effort, as in _company_culture."""
+    judged: list[int | None] = []
 
-    def ask() -> int:
+    def ask() -> int | None:
         if kind == "public":
             return stability.STABLE
         if backend is None:
-            return stability.NO_SIGNAL
+            return None
         if book is not None:
             try:
                 kept = book.stability_signal(company)
@@ -304,9 +304,9 @@ def _company_stability(
                 book.record_stability(company, signal)
             except (OSError, ValueError):  # not kept: asked again next scan
                 pass
-        return signal or 0
+        return signal
 
-    def judge() -> int:
+    def judge() -> int | None:
         if not judged:
             judged.append(ask())
         return judged[0]
@@ -320,11 +320,12 @@ def _fill(
     params: dict,
     backend,
     causes: str = "",
-    company_stability: Callable[[], int] | None = None,
+    company_stability: Callable[[], int | None] | None = None,
 ) -> None:
     """Details (the application form where the board has one), rule-based materials/deadline/
     clearance, pay, the benefits, growth and balance scores, the stability signal (from the
-    posting, else company_stability's judgement of the employer), LLM enrichment and, with
+    posting, else company_stability's judgement of the employer; stability_from says which), whether
+    the posting's full text was there to score (text_read), LLM enrichment and, with
     causes (prefs mission), the AI's mission score, in place."""
     own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
     with ThreadPoolExecutor(4) as pool:
@@ -337,17 +338,20 @@ def _fill(
         j.deadline = j.deadline or rule_deadline(j.description)
         j.clearance = match.clearance_status(j.description)
     for j in matches:
+        j.text_read = bool(j.description.strip()) and not j.summary_only
         if not j.pays:
             j.pays = comp.parse_pay(j.description)
         j.benefits = j.benefits or benefits.score(j.description)
         j.growth = j.growth or growth.score(j.description)
         j.balance = j.balance or balance.score(j.description)
         j.stability = j.stability or stability.score(j.title, j.description, j.company)
+        j.stability_from = stability.POSTING if stability.read(j.stability) else ""
     unsure = [j for j in matches if not stability.read(j.stability)]
     if company_stability is not None and unsure:  # the posting says nothing: ask of the company
         signal = company_stability()
-        for j in unsure:
-            j.stability = signal
+        if signal is not None:
+            for j in unsure:
+                j.stability, j.stability_from = signal, stability.EMPLOYER
     if backend is not None and own:
         llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
     if backend is not None and causes:
@@ -411,7 +415,7 @@ def _promote(
     backend,
     prefs: Prefs,
     res: Result,
-    company_stability: Callable[[], int] | None = None,
+    company_stability: Callable[[], int | None] | None = None,
 ) -> Job | None:
     """rep can't be the row, for the reason why: its link doesn't open its posting, or it needs
     an active clearance that only its details showed. Drop it, and make the next best member of

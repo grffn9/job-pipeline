@@ -119,7 +119,12 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
 the ones a row
-doesn't have yet; culture, mission and the employer's job security only with the AI on). After
+doesn't have yet; culture, mission and the employer's job security only with the AI on). When it
+reads a job's own posting in full, it also corrects a stored balance or stability score the
+posting no longer supports, clearing it if there is no signal now. A posting that says nothing of
+job security never clears what was judged of the employer, and a score saved before job-pipeline
+kept where it came from is cleared only once the employer is judged again. A score you corrected,
+or one on a job you have started on, stays. After
 you change `mission`, it also rates stored jobs again against the new causes: each rating
 remembers the causes it was judged against (spacing and case aside), so one against the same
 causes is kept. Jobs a scan no longer finds are rated again without one: the page does it in the

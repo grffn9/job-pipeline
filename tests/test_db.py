@@ -414,6 +414,7 @@ NEW_COLUMNS = V2_ONLY | {
     "mission_causes",
     "balance",
     "stability",
+    "stability_from",
     "entered",
 }
 
@@ -1633,6 +1634,95 @@ def test_hand_typed_stability_reads_as_its_sign(tmp_path, typed, read):
     conn.close()
     with JobDB(path) as db:
         assert db.list()[0]["stability"] == read
+
+
+# --- a rescan that read the posting's text corrects its balance and stability scores ---
+
+
+def rescanned(tmp_path, stored, again):
+    """The one row after a scan stored it and a rescan found it again."""
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", **stored)], "2026-11-14")
+        db.add([make("ML Engineer", **again)], "2026-11-15")
+        return db.list()[0]
+
+
+READ = {"text_read": True}
+
+
+@pytest.mark.parametrize("now", [0, 2])
+def test_a_rescan_that_read_the_text_corrects_the_balance(tmp_path, now):
+    assert rescanned(tmp_path, {"balance": -1}, {"balance": now, **READ})["balance"] == now
+
+
+def test_a_rescan_that_read_no_text_leaves_both_scores(tmp_path):
+    row = rescanned(tmp_path, {"balance": -1, "stability": -1, "stability_from": "posting"}, {})
+    assert (row["balance"], row["stability"]) == (-1, -1)
+
+
+def test_another_postings_text_leaves_the_rows_scores(tmp_path):
+    stored = {"balance": -1, "stability": -1, "stability_from": "posting"}
+    row = rescanned(tmp_path, stored, {"url": "https://example.com/other", **READ})
+    assert (row["balance"], row["stability"]) == (-1, -1)
+
+
+@pytest.mark.parametrize(
+    "stored_from, again, want",
+    [
+        # The posting's own signal goes once its text gives none, whatever the employer's says.
+        ("posting", {}, (0, "")),
+        ("posting", {"stability_from": "employer"}, (0, "")),
+        ("posting", {"stability": 1, "stability_from": "employer"}, (1, "employer")),
+        # The employer's stays when the posting says nothing, and yields to a new signal.
+        ("employer", {}, (-1, "employer")),
+        ("employer", {"stability_from": "employer"}, (-1, "employer")),
+        ("employer", {"stability": 1, "stability_from": "posting"}, (1, "posting")),
+        # Stored before its origin was kept, it may be the employer's: only an answer about the
+        # employer clears it.
+        ("", {}, (-1, "")),
+        ("", {"stability_from": "employer"}, (0, "")),
+        ("", {"stability": -1, "stability_from": "posting"}, (-1, "posting")),
+    ],
+)
+def test_a_rescan_corrects_stability_by_where_it_came_from(tmp_path, stored_from, again, want):
+    stored = {"stability": -1, "stability_from": stored_from}
+    row = rescanned(tmp_path, stored, {**again, **READ})
+    assert (row["stability"], row["stability_from"]) == want
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda db: db.update(1, balance="-1", stability="Temporary"),
+        lambda db: db.update(1, status="applied"),
+        lambda db: db.update(1, notes="Talked to a recruiter"),
+    ],
+)
+def test_a_rescan_never_clears_edited_scores_or_a_started_jobs(tmp_path, edit):
+    stored = {"balance": -2, "stability": 1, "stability_from": "posting"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", **stored)], "2026-11-14")
+        edit(db)
+        before = db.list()[0]
+        db.add([make("ML Engineer", **READ)], "2026-11-15")
+        assert db.list()[0] == before
+
+
+def test_a_v19_database_gains_the_stability_from_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", stability=-1)], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 19: before the origin was kept
+    conn.execute("ALTER TABLE jobs DROP COLUMN stability_from")
+    conn.execute("UPDATE schema_version SET version = 19")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["stability_from"] == ""  # read before the upgrade: unknown
+        db.add([make("ML Engineer", **READ)], "2026-11-15")
+        assert db.list()[0]["stability"] == -1
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "stability_from" in columns(path)
 
 
 # --- position: the order the person dragged the ui's rows into (JobDB.set_order) ---

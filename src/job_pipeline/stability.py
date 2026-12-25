@@ -17,6 +17,9 @@ import re
 STABLE = 1
 NO_SIGNAL = 0
 TEMPORARY = -1
+# Where a job's signal came from (Job.stability_from): its posting or its employer.
+POSTING = "posting"
+EMPLOYER = "employer"
 # The AI's judgement of an employer is reused this long before it is asked again.
 COMPANY_KEEP_DAYS = 30
 _LABELS = {STABLE: "Stable", TEMPORARY: "Temporary"}
