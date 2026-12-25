@@ -4357,3 +4357,222 @@ def test_unanswered_questions_from_another_job_do_not_show_after_the_reload():
     )
     assert "Why Acme?" not in shown["packetBuild"]["error"]
     assert shown["packetBuild"]["questions"] == []
+
+
+# --- answers that come late: one that began before a newer change or question isn't shown ---
+
+
+def release(path: str, n: int) -> dict:
+    return {"release": path, "n": n}
+
+
+def test_a_jobs_answer_from_before_a_removal_does_not_bring_the_row_back():
+    page = remove_views([job(12), job(14)], [job(14)])
+    both, left = jobs_view([job(12), job(14)]), jobs_view([job(14)])
+    page["/api/jobs"] = [both, both, left]
+    steps = [
+        release("/api/jobs", 1),
+        {"press": "refresh"},
+        {"click": "remove-job", "id": 12},
+        release("/api/jobs", 2),
+    ]
+    shown = run_page(page, held=["/api/jobs"], confirm=True, actions=steps)
+    assert shown["rows"] == [14]
+    assert requested(shown, "/api/jobs") == 3  # asked again, for what else the refresh would show
+    page["/api/jobs"] = [both, both, jobs_view([job(14), job(15)])]
+    steps.append(release("/api/jobs", 3))
+    shown = run_page(page, held=["/api/jobs"], confirm=True, actions=steps)
+    assert shown["rows"] == [14, 15]
+    assert requested(shown, "/api/jobs") == 3
+
+
+def test_an_older_jobs_answer_does_not_replace_a_newer_one():
+    page = views([])
+    page["/api/jobs"] = [jobs_view([job(1)]), jobs_view([job(1)]), jobs_view([job(1), job(2)])]
+    shown = run_page(
+        page,
+        held=["/api/jobs"],
+        actions=[
+            release("/api/jobs", 1),
+            {"press": "refresh"},
+            {"press": "refresh"},
+            release("/api/jobs", 3),
+            release("/api/jobs", 2),
+        ],
+    )
+    assert shown["rows"] == [1, 2]
+    assert requested(shown, "/api/jobs") == 3
+
+
+def test_a_change_answered_after_a_later_one_asks_for_the_jobs_again():
+    page = views([])
+    page["/api/jobs"] = [jobs_view([job(1), job(2), job(3)]), jobs_view([job(3)])]
+    # the server removed 1 before 2, but its answer to the first comes last and still lists 2
+    page["/api/jobs/remove"] = [{"jobs": [job(2), job(3)]}, {"jobs": [job(3)]}]
+    shown = run_page(
+        page,
+        held=["/api/jobs/remove"],
+        confirm=True,
+        actions=[
+            {"click": "remove-job", "id": 1},
+            {"click": "remove-job", "id": 2},
+            release("/api/jobs/remove", 2),
+            release("/api/jobs/remove", 1),
+        ],
+    )
+    assert shown["rows"] == [3]
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_a_jobs_answer_does_not_undo_a_move_still_being_saved():
+    page = views(four_jobs())
+    placed = [job(i, position=p) for i, p in ((1, 2), (2, 3), (3, 4), (4, 1))]
+    page["/api/jobs"] = [jobs_view(four_jobs()), jobs_view(four_jobs()), jobs_view(placed)]
+    steps = [
+        {"dragRow": 4, "onto": 1, "half": "top"},
+        {"press": "refresh"},  # answered before the move is saved
+    ]
+    shown = run_page(page, held=["/api/order"], actions=steps)
+    assert shown["rows"] == [4, 1, 2, 3]
+    shown = run_page(page, held=["/api/order"], actions=[*steps, release("/api/order", 1)])
+    assert shown["rows"] == [4, 1, 2, 3]
+    # the refresh began before the move was saved and is answered after
+    page["/api/jobs"] = [jobs_view(four_jobs()), jobs_view(four_jobs()), jobs_view(placed)]
+    shown = run_page(
+        page,
+        held=["/api/jobs"],
+        actions=[
+            release("/api/jobs", 1),
+            {"press": "refresh"},
+            steps[0],
+            release("/api/jobs", 2),
+            release("/api/jobs", 3),
+        ],
+    )
+    assert shown["rows"] == [4, 1, 2, 3]
+
+
+def test_a_companies_answer_from_before_a_change_does_not_undo_it():
+    before = {"companies": [firm("Acme")], "can_rescan": True}
+    after = {"companies": [firm("Acme", "unchecked")], "can_rescan": True}
+    page = company_views([firm("Acme")], select=after)
+    page["/api/companies"] = [before, before, after]
+    shown = run_page(
+        page,
+        held=["/api/companies"],
+        actions=[
+            release("/api/companies", 1),
+            {"press": "companies-refresh"},
+            {"company": "Acme", "do": "uncheck"},
+            release("/api/companies", 2),
+        ],
+    )
+    assert "1 company · 0 checked" in shown["text"]
+    assert requested(shown, "/api/companies") == 3
+
+
+def test_a_scan_that_ends_as_an_older_companies_answer_is_dropped_still_reloads_the_jobs():
+    busy = {"companies": [firm("Acme", "scanning")], "can_rescan": True}
+    done = {"companies": [firm("Acme")], "can_rescan": True}
+    page = company_views([firm("Acme")]) | {"/api/companies": [busy, busy, done]}
+    shown = run_page(
+        page,
+        held=["/api/companies"],
+        actions=[
+            release("/api/companies", 1),
+            {"press": "companies-refresh"},
+            {"press": "companies-refresh"},
+            release("/api/companies", 3),
+            release("/api/companies", 2),
+        ],
+    )
+    assert "Scanning…" not in shown["text"]
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_only_the_latest_review_asked_for_opens_and_the_typed_request_stays():
+    shown = run_page(
+        _two_reviews(),
+        held=["/api/review/12"],
+        actions=[
+            OPEN_REVIEW,
+            {"click": "review", "id": 13},
+            {"type": "review-request", "text": "Lead with robots"},
+            release("/api/review/12", 1),
+        ],
+    )
+    assert shown["review"]["title"].startswith("#13 ")
+    assert shown["review"]["request"] == "Lead with robots"
+
+
+def test_a_review_whose_packet_preview_comes_late_does_not_replace_the_latest():
+    preview = "/api/review/preview?job_id=12"
+    shown = run_page(
+        _two_reviews(),
+        held=[preview],
+        actions=[
+            OPEN_REVIEW,
+            {"click": "review", "id": 13},
+            {"type": "review-request", "text": "Lead with robots"},
+            release(preview, 1),
+        ],
+    )
+    assert shown["review"]["title"].startswith("#13 ")
+    assert shown["review"]["request"] == "Lead with robots"
+
+
+def test_a_late_failure_to_open_an_earlier_review_says_nothing_over_the_latest():
+    shown = run_page(
+        _two_reviews(),
+        held=["/api/review/12"],
+        statuses={"/api/review/12": {"status": 500, "body": {"error": "gone"}}},
+        actions=[OPEN_REVIEW, {"click": "review", "id": 13}, release("/api/review/12", 1)],
+    )
+    assert shown["review"]["title"].startswith("#13 ")
+    assert shown["banner"] == ""
+
+
+def test_an_older_reload_of_the_review_does_not_replace_a_newer_one():
+    page = review_views()
+    page["/api/review/generate"] = page["/api/review/questions"] = packet_preview(False)
+    page["/api/review/12"] = [REVIEW, REVIEW | {"title": "Old"}, REVIEW | {"title": "New"}]
+    shown = run_page(
+        page,
+        held=["/api/review/12"],
+        actions=[
+            OPEN_REVIEW,
+            release("/api/review/12", 1),
+            "generate-packet",
+            {"question": "Why?"},
+            "answer-questions",
+            release("/api/review/12", 3),
+            release("/api/review/12", 2),
+        ],
+    )
+    assert shown["review"]["title"].endswith("New")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_change_answered_after_another_review_opens_leaves_its_text_alone(failed):
+    path = "/api/review/revise"
+    for ask, box, key in (
+        ({"revise": "Shorter"}, "review-request", "request"),
+        ({"packetRevise": "Shorter"}, "packet-revise-notes", "notes"),
+    ):
+        shown = run_page(
+            _two_reviews(),
+            held=[path],
+            statuses={path: {"status": 500, "body": {"error": "busy"}}} if failed else {},
+            actions=[
+                OPEN_REVIEW,
+                ask,
+                {"click": "review", "id": 13},
+                {"type": box, "text": "Lead with robots"},
+                release(path, 1),
+            ],
+        )
+        assert shown["review"]["title"].startswith("#13 ")
+        assert shown["review"][key] == "Lead with robots"
+        assert shown["review"]["error"] == ""
+        # said on the page instead, naming the job it was for
+        assert ("#12" in shown["banner"] and "busy" in shown["banner"]) is failed
