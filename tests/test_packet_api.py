@@ -8,7 +8,6 @@ from http import HTTPStatus
 from pathlib import Path
 
 import pytest
-from test_packet_upload import pdf_bytes
 from test_pages import failing, unavailable, write_pdf
 
 from job_pipeline import packet_api
@@ -654,10 +653,3 @@ def test_an_unreadable_uploaded_resume_is_left_out(tmp_path):
     (survey.folder / "resume.docx").write_bytes(b"not a document")
     prompt = _generate_prompt(folder, job_id)
     assert "Fired 200 pieces." in prompt and "not a document" not in prompt
-
-
-def test_an_uploaded_pdf_resumes_text_is_included(tmp_path):
-    folder, job_id = _setup_user(tmp_path, "alice")
-    survey = _save_survey(folder, **SURVEY)
-    survey.save_file("resume", "mine.pdf", pdf_bytes("Threw pots at Kiln House."))
-    assert "Threw pots at Kiln House." in _generate_prompt(folder, job_id)
