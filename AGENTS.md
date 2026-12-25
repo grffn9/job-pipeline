@@ -245,7 +245,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
-  runs claude/copilot locked down to one folder (headless or interactive), `codex_agent.py` is
+  runs claude/copilot locked down to one folder (headless or interactive; `agent_sandbox.py`
+  is the OS sandbox a headless copilot runs in, which `tests/test_agent_sandbox.py` tries for real
+  on Linux and macOS in CI, and `agent.own_home` its folder on an account's own plan),
+  `codex_agent.py` is
   the Codex agent for an account on its own OpenAI key: its config confines every tool to the
   packet, it runs only where its OS sandbox does (`codex_agent.unavailable`, `accounts.no_agent`),
   and `tests/test_codex_sandbox.py` checks the real CLI against a fake OpenAI API (rerun it before

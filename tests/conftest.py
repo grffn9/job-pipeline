@@ -90,9 +90,10 @@ def isolated_root(tmp_path_factory, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_sandbox_probe(monkeypatch):
-    """Don't run bubblewrap before a faked agent run on Linux: tests fake the programs on PATH,
-    so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
+    """Don't run bubblewrap or sandbox-exec before a faked agent run: tests fake the programs on
+    PATH, so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
     monkeypatch.setattr(agent, "LINUX", False)
+    monkeypatch.setattr(agent, "check_seatbelt", lambda argv: None)
 
 
 @pytest.fixture

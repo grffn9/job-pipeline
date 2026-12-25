@@ -152,12 +152,12 @@ COPILOT_LOCKDOWN = [
 ]
 
 
-def test_headless_copilot_runs_silent_with_no_url_access(on_path):
+def test_headless_copilot_runs_silent_with_no_url_access(on_path, windows):
     argv = agent.headless_argv(agent.AgentSpec("copilot"))
     assert argv == ["/bin/copilot", "-s", "--no-ask-user", *COPILOT_LOCKDOWN]
 
 
-def test_headless_copilot_passes_the_model_last(on_path):
+def test_headless_copilot_passes_the_model_last(on_path, windows):
     argv = agent.headless_argv(agent.AgentSpec("copilot", "gpt-5"))
     assert argv == ["/bin/copilot", "-s", "--no-ask-user", *COPILOT_LOCKDOWN, "--model", "gpt-5"]
 
@@ -507,11 +507,10 @@ def test_there_is_no_sandbox_on_windows(on_path, windows):
     assert "UV_CACHE_DIR" not in agent.child_env({"PATH": "/bin"})
 
 
-def test_interactive_and_copilot_runs_are_not_sandboxed(on_path, posix):
-    """The person driving an interactive session approves what it runs; Copilot has no
-    sandbox setting (see docs/APPLY.md)."""
+def test_interactive_runs_are_not_sandboxed(on_path, posix):
+    """The person driving an interactive session approves what it runs (see docs/APPLY.md)."""
     assert "--settings" not in agent.interactive_argv(agent.AgentSpec("claude"), "Go.")
-    assert "--settings" not in agent.headless_argv(agent.AgentSpec("copilot"))
+    assert agent.interactive_argv(agent.AgentSpec("copilot"), "Go.")[0] == "/bin/copilot"
 
 
 def test_interactive_accepts_a_plain_line_up_to_the_limit(on_path):
