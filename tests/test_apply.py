@@ -463,6 +463,18 @@ def test_run_note_for_a_resume_without_an_upload_writes_it_from_the_experiences(
     assert STANDARD not in apply.run_note("letter", output="L.docx", standard_layout=True)
 
 
+@pytest.mark.parametrize("kind", ["resume", "letter", "questions", "answers"])
+def test_run_note_for_a_survey_packet_says_what_an_experiences_skills_are(kind):
+    given = {
+        "output": "out",
+        "questions": [Field("Why us?", "long", True)] if kind == "questions" else (),
+        "request": "Shorten it" if kind == "answers" else None,
+    }
+    note = apply.run_note(kind, style_only=True, **given)
+    assert "An experience in resume/setup-answers.json may also have `skills`" in note
+    assert "`skills`" not in apply.run_note(kind, **given)  # a resume folder has no such file
+
+
 def test_run_note_for_a_letter_names_letter_mode_and_the_resume_being_sent():
     note = apply.run_note("letter", output="Cover_Letter.docx", resume="Jane_Doe_Resume.docx")
     assert "letter mode" in note and "no application questions" in note
