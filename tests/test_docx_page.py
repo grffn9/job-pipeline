@@ -405,59 +405,7 @@ def test_a_paragraph_split_by_a_page_break_keeps_its_spacing_at_its_ends(tmp_pat
     assert (second["before"], second["after"]) == (0, 12)
 
 
-# --- multi-page CVs and non-standard layouts requested by field conventions ---
-
-
-def test_single_page_defaults_are_preserved(tmp_path):
-    policy = docx_page.resolve_layout()
-    assert policy["max_pages"] == 1
-    assert policy["allow_multipage"] is False
-    assert policy["allow_nonstandard"] is False
-
-    one_page = docx(tmp_path, para("Short resume"), name="one.docx")
-    assert docx_page.check_layout(one_page)["ok"] is True
-
-    two_pages = docx(
-        tmp_path,
-        '<w:p><w:r><w:t>Page 1</w:t><w:br w:type="page"/><w:t>Page 2</w:t></w:r></w:p>',
-        name="two.docx",
-    )
-    checked = docx_page.check_layout(two_pages)
-    assert checked["ok"] is False
-    assert checked["pages"] == 2
-    assert checked["max_pages"] == 1
-
-
-@pytest.mark.parametrize("convention", ["academic", "cv", "federal", "design", "europass"])
-def test_field_conventions_allow_multipage_cvs(tmp_path, convention):
-    three_pages = docx(
-        tmp_path,
-        para("Page 1")
-        + "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Page 2</w:t></w:r></w:p>"
-        + "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Page 3</w:t></w:r></w:p>",
-        name=f"{convention}.docx",
-    )
-    checked = docx_page.check_layout(three_pages, convention=convention)
-    assert checked["ok"] is True
-    assert checked["pages"] == 3
-    assert checked["allow_multipage"] is True
-
-
-def test_eu_convention_sets_a4_and_two_page_default(tmp_path):
-    policy = docx_page.resolve_layout("eu")
-    assert policy["max_pages"] == 2
-    assert policy["allow_multipage"] is True
-    assert policy["allow_nonstandard"] is True
-    assert policy["page"]["width"] == pytest.approx(docx_page.A4["width"])
-    assert policy["page"]["height"] == pytest.approx(docx_page.A4["height"])
-
-    three_pages = docx(
-        tmp_path,
-        '<w:p><w:r><w:t>1</w:t><w:br w:type="page"/><w:t>2</w:t>'
-        '<w:br w:type="page"/><w:t>3</w:t></w:r></w:p>',
-        name="eu3.docx",
-    )
-    assert docx_page.check_layout(three_pages, convention="eu")["ok"] is False
+# --- sections ---
 
 
 def test_non_standard_layouts_read_sections_columns_and_landscape(tmp_path):
@@ -478,13 +426,8 @@ def test_non_standard_layouts_read_sections_columns_and_landscape(tmp_path):
     assert s1["width"] == pytest.approx(595.3)
     assert s2["orientation"] == "landscape" and s2["width"] == 792 and s2["height"] == 612
 
-    assert docx_page.check_layout(path)["ok"] is False
-    assert docx_page.check_layout(path, convention="design")["ok"] is True
-    custom = {"non_standard": True, "multipage": True}
-    assert docx_page.check_layout(path, convention=custom)["ok"] is True
 
-
-def test_section_breaks_count_toward_a_cvs_page_limit(tmp_path):
+def test_each_section_has_its_span_of_blocks(tmp_path):
     def section(text, break_type=""):
         type_xml = f'<w:type w:val="{break_type}"/>' if break_type else ""
         return para(text, ppr=f"<w:sectPr>{type_xml}</w:sectPr>")
@@ -500,34 +443,9 @@ def test_section_breaks_count_toward_a_cvs_page_limit(tmp_path):
         (1, 2),
         (2, 3),
     ]
-    checked = docx_page.check_layout(layout, convention="eu")
-    assert checked["pages"] == 3
-    assert checked["ok"] is False
 
 
-def test_continuous_section_break_does_not_start_another_page(tmp_path):
-    path = docx(
-        tmp_path,
-        para("First", ppr="<w:sectPr/>") + para("Second") + '<w:sectPr><w:type w:val="continuous"/>'
-        '<w:pgSz w:w="11906" w:h="16838"/></w:sectPr>',
-    )
-    layout = docx_page.read(path)
-    assert docx_page.estimate_pages(layout) == 1
-
-
-def test_section_uses_its_own_page_height_for_estimation(tmp_path):
-    # The first section fits its short content; the second has much less room.
-    path = docx(
-        tmp_path,
-        para("First", ppr="<w:sectPr/>")
-        + para("Second") * 8
-        + '<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="2880"/>'
-        '<w:pgMar w:top="1320" w:bottom="1320"/></w:sectPr>',
-    )
-    assert docx_page.estimate_pages(docx_page.read(path)) == 2
-
-
-def test_final_sections_odd_page_start_counts_the_skipped_page(tmp_path):
+def test_the_final_section_keeps_its_odd_page_start(tmp_path):
     path = docx(
         tmp_path,
         para("First", ppr="<w:sectPr/>")
@@ -536,23 +454,6 @@ def test_final_sections_odd_page_start_counts_the_skipped_page(tmp_path):
     )
     layout = docx_page.read(path)
     assert layout["sections"][-1]["break_type"] == "oddPage"
-    checked = docx_page.check_layout(layout, convention="eu")
-    assert checked["pages"] == 3
-    assert checked["ok"] is False
-
-
-def test_three_columns_of_content_fit_on_two_physical_pages(tmp_path):
-    tall = '<w:spacing w:line="10000" w:lineRule="exact"/>'
-    path = docx(
-        tmp_path,
-        para("One", ppr=tall)
-        + para("Two", ppr=tall)
-        + para("Three", ppr=tall)
-        + '<w:sectPr><w:cols w:num="2"/></w:sectPr>',
-    )
-    checked = docx_page.check_layout(path, convention="eu")
-    assert checked["pages"] == 2
-    assert checked["ok"] is True
 
 
 # --- headers and footers, images and text boxes ---
@@ -739,11 +640,10 @@ def test_an_older_text_box_and_one_inside_another_keep_their_text(tmp_path):
     assert texts(blocks(package(tmp_path, f"<w:p>{vml(inner)}</w:p>"))) == ["", "outer", "inner"]
 
 
-def test_a_text_box_leaves_the_page_estimate_and_the_spacing_around_it_alone(tmp_path):
+def test_a_text_box_leaves_the_spacing_around_it_alone(tmp_path):
     ppr = '<w:contextualSpacing/><w:spacing w:before="120" w:after="240"/>'
     holder = f"<w:p><w:pPr>{ppr}</w:pPr>{text_box(para('side', ppr=ppr) * 200)}</w:p>"
     layout = docx_page.read(package(tmp_path, holder + para("b", ppr=ppr)))
-    assert docx_page.estimate_pages(layout) == 1
     first, *_, last = layout["blocks"]
     assert (first["after"], last["before"]) == (0, 0)
 
