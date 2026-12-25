@@ -46,15 +46,21 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _safe_text(value: object, *, multiline: bool = False) -> str:
-    """Convert value to plain text safe for UI rendering (no control chars or server paths)."""
+def _plain_text(value: object, *, multiline: bool = False) -> str:
+    """Convert value to plain text without control chars. Paths in it stay: use it only for what
+    the person approves as written, and _safe_text for anything else."""
     if value is None:
         return ""
     text = str(value)
     text = _CONTROL_CHARS.sub("", text)
     if not multiline:
         text = " ".join(text.splitlines()).strip()
-    return redact.paths(text)
+    return text
+
+
+def _safe_text(value: object, *, multiline: bool = False) -> str:
+    """Convert value to plain text safe for UI rendering (no control chars or server paths)."""
+    return redact.paths(_plain_text(value, multiline=multiline))
 
 
 def _safe_url(value: object) -> str:
@@ -256,15 +262,16 @@ def answer_sections(lines: Iterable[str]) -> list[dict]:
 
 
 def parse_answers(text: str) -> list[dict]:
-    """Parse answers.md into structured plain-text items, safe to show. Never write them back:
-    the text is cleaned (see answer_sections for it as written)."""
+    """Parse answers.md into structured plain-text items to show, with their paths as
+    written. Never write them back: control characters are gone (see answer_sections for the
+    exact text)."""
     return [
         {
             "number": section["number"],
-            "question": _safe_text(section["question"]),
-            "help_text": _safe_text(section["help_text"]),
-            "answer": _safe_text(section["answer"], multiline=True).strip(),
-            "length": _safe_text(section["length"]),
+            "question": _plain_text(section["question"]),
+            "help_text": _plain_text(section["help_text"]),
+            "answer": _plain_text(section["answer"], multiline=True).strip(),
+            "length": _plain_text(section["length"]),
         }
         for section in answer_sections(_NEWLINE.split(text))
     ]
@@ -551,7 +558,7 @@ class Previews:
             )
 
         if answers is not None:
-            raw_answers = _safe_text(
+            raw_answers = _plain_text(
                 answers.read_text(encoding="utf-8", errors="replace"), multiline=True
             )
             answers_preview = {
