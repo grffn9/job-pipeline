@@ -36,6 +36,7 @@
     labelId: "survey-q", // the id of the heading that names the shown question
     screen: null, // the shown question's {body, value(), valid(), save()?, refused()?}
     busy: false,
+    pickTimer: null, // submits the shown question a moment after its one choice is picked
     pull: null,
     pullBox: null,
     pullTimer: null,
@@ -396,7 +397,9 @@
               b.setAttribute("aria-checked", String(b.dataset.value === chosen));
             }
             refreshNext();
-            setTimeout(submitStep, 180); // one pick answers it: on to the next screen
+            // One pick answers it: on to the next screen. A second pick starts the wait again.
+            clearTimeout(survey.pickTimer);
+            survey.pickTimer = setTimeout(submitStep, 180);
           },
         }),
       ),
@@ -2077,6 +2080,7 @@
     $("#setup-count").textContent = survey.complete || !total ? "" : `${done}/${total}`;
     const progress = $("#survey-progress");
     if (progress) progress.hidden = atProfile; // no question count on the profile page
+    clearTimeout(survey.pickTimer); // a pick only ever submits the screen it was made on
     clearTimeout(survey.commuteTimer); // a running pull's poll carries on: it feeds the Jobs tab
     survey.pullBox = null;
     survey.commuteBox = null;
@@ -2116,6 +2120,7 @@
   }
 
   async function submitStep() {
+    clearTimeout(survey.pickTimer); // this sends the pick itself
     const step = currentStep();
     if (!step || !survey.screen || survey.busy || !survey.screen.valid()) return;
     if (survey.screen.refused && survey.screen.refused()) return;
@@ -2146,6 +2151,7 @@
   }
 
   async function skipStep() {
+    clearTimeout(survey.pickTimer);
     const step = currentStep();
     if (!step || survey.busy) return;
     survey.busy = true;

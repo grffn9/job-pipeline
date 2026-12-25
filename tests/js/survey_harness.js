@@ -9,7 +9,8 @@
 // that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, and "set:<id>=<value>" types value into the input with that id.
 // With fake_timers, a timer with a delay waits for a "wait" action,
-// which runs every timer pending then (one poll round); without, timers are real. The output's
+// which runs every timer pending then (one poll round), or a "timer" action, which runs only the
+// oldest one, as two set a moment apart fire; without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
 // each labelled button, `links` each link's text, href and download name, `sliders` each
 // slider, `numbers` each number input, `inputs` each text/url input's value by id, `summary`,
@@ -70,6 +71,14 @@ class Node {
       return null;
     };
     return [this, ...(up(root, []) || []).reverse()].find((n) => n.tag === tag) || null;
+  }
+  // Only the "[attr=value]" selectors the script uses.
+  querySelectorAll(sel) {
+    const [, attr, value] = sel.match(/^\[([\w-]+)=([\w-]+)\]$/);
+    return [...this.walk()].filter((n) => n !== this && n.attrs[attr] === value);
+  }
+  get dataset() {
+    return { value: this.attrs["data-value"] };
   }
   *walk() {
     yield this;
@@ -171,6 +180,10 @@ async function main() {
       const due = [...pending.values()];
       pending.clear();
       for (const fn of due) fn();
+    } else if (action === "timer") {
+      const [id, fn] = [...pending][0] || [];
+      pending.delete(id);
+      if (fn) fn();
     } else if (action === "submit") {
       const form = [...root.walk()].find((n) => n.tag === "form");
       for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });

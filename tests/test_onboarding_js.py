@@ -23,7 +23,8 @@ def run_survey(
     views: dict, actions: list[str], fake_timers: bool = False, connected: bool = False
 ) -> dict:
     """Show the survey with each API path answering views[path] (views["*"] otherwise). With
-    fake_timers each "wait" action runs one round of the page's pending timers; with
+    fake_timers each "wait" action runs one round of the page's pending timers, and each
+    "timer" action only the oldest; with
     connected the page's nodes know they are on the page (isConnected)."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
@@ -1228,6 +1229,62 @@ def test_a_computer_scientist_sees_neither_and_a_saved_value_stays_editable():
 def test_the_survey_can_be_finished_with_no_work_history():
     shown = experiences(["submit"])
     assert sent_answer(shown) == {"step": "experiences", "value": []}
+
+
+ENTRY, MID = "click:Entry level (0-2 years)", "click:Mid level (2-5 years)"
+LEVELS = {
+    o["label"]: o["value"]
+    for s in onboarding.STEPS
+    if s["id"] == "experience"
+    for o in s["options"]
+}
+
+
+def pick_experience(*actions: str, **views: dict) -> dict:
+    """The experience question, whose pick submits itself after a moment, under fake timers."""
+    before = {i: ["x"] for i in IDS[: IDS.index("experience")]}
+    page = {"*": survey_view(before, at="experience")} | views
+    return run_survey(page, list(actions), fake_timers=True)
+
+
+def experience_saved(label: str) -> dict:
+    return {
+        "path": "/api/onboarding/answer",
+        "body": {"step": "experience", "value": LEVELS[label.removeprefix("click:")]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("actions", "saved"),
+    [
+        ([ENTRY, "timer"], ENTRY),
+        ([ENTRY, ENTRY, "timer", "timer"], ENTRY),  # a double-click
+        ([ENTRY, MID, "timer", "timer"], MID),  # the last choice counts
+        ([ENTRY, "submit", "timer"], ENTRY),  # Next before the pick submits itself
+    ],
+)
+def test_picking_an_experience_level_saves_that_question_only(actions, saved):
+    shown = pick_experience(*actions)
+    assert shown["posted"] == [experience_saved(saved)]
+    assert shown["question"] == question("authorization")  # shown, and left for the person
+
+
+def test_back_right_after_a_pick_submits_nothing():
+    shown = pick_experience(ENTRY, "click:Back", "timer")
+    assert shown["posted"] == []
+    assert shown["question"] == question("workplace")
+
+
+def test_a_failed_save_is_not_sent_again_by_the_pick_before_it():
+    refused = {"POST /api/onboarding/answer": {"fails": "try later"}}
+    shown = pick_experience(ENTRY, "submit", "timer", **refused)
+    assert shown["posted"] == [experience_saved(ENTRY)]
+    assert "try later" in shown["error"]
+
+
+def test_cancel_right_after_a_pick_on_the_profile_saves_nothing():
+    shown = run_survey(DONE, ["click:Edit Experience", MID, "click:Cancel", "timer"], True)
+    assert shown["posted"] == []
 
 
 def _screen(step_id: str, fields: list[str], saved=None, actions=()) -> dict:
