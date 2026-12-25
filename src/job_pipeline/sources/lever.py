@@ -56,7 +56,9 @@ def read_one(
     asked its form from the apply page. (None, None) when the board no longer has it."""
     try:
         data = get_json(f"{_api(params)}/{job.job_id.rsplit(':', 1)[-1]}", {"mode": "json"})
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return None, None
     if not isinstance(data, dict) or not data.get("id"):
         return None, None

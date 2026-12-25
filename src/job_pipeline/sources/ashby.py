@@ -187,10 +187,13 @@ def _posting(data: object, params: dict) -> Job | object | None:
 
 
 def _listed(job: Job, params: dict) -> Job | None:
-    """job as the board's listing has it: the whole board, so only when the query fails."""
+    """job as the board's listing has it: the whole board, so only when the query fails.
+    None when the board no longer has it; raises FetchError when it can't be asked."""
     try:
         return next((j for j in fetch(params, []) if j.job_id == job.job_id), None)
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return None
 
 
@@ -200,18 +203,24 @@ def read_one(
     """The posting and, when asked, its form from one ApiJobPosting query, so apply never
     downloads the board's listing (14 MB on openai's). (None, None) when the board no longer
     has it. A reply in any other shape (the API is undocumented) falls back to what apply
-    read before: the listing for the posting and form() for its form."""
+    read before: the listing for the posting and form() for its form. The listing leaves out
+    unlisted postings, so one missing there after a query that failed isn't known to be gone:
+    that raises the query's FetchError."""
     query = _query(_TEXT, _FORM) if with_form else _query(_TEXT)
+    failed = None
     try:
         data = _ask(job, params, query)
-    except FetchError:
-        data = None
+    except FetchError as e:
+        data, failed = None, e
     found = _posting(data, params)
     if found is _GONE:
         return None, None
     if isinstance(found, Job):
         return found, (_fields(data) if with_form else None)
-    return _listed(job, params), (form(job, params) if with_form else None)
+    listed = _listed(job, params)
+    if listed is None and failed is not None and not failed.gone:
+        raise failed
+    return listed, (form(job, params) if with_form else None)
 
 
 def details(job: Job, params: dict) -> None:

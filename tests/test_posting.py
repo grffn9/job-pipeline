@@ -388,10 +388,22 @@ def test_still_listed_finds_the_posting_in_the_boards_listing_once_per_batch(mon
     assert [c[0] for c in board.calls] == ["fetch"]  # the board was downloaded once
 
 
-@pytest.mark.parametrize("reply", [RuntimeError("boom"), (None, None)])
-def test_a_board_that_fails_or_lost_the_posting_cannot_vouch_for_it(monkeypatch, reply):
-    use(monkeypatch, Board(one=reply))
-    assert not posting.still_listed(stored(), ENTRY)
+@pytest.mark.parametrize(
+    ("board", "says"),
+    [
+        (Board(one=(None, None)), False),  # it no longer has the posting
+        (Board(one=RuntimeError("boom")), None),
+        (Board(text=RuntimeError("boom")), None),
+        (Board(describe=False, jobs=RuntimeError("boom")), None),
+    ],
+)
+def test_still_listed_tells_a_lost_posting_from_a_board_that_couldnt_be_asked(
+    monkeypatch, board, says
+):
+    use(monkeypatch, board)
+    listings = posting.Listings()
+    assert posting.still_listed(stored(), ENTRY, listings) is says
+    assert posting.still_listed(stored(), ENTRY, listings) is says  # the same from a kept listing
 
 
 def test_a_job_with_no_board_is_not_listed(monkeypatch):
