@@ -46,6 +46,9 @@
         <!-- On a server with accounts of its own (app.js wireSignIn): its Account page, and
              Sign out ends the session there instead of Cloudflare Access's. -->
         <a role="menuitem" id="menu-account" href="/account" hidden>Account</a>
+        <!-- The portal's bug report form, in a new tab. app.js wireMenu gives it its address, so the
+             page itself links to nothing outside this server. -->
+        <a role="menuitem" id="menu-report-bug" target="_blank" rel="noopener" hidden>Report a bug</a>
         <a role="menuitem" id="menu-sign-out" href="/cdn-cgi/access/logout">Sign out</a>
       </div>
     </div>
