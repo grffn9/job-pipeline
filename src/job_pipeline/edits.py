@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from . import balance, benefits, culture, growth, stability
+from .addresses import is_public_url
 from .comp import parse_pay
 from .llm import MATERIALS
 from .models import CATEGORIES, STATUSES
@@ -175,6 +176,8 @@ def _link(key: str, f: Field, value: str) -> str:
 
     if value and not is_web_link(value):
         raise EditError(f"Not a web link for {key}: start it with https://")
+    if value and not is_public_url(value):
+        raise EditError(f"The link for {key} must be to a public site")
     return value
 
 

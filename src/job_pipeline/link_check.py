@@ -29,7 +29,7 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
 from . import posting
-from .boards import is_public_url
+from .addresses import is_public_url
 from .db import started
 from .http import FetchError, Page, get_page, html_to_text
 from .models import Job
