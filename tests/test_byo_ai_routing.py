@@ -120,6 +120,8 @@ def web(provider, host_ai_env, monkeypatch):
         discovery, "default_adapters", lambda: [discovery.FixtureAdapter("indeed", [hit])]
     )
     monkeypatch.setattr(discovery.http, "get_text", lambda url, *a, **kw: "")
+    # Nor does interview prep read the jobs' made-up postings again.
+    monkeypatch.setattr(ui.posting, "read", lambda row, entry, **kw: ui.posting.Posting())
     connect_a()
     assert cli.main(["ui", "--no-browser"]) == 0
     app = seen[0].app

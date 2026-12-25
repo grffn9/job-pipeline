@@ -1962,6 +1962,13 @@ class Workspace:
         }
         return self.book.with_boards(base) if self.book is not None else base
 
+    def read_posting(self, row: dict) -> str:
+        """A stored job's posting text read again from its board, else its own page; "" when
+        neither gives enough to be the posting rather than a stub or an error page."""
+        entry = posting.lookup(self.effective_sources(), row.get("company") or "")
+        text = posting.read(row, entry, form=False).text.strip()
+        return text if len(text) >= apply.MIN_POSTING else ""
+
     def prerender(self, ids: list[int]) -> None:
         """Render the PDF of each .docx in these jobs' packets now, so the review's first open
         shows the pages straight away. A document that can't be rendered is only logged: the
@@ -2848,7 +2855,10 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         folder = ws.account_folder()
         if path in INTERVIEW_PREP_POSTS:
-            status, body = handler(folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key)
+            status, body = handler(
+                folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
+                read_posting=ws.read_posting,
+            )  # fmt: skip
         else:
             status, body = handler(folder, payload)
         self._json(body, status)
