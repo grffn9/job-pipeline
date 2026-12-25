@@ -184,7 +184,7 @@ the old row as it was. `job-pipeline check-links` checks each saved job's link a
 (`--company` for some of them, `--account` for a ui account's): its board is asked first whether
 it still lists the posting, then the link itself is opened, a few seconds apart on the same site
 (Workday blocks quick runs of requests). It lists the dead ones (`x`) with the reason, and those
-whose page couldn't be read (`?`, which may still be fine), and removes nothing: `remove` the
+whose page couldn't be read or whose board didn't answer (`?`, which may still be fine), and removes nothing: `remove` the
 ones you choose. Jobs you have started on are left out.
 
 ## Moving from the Excel log

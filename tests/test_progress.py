@@ -268,9 +268,23 @@ def test_the_questions_asked_are_kept_to_a_readable_number_and_length(tmp_path):
     assert len(asked[0]) == progress.MAX_QUESTION
 
 
+class RetryClock:
+    """Stands in for the time module in file_retry: only its own sleeps pass time, so how many
+    tries fit in file_retry.WAIT doesn't depend on how loaded this PC is, and none is waited out."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
 def failing_replace(monkeypatch, times: int):
     """os.replace refused times times first, as Windows refuses to replace a file the page is
-    reading at that moment."""
+    reading at that moment. The retries run on a RetryClock."""
     real = progress.os.replace
     left = [times]
 
@@ -281,8 +295,7 @@ def failing_replace(monkeypatch, times: int):
         return real(src, dst)
 
     monkeypatch.setattr(progress.os, "replace", replace)
-    monkeypatch.setattr(file_retry, "WAIT", 0.05)
-    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(file_retry, "time", RetryClock())
 
 
 def test_a_status_file_being_read_is_written_once_it_is_free(tmp_path, monkeypatch):

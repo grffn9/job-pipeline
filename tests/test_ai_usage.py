@@ -74,6 +74,25 @@ def test_runs_since_leaves_out_older_runs_and_other_entries(ledger):
     assert [r.jobs for r in book.runs(since=at("2026-11-26 00:00"))] == [[2]]
 
 
+@pytest.mark.parametrize("seconds", [0, 0.0, -5])
+def test_a_limit_that_has_already_reset_pauses_nothing(ledger, seconds):
+    book, clock = ledger
+    assert book.pause("a", seconds, "limit") == clock()
+    assert book.paused("a") is None
+
+
+def test_a_limit_that_has_already_reset_keeps_a_pause_still_running(ledger):
+    book, clock = ledger
+    until = book.pause("a", 600, "limit")
+    book.pause("a", 0, "limit")
+    assert book.paused("a")["until"] == until
+
+
+def test_a_limit_with_no_reset_time_pauses_for_the_default(ledger):
+    book, clock = ledger
+    assert book.pause("a", None, "limit") == clock() + ai_usage.DEFAULT_PAUSE
+
+
 def test_counts_tally_apply_runs_packets_revisions_scans_and_failures(ledger):
     book, clock = ledger
     record(book, clock, "2026-11-27 09:00", "a@example.com", "apply", jobs=[1, 2, 3])

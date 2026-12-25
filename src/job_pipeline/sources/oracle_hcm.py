@@ -89,7 +89,9 @@ def describe(job: Job, params: dict) -> str:
     )
     try:
         items = get_json(url).get("items") or [{}]
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     it = items[0]
     return "\n".join(
@@ -104,7 +106,11 @@ def describe(job: Job, params: dict) -> str:
 
 def details(job: Job, params: dict) -> None:
     """The list's short description hides pay and clearance text; use the full one."""
-    if full := describe(job, params).strip():
+    try:
+        full = describe(job, params).strip()
+    except FetchError:
+        return
+    if full:
         job.description = full
 
 

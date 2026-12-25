@@ -96,7 +96,8 @@ too.
 since a posting can close after the scan that found it. It runs in the background, a few seconds
 apart on each site, and lists the links that are dead, each with the reason (it leads nowhere,
 opens another page, or the posting has closed), apart from the ones it couldn't check (the page
-couldn't be read, so the job may still be open: open the link to see). Nothing goes unless you
+couldn't be read or the company's job board didn't answer, so the job may still be open: open the
+link to see). Nothing goes unless you
 press a job's **Remove**, which works like the table's, Undo included. Jobs you have started on
 are never checked or listed.
 

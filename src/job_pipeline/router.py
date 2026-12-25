@@ -659,12 +659,6 @@ class Router:
                 continue
             with self._lock:
                 self.calls[b.id] = self.calls.get(b.id, 0) + 1
-            mb_ledger = (
-                self.ledger.path.with_name("model-backends-usage.db")
-                if self.ledger.path is not None
-                else None
-            )
-            token = ai_adapters.LEDGER_PATH.set(mb_ledger)
             user_token = ai_adapters.RUN_USER.set(self.user)
             try:
                 recalled = t.web and not b.web
@@ -687,7 +681,6 @@ class Router:
                         break
             finally:
                 ai_adapters.RUN_USER.reset(user_token)
-                ai_adapters.LEDGER_PATH.reset(token)
         raise LLMError(f"every AI model failed at {t.name}: " + " | ".join(errors))
 
     def usage(self) -> str:
