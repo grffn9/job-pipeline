@@ -1597,8 +1597,11 @@ class Onboarding:
                     continue
                 shutil.copyfile(path, dest / stored)
                 files.append({"name": f.get("name") or stored, "file": stored})
-            out.append({"title": item.get("title", ""), "description": item.get("description", ""),
-                        "links": item.get("links") or [], "files": files})  # fmt: skip
+            entry = {"title": item.get("title", ""), "description": item.get("description", ""),
+                     "links": item.get("links") or [], "files": files}  # fmt: skip
+            if item.get("skills"):
+                entry["skills"] = item["skills"]
+            out.append(entry)
         return out
 
     def copy_sources(self, dest: Path) -> dict[str, str | None]:
@@ -1609,7 +1612,8 @@ class Onboarding:
         their attachment-<hex>.<ext> names, and the answers the prompts can use as
         setup-answers.json (with no resume upload, the personal and education answers too; its
         "experiences" each {"title", "description", "links", "files":
-        [{"name", "file"}]}, file named relative to dest). The names written: {"resume",
+        [{"name", "file"}]}, file named relative to dest, and "skills" when it lists any, which
+        apply.run_note explains to the agent). The names written: {"resume",
         "letter"}. OnboardingError, nothing written, with neither a resume upload nor saved
         experiences to write a resume from."""
         with self._lock:
