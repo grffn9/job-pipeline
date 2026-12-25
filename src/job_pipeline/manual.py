@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import balance, benefits, comp, growth, llm, match, posting, stability
+from .addresses import is_public_url
 from .apply import MIN_POSTING, is_web_link
 from .companies import is_job_board
 from .db import parse_date
@@ -35,7 +36,8 @@ def clean_link(
 ) -> str:
     """The link without surrounding space, "" for none. Only web addresses on a company's
     own career site or ATS board are accepted: direct aggregator URLs (LinkedIn, Indeed,
-    Glassdoor, ZipRecruiter, ...) are rejected with EntryError unless resolved."""
+    Glassdoor, ZipRecruiter, ...) are rejected with EntryError unless resolved, and so is a link
+    to anything but a public site."""
     link = (text or "").strip()
     if not link:
         return ""
@@ -49,12 +51,15 @@ def clean_link(
                 and is_web_link(resolved)
                 and not is_job_board(resolved)
                 and not posting.is_non_career_url(resolved)
+                and is_public_url(resolved)
             ):
                 return resolved
         raise EntryError(
             f"Direct aggregator URL is not allowed ({link!r}): provide the company's own "
             "career site or ATS board link instead"
         )
+    if not is_public_url(link):
+        raise EntryError(f"Not a link to a public site: {link!r}")
     return link
 
 

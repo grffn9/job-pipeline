@@ -397,7 +397,9 @@ _GUARD = """on => {
 # events catch any other form a page posts. A page that sends from a script of its own, with no
 # form submitted, looks no different from one saving or uploading, so there it is the press on a
 # button that is stopped, when its name is plainly a final submit (FINAL). Every event of the
-# press is, as a page may act on any of them; docs/APPLY.md lists the names.
+# press is, as a page may act on any of them; docs/APPLY.md lists the names. document.open(), and a
+# write to a page that has loaded, take every listener off the document's window but keep the
+# window, so they put these back; the rest of the block outlives them.
 _BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
 _NO_SUBMIT = r"""(_, on) => {
   const key = Symbol.for('jobPipelineNoSubmit');
@@ -453,18 +455,38 @@ _NO_SUBMIT = r"""(_, on) => {
     root.addEventListener('submit', stop, true);
     for (const type of PRESSES) root.addEventListener(type, press, true);
   };
-  watch(window);
+  // a shadow root written in the page's HTML, before anything in it can be pressed
+  const shadows = e => {
+    for (const n of e.composedPath()) if (n instanceof ShadowRoot) watch(n);
+  };
+  state.listen = () => {  // adds nothing that is still there, so a try is told of once
+    watch(window);
+    for (const type of ['click', 'keydown']) window.addEventListener(type, shadows, true);
+  };
+  state.listen();
+  // the document may be a frame's, whose window has a block of its own
+  const relisten = doc => { try { doc.defaultView[key].listen(); } catch {} };
+  const { open, write } = Document.prototype;
+  Document.prototype.open = function (...args) {
+    const opened = open.apply(this, args);
+    relisten(this);
+    return opened;
+  };
+  for (const name of ['write', 'writeln']) {
+    const native = Document.prototype[name];
+    Document.prototype[name] = function (...args) {
+      // writing nothing opens a loaded document, so the block is back before the page's scripts run
+      write.call(this);
+      relisten(this);
+      return native.apply(this, args);
+    };
+  }
   const attach = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (...args) {
     const root = attach.apply(this, args);
     watch(root);
     return root;
   };
-  // a shadow root written in the page's HTML, before anything in it can be pressed
-  for (const type of ['click', 'keydown'])
-    window.addEventListener(type, e => {
-      for (const n of e.composedPath()) if (n instanceof ShadowRoot) watch(n);
-    }, true);
   const submit = HTMLFormElement.prototype.submit;
   HTMLFormElement.prototype.submit = function () {
     if (state.on) tell();

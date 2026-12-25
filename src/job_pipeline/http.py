@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import gzip
 import io
 import json
@@ -17,6 +18,8 @@ from html.parser import HTMLParser
 from http.client import BadStatusLine, HTTPException, IncompleteRead, LineTooLong, UnknownProtocol
 
 import truststore
+
+from . import addresses
 
 # Verify TLS with the OS trust store (Windows/macOS/Linux) rather than Python's bundled view
 # of it, which rejects some valid chains (seen with Workday's Let's Encrypt certificates).
@@ -55,6 +58,54 @@ def _decode(body: bytes, encoding: str | None, url: str) -> bytes:
     return decoded
 
 
+class _PublicOnly:
+    """A urllib handler whose connections only ever reach a public address."""
+
+    def do_open(self, http_class, req, **kwargs):
+        def connection(host, **options):
+            conn = http_class(host, **options)
+            conn._create_connection = addresses.connect
+            return conn
+
+        if not (req.has_proxy() or req._tunnel_host):
+            return super().do_open(connection, req, **kwargs)
+        # The connection is to the proxy the owner set, which may well be on a private network:
+        # it is the site's own name that must be public.
+        site = urllib.parse.urlsplit(req.full_url)
+        port = site.port or (443 if site.scheme == "https" else 80)
+        try:
+            addresses.resolve(site.hostname or "", port)
+        except OSError as e:
+            raise urllib.error.URLError(e) from e
+        return super().do_open(http_class, req, **kwargs)
+
+
+class _HTTPHandler(_PublicOnly, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_PublicOnly, urllib.request.HTTPSHandler):
+    pass
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to a public link."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _require_public(url: str) -> None:
+    if not addresses.is_public_url(url):
+        raise addresses.NotPublicError("the link isn't to a public site")
+
+
+@functools.cache
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_HTTPHandler, _HTTPSHandler, _RedirectHandler)
+
+
 def _request(
     url: str,
     data: bytes | None = None,
@@ -73,7 +124,8 @@ def _reply(
     retries: int = 3,
     timeout: float = TIMEOUT,
 ) -> tuple[bytes, str]:
-    """The reply's body and the address it came from, after any redirects."""
+    """The reply's body and the address it came from, after any redirects. Only public sites are
+    asked (addresses.py), each redirect's included: FetchError for any other."""
     hdrs = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
@@ -84,9 +136,12 @@ def _reply(
     for attempt in range(retries):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _require_public(url)
+            with _opener().open(req, timeout=timeout) as resp:
                 body = _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
                 return body, resp.geturl()
+        except addresses.NotPublicError as e:
+            raise FetchError(f"Refused {url}: {e}") from e
         except urllib.error.HTTPError as e:
             last = e
             if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
