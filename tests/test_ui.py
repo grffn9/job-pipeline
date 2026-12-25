@@ -9823,9 +9823,7 @@ def test_interview_prep_asks_only_the_signed_in_accounts_own_ai(interview_site):
     assert site.host_ai.prompts == []
 
 
-def test_interview_prep_reads_the_posting_and_the_accounts_own_profile(
-    interview_site, monkeypatch
-):
+def test_interview_prep_reads_the_posting_and_the_accounts_own_profile(interview_site, monkeypatch):
     site = interview_site
     a = "a@example.com"
     prep = {"job_id": site.jobs[a]}
