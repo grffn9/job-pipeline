@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+import sys
 import zipfile
 from dataclasses import dataclass, field
 from datetime import date
@@ -3609,3 +3610,73 @@ def test_a_linked_posting_is_not_read_into_the_build(env, make_link):
     assert out.status == "built", out.message
     assert apply.plain_file(path) and "Someone else" not in path.read_text(encoding="utf-8")
     assert outside.read_bytes() == before
+
+
+# --- links in the resume sources ---
+
+
+def link_folder(make_link, link, target):
+    """A linked folder: on Windows a junction, which needs no privilege and is_symlink misses."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        make_link(link, target)
+
+
+def copied(env, links):
+    """The files in the packet's copy of the resume sources while the agent runs."""
+    copy, seen = env.folder() / "resume", set()
+
+    def look():
+        seen.update(p.relative_to(copy).as_posix() for p in copy.rglob("*") if p.is_file())
+
+    out, _ = env.build(FakeRunner([Run(during=look)]), resume_links=links)
+    assert out.status == "built", out.message
+    return seen
+
+
+@pytest.fixture
+def elsewhere(env):
+    """A folder outside the resume sources, and a plain subfolder inside them."""
+    folder = env.tmp / "elsewhere"
+    folder.mkdir()
+    (folder / "notes.md").write_text("Kept elsewhere.", encoding="utf-8")
+    (env.resume / "older").mkdir()
+    (env.resume / "older" / "2019.md").write_text("Ran the kiln.", encoding="utf-8")
+    (env.resume / "older" / "~$2019.docx").write_text("Word lock", encoding="utf-8")
+    return folder
+
+
+PLAIN = {"profile.md", "template.docx", "older/2019.md"}
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_linked_folder_in_the_resume_sources_is_copied_only_when_links_are(
+    env, make_link, elsewhere, links
+):
+    link_folder(make_link, env.resume / "linked", elsewhere)
+    assert copied(env, links) == PLAIN | ({"linked/notes.md"} if links else set())
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_linked_file_in_the_resume_sources_is_copied_only_when_links_are(
+    env, make_link, elsewhere, links
+):
+    make_link(env.resume / "linked.md", elsewhere / "notes.md")
+    assert copied(env, links) == PLAIN | ({"linked.md"} if links else set())
+
+
+def test_the_resume_folder_itself_may_be_a_link_when_links_in_it_are_left_out(
+    env, make_link, elsewhere
+):
+    kept = env.resume.rename(env.tmp / "kept")
+    link_folder(make_link, env.resume, kept)
+    assert copied(env, links=False) == PLAIN
+
+
+def test_a_missing_resume_folder_fails_the_build_when_links_are_left_out(env):
+    env.resume.rename(env.tmp / "gone")
+    out, _ = env.build(resume_links=False)
+    assert out.status == "failed" and "couldn't copy the resume sources" in out.message

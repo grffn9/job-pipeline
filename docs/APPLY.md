@@ -75,7 +75,8 @@ check-prompts` compares each bundled prompt with the same-named one in your prom
 `--prompts-dir`) and lists which differ (`--diff` shows how): most are copies of the prompt
 library's and must match, while `cover-letter` and `tailor-resume` are adapted to job-pipeline,
 so for those it checks the library's file is unchanged since the adaptation was ported. Both prompts and the agent's CLI are checked before any
-posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`),
+following any links in it (an account's runs, which set `JOB_PIPELINE_RESUME_LINKS=0`, leave them out);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
 survey above). The run says which source it used, and so does each packet's `notes.md`. A

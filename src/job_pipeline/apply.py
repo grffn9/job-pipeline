@@ -35,6 +35,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
+from fnmatch import fnmatch
 from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -330,6 +331,19 @@ def own_files(folder: Path, *, deep: bool = False) -> list[Path]:
     root = folder.resolve()
     found = folder.rglob("*") if deep else folder.iterdir()
     return [p for p in found if plain_file(p) and p.resolve().is_relative_to(root)]
+
+
+def _copy_own_files(source: Path, dest: Path) -> None:
+    """Copy source's own_files, in their subfolders, into the new folder dest, contents only."""
+    if not source.is_dir():
+        raise FileNotFoundError(errno.ENOENT, "No such folder", str(source))
+    dest.mkdir()
+    for path in own_files(source, deep=True):
+        inside = path.relative_to(source)
+        if any(fnmatch(part, skip) for part in inside.parts for skip in _NOT_SOURCES):
+            continue
+        (dest / inside).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest / inside, follow_symlinks=False)
 
 
 def read_plain(path: Path, encoding: str = "utf-8") -> str:
@@ -837,6 +851,8 @@ LOCK = ".lock"
 RESUME_COPY = "resume"
 WORK = ".work"
 SURVEY_VAR = "JOB_PIPELINE_ONBOARDING"  # the setup survey's folder, for its templates
+RESUME_LINKS_VAR = "JOB_PIPELINE_RESUME_LINKS"  # 0: leave out links inside the resume folder
+_NOT_SOURCES = ("~$*", ".git")  # in a resume folder, but nothing to write a resume from
 LETTER_TEMPLATE = onboarding.LETTER_TEMPLATE  # + its extension: the letter template in resume/
 NOTES = "notes.md"
 # The versions revisions replaced, as <n>-<file> (n counting up), for the review's undo: a
@@ -875,6 +891,13 @@ def resume_root(root: Path, environ: Mapping[str, str] | None = None) -> Path:
     """The applicant's resume sources: JOB_PIPELINE_RESUME_DIR (relative to the project unless
     absolute), else resume/ in the project."""
     return _env_dir(root, "JOB_PIPELINE_RESUME_DIR", "resume", environ)
+
+
+def resume_links(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether builds follow links inside the resume folder: yes for your own, no when
+    RESUME_LINKS_VAR is 0, as an account's runs get it (accounts.Paths.environ)."""
+    env = os.environ if environ is None else environ
+    return (env.get(RESUME_LINKS_VAR) or "").strip() != "0"
 
 
 def survey_source(
@@ -968,6 +991,9 @@ class Options:
     essays: bool = False  # draft the form's required essay answers (never under an AI rule)
     essays_only: bool = False  # draft just those, for the documents the last build checked
     rebuild: bool = False
+    # Whether the packet's copy of resume_dir takes in what links there lead to; False for an
+    # account's folder (resume_links), whose links could lead outside its own files.
+    resume_links: bool = True
     agent_fill: bool = False
     # The browser --agent-fill's form read runs in, the fill step's own: JOB_PIPELINE_BROWSER's
     # channel (None: Playwright's default) and the profile its sign-ins are kept in
@@ -2124,7 +2150,8 @@ class _Job:
     def _copy_resume(self) -> None:
         """Copy the sources into resume/, contents only: a read-only source's bit, copied
         too, would make the copy undeletable on Windows and fail every later build. From the
-        survey, its uploads are copied instead. A cover_letter_template.<ext> among them is
+        survey, its uploads are copied instead. Links in the folder are followed only with
+        Options.resume_links. A cover_letter_template.<ext> among them is
         the template the letter follows."""
         dest = self.folder / RESUME_COPY
         if not remove_tree(dest):
@@ -2135,11 +2162,13 @@ class _Job:
         try:
             if self.survey:
                 self.standard_layout = self.survey.copy_sources(dest)["resume"] is None
+            elif not self.opts.resume_links:
+                _copy_own_files(self.resume_dir, dest)
             else:
                 shutil.copytree(
                     self.resume_dir,
                     dest,
-                    ignore=shutil.ignore_patterns("~$*", ".git"),
+                    ignore=shutil.ignore_patterns(*_NOT_SOURCES),
                     copy_function=shutil.copyfile,
                 )
         except (OSError, onboarding.OnboardingError) as e:

@@ -65,6 +65,7 @@ def test_an_accounts_paths_reach_its_runs_through_the_environment(tmp_path):
         "JOB_PIPELINE_BROWSER_PROFILE": str(paths.browser_profile),
         "JOB_PIPELINE_RUNS": str(paths.runs),
         "JOB_PIPELINE_RESUME_DIR": str(paths.resume),  # its own, never the server's resume/
+        "JOB_PIPELINE_RESUME_LINKS": "0",  # whose links its builds leave out
         "JOB_PIPELINE_ONBOARDING": str(paths.onboarding),  # its survey's templates
     }
     assert paths.resume == paths.folder / "resume"
