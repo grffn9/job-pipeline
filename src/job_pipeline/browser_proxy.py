@@ -19,10 +19,11 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import unquote, urlsplit
 
 from . import addresses
+from .local_server import LocalServer
 
 TIMEOUT = 30  # seconds for a site to answer the connection
 _CHUNK = 65536
@@ -168,7 +169,7 @@ def _hang_up(sock: socket.socket) -> None:
         pass
 
 
-class _Server(ThreadingHTTPServer):
+class _Server(LocalServer):
     request_queue_size = 128  # a page asks for many assets at once
 
     def handle_error(self, request, client_address) -> None:

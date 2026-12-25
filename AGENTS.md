@@ -104,6 +104,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   using one of those verifies the email, and `/api/auth/forgot` answers before it looks anything
   up. Otherwise `auth/cloudflare_access.py` verifies
   each request's Access assertion.
+- `local_server.py` is the HTTP server class `ui.py` and `browser_proxy.py` start: it binds without
+  the standard library's name lookup, which can take 35 seconds on a Mac.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) with its column order and hidden
