@@ -906,6 +906,13 @@ async function main() {
       cells,
       cellRef: node("cell-ref").textContent,
       selectedColumn,
+      review: {
+        title: node("review-title").textContent,
+        request: node("review-request").value,
+        notes: node("packet-revise-notes").value,
+        details: node("review-add-details").value,
+        error: node("review-error").hidden ? "" : node("review-error").textContent,
+      },
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
         checked: Boolean(node("review-with-pdfs").checked),
