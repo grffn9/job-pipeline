@@ -13,16 +13,15 @@ one user's prep is never read from another's folder.
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import accounts, apply, prompts
+from . import accounts, apply, prep_file, prompts
+from .db import JobNotFound
 from .interviews import InterviewError, InterviewStore
 from .llm import NO_AI, AISetupRequired, LLMError, extract_json, user_backend
+from .prep_file import STORE_FILE
 
 __all__ = [
     "InterviewPrep",
@@ -35,7 +34,6 @@ __all__ = [
 PROMPT = "interview-prep"
 # The router's untrusted, no-tools task: pasted posting text is only ever read, never acted on.
 TASK = "read_posting"
-STORE_FILE = "interview_prep.json"
 POSTING_CHARS = 12_000
 BACKGROUND_CHARS = 8_000
 QUESTION_CHARS = 600
@@ -144,6 +142,15 @@ def build_prompt(
     return prompts.render(prompts.find(PROMPT, folder), values)
 
 
+def _same_job(before: dict, now: dict) -> bool:
+    """Whether two reads of one id are the same job, though its link or its title and company
+    may have been corrected between them."""
+    names = ("company_key", "title_key")
+    return (before["url"] != "" and before["url"] == now["url"]) or all(
+        before[k] == now[k] for k in names
+    )
+
+
 def _clean(text: object, limit: int = QUESTION_CHARS) -> str:
     return " ".join(str(text or "").split())[:limit]
 
@@ -242,27 +249,13 @@ class InterviewPrep:
 
     # --- storage
 
-    def _read(self) -> dict:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return data if isinstance(data, dict) else {}
-
-    def _write(self, data: dict) -> None:
-        self.paths.folder.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.paths.folder, prefix=".interview_prep-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
-
     def get(self, job_id: int, interview: tuple[str, int] | None = None) -> dict | None:
         """The saved prep for a job (or one of its interviews), or None."""
-        found = self._read().get(entry_key(job_id, *(interview or (None, None))))
+        key = entry_key(job_id, *(interview or (None, None)))
+        try:
+            found = prep_file.read(self.path).get(key)
+        except OSError:
+            return None
         return found if isinstance(found, dict) else None
 
     # --- generating
@@ -290,7 +283,8 @@ class InterviewPrep:
         *,
         posting_text: str = "",
     ) -> dict:
-        """Ask the AI again and replace the saved prep."""
+        """Ask the AI again and replace the saved prep. JobNotFound, and nothing saved, when the
+        job was deleted while the AI was answering."""
         self._require_ai()
         with InterviewStore(self.paths.db) as store:
             job = store.db.get(job_id)
@@ -325,9 +319,11 @@ class InterviewPrep:
             interview=list(interview) if interview else None,
             generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
-        data = self._read()
-        data[entry_key(job_id, *(interview or (None, None)))] = result
-        self._write(data)
+        with InterviewStore(self.paths.db) as store:
+            if not _same_job(job, store.db.get(job_id)):  # its id is another job's by now
+                raise JobNotFound(f"No job with id {job_id}")
+        with prep_file.changing(self.path) as data:
+            data[entry_key(job_id, *(interview or (None, None)))] = result
         return result
 
     def _background_text(self, job: dict) -> str:

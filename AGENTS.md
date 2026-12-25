@@ -271,7 +271,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `RESUME STATUS:` line saying the resume is attached (or no field asks for one) makes a fill ready;
   `tests/test_live_agent_fill.py` is the opt-in check with the real agent on a local form.
 - Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
-  the prior-interview log in the account's jobs.db; `interview_prep.py` makes and saves practice
+  the prior-interview log in the account's jobs.db (any of them makes a job `db.started`; deleting
+  a job's row deletes its interviews and its saved prep, `prep_file.py`, and `JobDB.insert` drops
+  any left under a reused id); `interview_prep.py` makes and saves practice
   questions and advice (`interview_prep.json`); `interview_api.py` is the section's request
   handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
   payloads in its docstring and `ENDPOINTS`, which `ui.py` routes (`Handler._interviews`, over
