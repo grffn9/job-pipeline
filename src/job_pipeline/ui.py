@@ -2860,7 +2860,8 @@ class Handler(BaseHTTPRequestHandler):
         """A packet request, answered by its packet_api handler over the signed-in account's
         own folder. Generating and revising get the account's own AI and whether it has any,
         so one without gets the set-up prompt and the server's AI account is never asked; an
-        approval is recorded under the signed-in account's name, whatever the page sent. The
+        approval is recorded under the signed-in account's name, whatever the page sent. Both
+        are refused (409) while a run is queued for or working on the job's packet. The
         archive is refused (403) until the packet is approved."""
         handler = packet_api.ENDPOINTS.get((self.command, path))
         if handler is None:
@@ -2870,15 +2871,19 @@ class Handler(BaseHTTPRequestHandler):
         exporters = getattr(ws.previews, "exporters", None)
         if not isinstance(payload, dict):
             payload = {}
+
+        def working(job_id: int) -> bool:
+            return job_id in ws.runs.active_ids()
+
         if path in PACKET_AI_POSTS:
             status, body = handler(
                 folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
-                exporters=exporters,
+                exporters=exporters, working=working,
             )  # fmt: skip
         elif path == "/api/review/approve":
             who = accounts.identity(self._user() or {}) if self._user() else ""
             status, body = handler(
-                folder, {**payload, "approved_by": who}, exporters=exporters
+                folder, {**payload, "approved_by": who}, exporters=exporters, working=working
             )  # fmt: skip
         elif path == "/api/review/packet.zip":
             self._send_archive(folder, payload, exporters)

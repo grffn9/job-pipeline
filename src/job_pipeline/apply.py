@@ -30,7 +30,8 @@ import unicodedata
 import webbrowser
 import zipfile
 import zlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -1275,9 +1276,13 @@ def _versions(folder: Path) -> list[tuple[int, Path]]:
 
 def earlier_version(folder: Path, piece: str) -> Path | None:
     """The version of piece (REVISABLE) that its last revision in this packet folder replaced,
-    which undo puts back; None when there is none."""
-    file = piece_file(folder, piece)
-    found = [(n, p) for n, p in _versions(folder) if p.name == f"{n}-{file}"]
+    which undo puts back; None when there is none. A piece the packet no longer has is found
+    under the name it had."""
+    file, versions = piece_file(folder, piece), _versions(folder)
+    found = [(n, p) for n, p in versions if p.name == f"{n}-{file}"]
+    if not found and not (folder / file).is_file():
+        ending = _PIECE_SUFFIX.get(piece, ANSWERS)
+        found = [(n, p) for n, p in versions if p.name.endswith(ending)]
     return max(found)[1] if found else None
 
 
@@ -1292,6 +1297,41 @@ def _keep_version(folder: Path, file: str, source: Path) -> None:
     for _, old in mine[: max(len(mine) - MAX_VERSIONS, 0)]:
         try:
             old.unlink()
+        except OSError:
+            pass
+
+
+@contextmanager
+def replacing(folder: Path, files: Iterable[str]) -> Iterator[None]:
+    """Let the with block replace, write or delete these files of a packet whose .lock the
+    caller holds. Each one there was is then kept in REVISIONS for undo, as a revision keeps
+    it; a block that fails leaves them all as they were."""
+    work = folder / WORK
+    before: dict[str, Path | None] = {}
+    for file in files:
+        before[file] = None
+        if (folder / file).is_file():
+            work.mkdir(exist_ok=True)
+            before[file] = work / f"before-{file}"
+            shutil.copyfile(folder / file, before[file])
+    try:
+        yield
+        for file, copy in before.items():
+            if copy is not None:
+                _keep_version(folder, file, copy)
+    except BaseException:
+        for file, copy in before.items():
+            try:
+                if copy is None:
+                    (folder / file).unlink(missing_ok=True)
+                else:
+                    os.replace(copy, folder / file)
+            except OSError:
+                pass  # open in Word, say: the others still go back
+        raise
+    finally:
+        try:
+            work.rmdir()  # unless a run's logs are in it
         except OSError:
             pass
 
@@ -1332,6 +1372,7 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         if earlier is None:
             out.message = f"there's no earlier {label} to go back to"
             return out
+        file = earlier.name.partition("-")[2]  # its own name, for a piece no longer there
         try:
             os.replace(earlier, folder / file)
         except OSError:
