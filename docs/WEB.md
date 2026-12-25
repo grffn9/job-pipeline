@@ -315,7 +315,8 @@ allows:
   credentials itself ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
   So Sign in to Claude runs `claude auth login` in a pseudo-terminal with `CLAUDE_CONFIG_DIR` set
   to the account's own folder (`claude-login/`), shows the page what Claude Code prints, and types
-  what the person types into it. Claude Code keeps the sign-in there; job-pipeline never reads it,
+  what the person types into it. A sign-in left open for 15 minutes is ended, and the page says
+  it timed out. Claude Code keeps the sign-in there; job-pipeline never reads it,
   and the account's runs point `CLAUDE_CONFIG_DIR` at it with none of the server's sign-ins. Your
   server must run on macOS or Linux, and hosting Claude Code this way means accepting Anthropic's
   Commercial Terms. Pro and Max limits assume ordinary individual use, and the plan's limits are
