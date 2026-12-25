@@ -2124,3 +2124,20 @@ def test_v16_database_migrates_to_v17_with_stage_and_interview_tables(tmp_path):
     assert "stage" in columns(path)
     tables = {r[0] for r in raw(path, "SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"upcoming_interviews", "interview_logs"} <= tables
+
+
+def test_a_v18_database_gains_the_posting_folder_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 18: before posting folders were recorded
+    conn.execute("ALTER TABLE jobs DROP COLUMN posting_folder")
+    conn.execute("UPDATE schema_version SET version = 18")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.get(1)["posting_folder"] == ""
+        db.set_posting_folder(1, "1_Acme_MLEngineer")
+        assert db.get(1)["posting_folder"] == "1_Acme_MLEngineer"
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert list(tmp_path.glob("jobs-*-v18.db"))

@@ -23,7 +23,7 @@ from .models import Job, category_priority
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 18  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
+SCHEMA_VERSION = 19  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
 STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
@@ -123,6 +123,10 @@ V16_COLUMNS = {"mission_causes": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 17: per-job application stage (applied, screening, interviewing,
 # offer, rejected, withdrawn; "" = not set). Also adds upcoming_interviews and interview_logs.
 V17_COLUMNS = {"stage": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 19: the folder inside the applications folder that holds the job's
+# posting, saved before any packet was built ("" = none). Its name came from the title and
+# company, so this finds it once they change. Unlike packet, it doesn't mark the job started.
+V19_COLUMNS = {"posting_folder": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -140,6 +144,7 @@ ADDED_COLUMNS = {  # in the order added
     **V15_COLUMNS,
     **V16_COLUMNS,
     **V17_COLUMNS,
+    **V19_COLUMNS,
 }
 INTERVIEWS = ("upcoming_interviews", "interview_logs")  # what INTERVIEW_TABLES creates
 INTERVIEW_TABLES = (
@@ -281,6 +286,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["stability"] = stability.read(rec.get("stability"))
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
+    rec["posting_folder"] = rec.get("posting_folder") or ""
     rec["entered"] = rec.get("entered") or ""
     rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
@@ -972,6 +978,13 @@ class JobDB:
         """
         with self.write():
             self.set_fields(job_id, ai_rule=" ".join(str(rule or "").split()))
+
+    def set_posting_folder(self, job_id: int, folder: str) -> None:
+        """Record the folder (its name inside the applications folder) one job's posting was
+        saved in before any build, so it is found once the title or company changes. Its own
+        short write; the job doesn't count as started. JobNotFound if there is no such job."""
+        with self.write():
+            self.set_fields(job_id, posting_folder=folder)
 
     def set_order(self, ids: list[int], keep: Iterable[int] = ()) -> None:
         """Put the jobs in the order the person dragged them into: ids get positions 1, 2, …

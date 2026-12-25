@@ -1965,6 +1965,13 @@ def _wants_packet(args) -> bool:
         return False
 
 
+def _save_posting(db: JobDB, row: dict, text: str, setup: dict, *, fetched: bool) -> None:
+    """Save an added job's posting and record its folder, so a later correction of the title or
+    company still finds it."""
+    path = apply.save_posting(row, text, setup["applications"], fetched=fetched)
+    db.set_posting_folder(row["id"], path.parent.name)
+
+
 def _add_link(
     db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings, causes: str
 ) -> tuple[str, dict | None]:
@@ -1990,7 +1997,7 @@ def _add_link(
         _print(f"  = {shown}: already saved as job #{job_id}")
         return "known", None
     try:
-        apply.save_posting(row, entry.text, setup["applications"], fetched=True)
+        _save_posting(db, row, entry.text, setup, fetched=True)
     except OSError as e:
         _print(f"  ✗ {_label(row)}: saved, but its posting couldn't be: {e}")
         return "failed", None
@@ -2062,7 +2069,7 @@ def cmd_add(args) -> int:
         _print(f"Saved as job #{job_id}: {_fmt(row, prefs)}")
         if entry.text:
             try:
-                apply.save_posting(row, entry.text, setup["applications"], fetched=entry.fetched)
+                _save_posting(db, row, entry.text, setup, fetched=entry.fetched)
             except OSError as e:
                 _print(f"error: job #{job_id} is saved, but its posting couldn't be: {e}")
                 return 1
