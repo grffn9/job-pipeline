@@ -44,7 +44,7 @@ from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.db import started as db_started
 from job_pipeline.forms import Field
 from job_pipeline.models import CATEGORIES, Job
-from job_pipeline.prefs import Prefs, load_prefs
+from job_pipeline.prefs import Prefs, PrefsError, load_prefs
 from job_pipeline.sources import Source
 
 SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
@@ -2879,7 +2879,7 @@ def test_a_file_error_answers_a_plain_message_and_logs_the_path(site, caplog):
     site.ws.prefs = unreadable
     status, _, body = call(site, "GET", "/api/jobs")
     assert status == 500 and body["error"] == ui.FILE_TROUBLE
-    assert logged_file(caplog) == str(site.tmp_path / "prefs.yaml")
+    assert repr(str(site.tmp_path / "prefs.yaml")) in caplog.text
 
 
 @pytest.fixture
@@ -3031,7 +3031,7 @@ def test_a_connection_the_server_itself_loses_is_logged_and_answered(site, caplo
     site.ws.prefs = unreachable
     status, _, body = call(site, "GET", "/api/jobs")
     assert status == 500 and body["error"] == ui.FILE_TROUBLE
-    assert [r.exc_info[1] for r in caplog.records if r.exc_info] == [lost]
+    assert caplog.text.count(f"{error.__name__}: the board hung up") == 1
 
 
 @pytest.mark.parametrize("body", [1, None, "job_id", ["job_id"]])
@@ -3063,6 +3063,26 @@ def raw_request(site, data: bytes) -> tuple[int, bytes]:
     head, _, body = got.partition(b"\r\n\r\n")
     assert head, "the server hung up without an answer"
     return int(head.split()[1]), body
+
+
+@pytest.mark.parametrize("error", [OSError, DBError, PrefsError, onboarding.OnboardingError])
+def test_a_file_or_database_error_is_logged_without_the_query_or_a_key(site, caplog, error):
+    key = "sk-ant-api03-" + "a1B2" * 10
+
+    def broken():
+        try:
+            raise ValueError(f"the cause quotes {key}")
+        except ValueError as cause:
+            raise error("can't read it") from cause
+
+    site.ws.prefs = broken
+    status, _, body = call(site, "GET", "/api/jobs?code=one-time")
+    said = ui.FILE_TROUBLE if error is OSError else "can't read it"
+    assert status == 500 and body == {"error": said}
+    assert "GET /api/jobs failed" in caplog.text and "Traceback" in caplog.text
+    assert "ValueError: the cause quotes [key]" in caplog.text
+    assert f"{error.__name__}: can't read it" in caplog.text
+    assert key not in caplog.text and "one-time" not in caplog.text
 
 
 def test_an_unexpected_error_is_logged_and_answered_without_its_text(site, caplog, capsys):

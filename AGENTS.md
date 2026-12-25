@@ -283,8 +283,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   the prior-interview log in the account's jobs.db (any of them makes a job `db.started`; deleting
   a job's row deletes its interviews and its saved prep, `prep_file.py`, and `JobDB.insert` drops
   any left under a reused id); `interview_prep.py` makes and saves practice
-  questions and advice (`interview_prep.json`); `interview_api.py` is the section's request
-  handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
+  questions and advice (`interview_prep.json`), from the survey's experiences or, with none saved,
+  its uploaded resume (`resume_text.py`, the resume reader packets share);
+  `interview_api.py` is the section's request handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
   payloads in its docstring and `ENDPOINTS`, which `ui.py` routes (`Handler._interviews`, over
   `Workspace.account_folder()`, closed until the profile is set up like the job routes); its prep
   handlers take the AI caller and an `ai_configured` check from the caller (`ui.py` passes

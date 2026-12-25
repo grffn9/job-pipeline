@@ -1,12 +1,12 @@
 """Tailored interview practice questions and preparation advice for one job.
 
 The prompt (prompt_files/interview-prep.md) is built from the job posting (the packet's saved copy,
-else read again), the user's setup survey, resume folder and application packet text when present,
-and the job's stage and logged interviews (`interviews.InterviewStore`). The call goes through the
-AI backend's `run`, the llm.py entry point (`llm.Backend`/`Chain` or `router.Router`), so its
-ledger, budget and pause rules apply; nothing here logs prompt text. Posting text is untrusted, so
-the call is made with tools off (`web=False`) under a task the router only gives to sandboxed
-models.
+else read again), the user's setup survey (its uploaded resume only when it has no experiences),
+resume folder and application packet text when present, and the job's stage and logged interviews
+(`interviews.InterviewStore`). The call goes through the AI backend's `run`, the llm.py entry point
+(`llm.Backend`/`Chain` or `router.Router`), so its ledger, budget and pause rules apply; nothing
+here logs prompt text. Posting and resume text is untrusted, so the call is made with tools off
+(`web=False`) under a task the router only gives to sandboxed models.
 
 Results are saved in `profiles/<key>/interview_prep.json`, keyed by job and interview entry, so
 one user's prep is never read from another's folder.
@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import accounts, apply, prep_file, prompts, survey_background
+from . import accounts, apply, onboarding, prep_file, prompts, resume_text, survey_background
 from .db import JobNotFound
 from .interviews import InterviewError, InterviewStore
 from .llm import NO_AI, AISetupRequired, LLMError, extract_json, user_backend
@@ -39,7 +39,7 @@ PROMPT = "interview-prep"
 # The router's untrusted, no-tools task: pasted posting text is only ever read, never acted on.
 TASK = "read_posting"
 POSTING_CHARS = 12_000
-BACKGROUND_CHARS = 8_000  # of each source: the survey, the resume folder and the packet
+BACKGROUND_CHARS = 8_000  # of each source: survey, uploaded resume, resume folder, packet
 QUESTION_CHARS = 600
 MAX_QUESTIONS = 20
 MAX_ADVICE = 12
@@ -81,6 +81,17 @@ def _folder_text(paths: Iterable[Path], limit: int) -> str:
         if path.suffix.lower() in TEXT_SUFFIXES and (t := _read_text(path)):
             parts.append(f"[{path.name}]\n{t.strip()}")
     return "\n\n".join(parts)[:limit]
+
+
+def _uploaded_resume(survey: Path) -> str:
+    """The survey's uploaded resume, "" when it has experiences: the upload is then only a style
+    guide, which may state what the person has since corrected there."""
+    try:
+        if onboarding.Onboarding(survey).answers().get("experiences"):
+            return ""
+    except (onboarding.OnboardingError, OSError):
+        return ""
+    return resume_text.uploaded(survey)[:BACKGROUND_CHARS]
 
 
 def _own_files(folder: Path, *, deep: bool = False) -> list[Path]:
@@ -383,6 +394,7 @@ class InterviewPrep:
         documents = _own_files(packet) if packet else []
         parts = {
             "Profile": survey_background.read(self.paths.onboarding, BACKGROUND_CHARS),
+            "Uploaded resume": _uploaded_resume(self.paths.onboarding),
             "Resume files": _folder_text(
                 _own_files(self.paths.resume, deep=True), BACKGROUND_CHARS
             ),

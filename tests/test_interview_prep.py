@@ -1,4 +1,5 @@
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -6,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from test_packet_upload import docx_bytes, pdf_bytes
 
 from job_pipeline import accounts, apply, file_retry, interview_prep
 from job_pipeline.interview_prep import InterviewPrep, InterviewPrepError, NoAIConfigured
@@ -324,6 +326,59 @@ def test_prep_without_a_packet_uses_the_survey_of_that_account_only(tmp_path):
     for text in ("Work by alice", "Example Trade School", "glazing"):
         assert text in prompt
     assert "bob" not in prompt
+
+
+RESUME = "Threw pots at Kiln House."
+
+
+def _with_resume(folder, name, data):
+    """A tracked job in an account whose survey has an uploaded resume and no experiences."""
+    Onboarding(folder / "onboarding").save_file("resume", name, data)
+    return _tracked(folder)
+
+
+@pytest.mark.parametrize("kind", ["docx", "pdf", "txt", "md"])
+def test_without_experiences_the_uploaded_resume_is_background(tmp_path, caplog, kind):
+    caplog.set_level(logging.DEBUG)
+    made = {"docx": docx_bytes(tmp_path, RESUME), "pdf": pdf_bytes(RESUME)}
+    data = made.get(kind, RESUME.encode())
+    job_id = _with_resume(tmp_path, f"mine.{kind}", data)
+    prep = InterviewPrep.in_folder(tmp_path)
+    prompt = _prompt(prep, job_id)
+    background = prompt.split("<background>")[1].split("</background>")[0]
+    assert "Uploaded resume:" in background and background.count(RESUME) == 1
+    assert prep.backend.calls[0]["web"] is False
+    assert prep.backend.calls[0]["task"] == interview_prep.TASK
+    assert RESUME not in caplog.text
+
+
+def test_with_experiences_the_uploaded_resume_is_only_a_style_guide(tmp_path):
+    job_id = _with_resume(tmp_path, "mine.txt", RESUME.encode())
+    Onboarding(tmp_path / "onboarding").answer(
+        "experiences", [{"title": "Studio lead", "description": "Ran the glaze lab"}]
+    )
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path), job_id)
+    assert "Ran the glaze lab" in prompt and RESUME not in prompt
+
+
+def test_a_long_uploaded_resume_is_cut_to_its_own_share(tmp_path):
+    job_id = _with_resume(tmp_path, "mine.txt", b"\xc3\xa9" * 20_000)
+    (tmp_path / "resume").mkdir()
+    (tmp_path / "resume" / "notes.md").write_text("Ten years of throwing", encoding="utf-8")
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path), job_id)
+    assert 0 < prompt.count("\u00e9") <= interview_prep.BACKGROUND_CHARS
+    assert "Ten years of throwing" in prompt
+
+
+@pytest.mark.parametrize("name", ["mine.docx", "mine.pdf", "mine.rtf"])
+def test_an_uploaded_resume_that_cant_be_read_still_gives_prep(tmp_path, name):
+    made = {"mine.docx": docx_bytes(tmp_path, RESUME), "mine.pdf": pdf_bytes(RESUME)}
+    job_id = _with_resume(tmp_path, name, made.get(name, b"{\\rtf1 Threw pots}"))
+    if name in made:  # damaged since it was uploaded
+        (tmp_path / "onboarding" / f"resume{Path(name).suffix}").write_bytes(made[name][:40])
+    prep = InterviewPrep.in_folder(tmp_path)
+    assert "Uploaded resume" not in _prompt(prep, job_id)
+    assert prep.get(job_id)["questions"]
 
 
 def test_the_packets_saved_posting_is_sent_once_and_not_read_again(tmp_path):
