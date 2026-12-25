@@ -2228,7 +2228,7 @@ def test_a_resume_over_one_page_gets_a_second_run_to_fit_it(env, rendered):
     assert not any("page" in f for f in out.flags)
     notes = notes_of(env)
     assert "- One-page check: resume 1 page after a second run to fit it (Fake)" in notes
-    assert "### Resume (fitting it to one page)\n\nTrimmed two bullets." in notes
+    assert "### Resume (second run to fit it)\n\nTrimmed two bullets." in notes
     assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nShorter."
 
 
@@ -2457,7 +2457,7 @@ def test_essays_only_keeps_the_one_page_check_of_the_build_it_reuses(env, render
     full = build(Run(answers=answers(WHY, STORY)))
     assert full.status == "built", full.message
     expected = notes_of(env)
-    assert "### Resume (fitting it to one page)\n\nFitted." in expected
+    assert "### Resume (second run to fit it)\n\nFitted." in expected
 
     _remove_packet(env)
     assert build(Run(returncode=1, err="Error: essays broke")).status == "failed"
@@ -3470,6 +3470,7 @@ def test_an_artists_resume_is_fitted_to_two_pages_not_one(env, rendered):
     assert "runs to 3 pages. Edit it to fit on 2 pages" in runner.prompts[1]
     assert "Portfolio >" in runner.prompts[0]
     assert not any("page" in f for f in out.flags)  # two pages is within the limit
+    assert "### Resume (second run to fit it)" in notes_of(env)
 
 
 def test_an_artists_resume_still_over_two_pages_is_flagged(env, rendered):

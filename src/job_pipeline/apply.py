@@ -482,7 +482,7 @@ def run_note(
             points.append(
                 f"`{output}` is already saved, and job-pipeline rendered it to PDF: it runs to "
                 f"{pages} pages. Edit it to fit on {_pages_phrase(page_limit)}, following the "
-                "prompt's rules for fitting to one page, and save it under the same name. Leave "
+                "prompt's rules for fitting to that length, and save it under the same name. Leave "
                 "the rest of it as it is."
             )
         elif request:
@@ -588,7 +588,8 @@ def run_note(
             )
         elif pages is not None:
             points.append(
-                "This run only fits the saved document to one page: ask nothing and leave "
+                f"This run only fits the saved document to {_pages_phrase(page_limit)}: ask "
+                "nothing and leave "
                 "`questions` empty. " + closing
             )
         else:
@@ -2743,8 +2744,8 @@ class _Job:
             for kind, reply in self.replies:
                 said = (reply or "").strip() or "(no reply)"
                 heading = _KINDS[kind].capitalize()
-                if kind in seen:  # the run that fitted it to one page
-                    heading += " (fitting it to one page)"
+                if kind in seen:  # the run that fitted it to its page limit
+                    heading += " (second run to fit it)"
                 seen.add(kind)
                 lines += [f"### {heading}", "", said, ""]
         _write_plain(self.folder / NOTES, "\n".join(lines).rstrip() + "\n")
