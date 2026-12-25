@@ -27,7 +27,7 @@ import threading
 import time
 import zipfile
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -3356,7 +3356,7 @@ class Handler(BaseHTTPRequestHandler):
     def _draft_commute(self, store: survey.Onboarding, again: bool = False) -> None:
         """Draft commute tiers around the basics' home in the background, unless they are
         being drafted for that home already, or (unless again) drafted for it already. The jobs
-        table ranks by them."""
+        table ranks by them. A draft that ends once the home has changed is discarded."""
         ws = self._ws()
         draft = self.app.draft_commute if ws.may_use_ai() else None
         answers = store.answers()
@@ -3372,45 +3372,65 @@ class Handler(BaseHTTPRequestHandler):
             self.app._drafting.add(key)
         query = survey.home(answers, with_zip=True)
 
+        def finish(tiers: dict | None = None, error: str = "") -> dict:
+            # Together, so a home changed back now is seen here or starts a draft of its own.
+            with self.app._drafting_lock:
+                try:
+                    return store.save_commute(place, tiers, error, current_only=True)
+                finally:
+                    self.app._drafting.discard(key)
+
         def work() -> None:
             try:
-                view = store.save_commute(place, tiers=draft(query, ws.own_ai()))
+                view = finish(tiers=draft(query, ws.own_ai()))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
                 logging.getLogger(__name__).exception("couldn't draft commute tiers")
-                store.save_commute(place, error=redact.paths(str(e)) or type(e).__name__)
+                finish(error=redact.paths(str(e)) or type(e).__name__)
             else:
                 ws.sync_profile(view)  # a finished survey's prefs get the tiers too
-            finally:
-                with self.app._drafting_lock:
-                    self.app._drafting.discard(key)
 
         self.app.background(work)
 
-    def _draft_variants(self, store: survey.Onboarding) -> None:
+    def _draft_variants(self, store: survey.Onboarding, skip: Iterable[str] = ()) -> None:
         """Draft the other ways each answered job title is written, in the background, once
         per title (a title drafted with none is kept as [] and not asked again). Without AI,
         or if the draft fails, the scan matches the titles alone; the next titles save tries
-        again."""
+        again. One run at a time per account: titles saved while it works are drafted next, by
+        the same run, which asks for each title at most once. skip: titles to leave out."""
         ws = self._ws()
         draft = self.app.draft_variants if ws.may_use_ai() else None
-        drafted = {t.lower() for t in store.title_variants()}
-        missing = [t for t in survey.titles_answered(store.answers()) if t.lower() not in drafted]
-        if draft is None or not missing:
+        if draft is None:
             return
         key = (str(store.folder), "title variants")
+        tried = {t.lower() for t in skip}
+
+        def missing() -> list[str]:
+            done = tried | {t.lower() for t in store.title_variants()}
+            return [t for t in survey.titles_answered(store.answers()) if t.lower() not in done]
+
         with self.app._drafting_lock:
-            if key in self.app._drafting:
-                return
+            if key in self.app._drafting or not missing():
+                return  # a run looks at the titles again before it ends
             self.app._drafting.add(key)
 
         def work() -> None:
+            log = logging.getLogger(__name__)
             try:
-                found = draft(missing, ws.own_ai())
-                new = {t: list(found.get(t) or []) for t in missing}
-                store.save_title_variants(new, new_only=True)
-            except Exception:  # noqa: BLE001 - the titles still match by their own words
-                logging.getLogger(__name__).exception("couldn't draft job title variants")
-            finally:
+                while True:
+                    with self.app._drafting_lock:  # so a save now is seen here or starts a run
+                        titles = missing()
+                        if not titles:
+                            self.app._drafting.discard(key)
+                            return
+                    tried.update(t.lower() for t in titles)
+                    try:
+                        found = draft(titles, ws.own_ai())
+                        new = {t: list(found.get(t) or []) for t in titles}
+                        store.save_title_variants(new, new_only=True)
+                    except Exception:  # noqa: BLE001 - the titles still match by their own words
+                        log.exception("couldn't draft job title variants")
+            except Exception:  # noqa: BLE001 - the answers can't be read
+                log.exception("couldn't look for job titles to draft variants of")
                 with self.app._drafting_lock:
                     self.app._drafting.discard(key)
 
@@ -3485,7 +3505,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._variants(store)
 
     def _redraft_variants(self, store: survey.Onboarding, title: object) -> None:
-        title = survey.answered_title(store.answers(), title)
+        answers = store.answers()
+        title = survey.answered_title(answers, title)
         self._need_ai("Drafting other ways to write a job title")
         if self.app.draft_variants is None:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "this server can't draft them")
@@ -3507,6 +3528,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             with self.app._drafting_lock:
                 self.app._drafting.discard(key)
+            # titles saved meanwhile found this running, so they are drafted now
+            self._draft_variants(store, skip=survey.titles_answered(answers))
 
     def _classify_typed_in(self, names: list[str]) -> None:
         """Give the companies the person typed in (the ones in names that are still custom
