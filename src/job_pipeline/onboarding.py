@@ -1406,10 +1406,20 @@ class Onboarding:
             self._write(data)
             return self._shown(data)
 
-    def save_commute(self, place: str, tiers: dict | None = None, error: str = "") -> dict:
-        """Keep the commute tiers drafted around place (or why drafting them failed)."""
+    def save_commute(
+        self,
+        place: str,
+        tiers: dict | None = None,
+        error: str = "",
+        current_only: bool = False,
+    ) -> dict:
+        """Keep the commute tiers drafted around place (or why drafting them failed).
+        current_only: change nothing when place is no longer the answered home, which the
+        person may have corrected while the draft ran."""
         with self._lock:
             data = self._read()
+            if current_only and home(data["answers"]) != place:
+                return self._shown(data)
             data["commute"] = {"home": place, "tiers": tiers, "error": error}
             self._write(data)
             return self._shown(data)
