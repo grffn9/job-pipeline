@@ -2305,23 +2305,26 @@ class Handler(BaseHTTPRequestHandler):
             self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
         except _ClientGone:
             raise  # no answer can reach it: handle() ends the request
-        except OSError:  # its text names the file, and so the server's folders
-            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
+        except OSError as e:  # its text names the file, and so the server's folders
+            self._log_failure(e)
             self._answer_error({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except (DBError, PrefsError, survey.OnboardingError) as e:
             # its text may name a file: the page gets the name alone, the log the whole error
-            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
+            self._log_failure(e)
             self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except Exception as e:  # noqa: BLE001 - a bug: the page still gets an answer
-            # The whole error goes to the log, but no AI key it may quote, nor the query, which
-            # may hold a sign-in's one-time code.
-            logging.getLogger(__name__).error(
-                "%s %s failed\n%s",
-                self.command,
-                redact.saved(self.path.split("?", 1)[0]),
-                redact.saved("".join(traceback.format_exception(e))),
-            )
+            self._log_failure(e)
             self._answer_error({"error": SERVER_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _log_failure(self, error: Exception) -> None:
+        """Log the whole error a request failed with, but no AI key it may quote, nor the
+        request's query, which may hold a sign-in's one-time code."""
+        logging.getLogger(__name__).error(
+            "%s %s failed\n%s",
+            self.command,
+            redact.saved(self.path.split("?", 1)[0]),
+            redact.saved("".join(traceback.format_exception(error))),
+        )
 
     def flush_headers(self) -> None:
         self._answering = True
