@@ -69,8 +69,11 @@ first, then Microsoft-Decision-1.1, on OpenRouter's Decisions API (about 150 ms 
 decision). It reads the task, how long the prompt is and an excerpt of it (never a pasted
 posting), and each candidate's cost and skill, on OpenRouter providers that don't keep data. Its
 pick runs first and the rest stay fallbacks; if no decision model answers, the best score runs.
-For an account that switched to one AI provider, it picks only among that provider's models while
-one of them can take the task; the other providers stay fallbacks.
+For an account that switched to OpenRouter, it picks only among OpenRouter's models while one of
+them can take the task; the other providers stay fallbacks. For an account that switched to any
+other AI provider, no decision model runs, even with OpenRouter still connected: nothing is sent
+or billed there for a decision, and the best score runs, from the provider switched to while one
+of its models can take the task.
 Set `router.decisionBackends: []` in your own model list to route on scores alone.
 
 **Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
