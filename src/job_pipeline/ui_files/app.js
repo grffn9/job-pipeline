@@ -1987,6 +1987,7 @@ async function sendAnswers(skip) {
 // --- the review: a built packet's pieces to read, change with the AI and download ---
 
 let reviewsAsked = 0; // only the latest review asked for opens
+let reviewTextOf = null; // id of the job whose review last opened: the text in its boxes is for it
 async function openReview(job) {
   const asked = ++reviewsAsked;
   try {
@@ -2011,7 +2012,13 @@ async function openReview(job) {
     state.review = r;
     resetPacketBuild(r);
     $("#review-request").value = "";
-    $("#review-error").hidden = true;
+    if (reviewTextOf !== r.id) {
+      // typed for another job's packet; the same job's stays when its review opens again
+      $("#packet-revise-notes").value = "";
+      $("#review-add-details").value = "";
+    }
+    reviewTextOf = r.id;
+    for (const slot of ["#review-error", "#packet-revise-error", "#review-add-error"]) $(slot).hidden = true;
     openDialog($("#review-dialog")); // open first: a Word page is laid out by measuring it
     renderReview();
   } catch (e) {
