@@ -44,8 +44,9 @@ The page has three tabs:
   from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
   notes, **Add company** (it is ticked and scanned, its job board found first when none is on
   file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
-  haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
-  applied to or moved on stay. Companies that only appear in your stored jobs (added by hand,
+  haven't acted on (still `new`, with no packet, stage, interview or notes) are deleted after a
+  backup, along with any practice questions saved for them; jobs you built, applied to, noted
+  or track in Interview Prep stay. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
   you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
   A scan leaves out a job whose link doesn't open its posting; under its Status each company
@@ -100,7 +101,7 @@ press a job's **Remove**, which works like the table's, Undo included. Jobs you 
 are never checked or listed.
 
 A rescan never replaces anything on a job you have started on (one whose status is no longer
-`new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
+`new`, whose packet is built, or that has a stage, an interview or notes): your status, packet, notes and dates stay, and so do the
 materials its packet was built for. It may still add a new posting or place for the role, or
 fill in a field the row has no value for.
 

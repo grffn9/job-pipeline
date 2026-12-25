@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -32,7 +32,10 @@ _PUBLISHING = threading.Lock()  # Windows can reject simultaneous replacement of
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _VERSION = re.compile(r"[0-9a-f]{64}")  # a file's SHA-256, as Previews.version gives it
 _ANSWER_HEADING = re.compile(r"^##\s+(\d+)\.\s*(.+)$")
-_FENCE_LINE = re.compile(r"^```")
+_FENCE_LINE = re.compile(r"^(`{3,})([^`]*)$")  # the fence and its info string ("text")
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+# "CV" as a word of a file name (Jane_Doe_CV, JaneDoeCV), not letters of a name (McVey)
+_CV = re.compile(r"(?<![A-Za-z])[Cc][Vv](?![A-Za-z])|(?<=[a-z])CV(?![A-Za-z])")
 
 
 class ApprovalRequired(Exception):
@@ -183,50 +186,74 @@ def _layout_text(layout: Mapping) -> str:
     return _safe_text("\n".join(lines), multiline=True)
 
 
-def parse_answers(text: str) -> list[dict]:
-    """Parse answers.md into structured plain-text items."""
-    items: list[dict] = []
-    current: dict | None = None
-    in_fence = False
-    answer_lines: list[str] = []
+def answer_sections(lines: Iterable[str]) -> list[dict]:
+    """The questions of answers.md's lines, exactly as written: each one's number, question,
+    help_text, answer and length, any other lines it has outside its fence (other), the lines
+    it covers (start, end) and the fence left open at its end (unclosed, "" for none).
 
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip("\r")
-        if _FENCE_LINE.match(line.strip()):
-            if in_fence:
-                if current is not None:
-                    current["answer"] = _safe_text("\n".join(answer_lines), multiline=True).strip()
-                answer_lines = []
-                in_fence = False
+    A fence closes only on one at least as long, so a draft may hold shorter ones. Each
+    question has one fenced draft: a fence line after it is what an older file's draft was cut
+    short by, and opens nothing, so it can't hide the questions below."""
+    sections: list[dict] = []
+    current: dict | None = None
+    fence = ""  # the open fence
+    draft: list[str] | None = None  # the current question's fenced lines, once it has any
+    total = 0
+    for i, line in enumerate(lines):
+        total = i + 1
+        stripped = line.strip()
+        mark = _FENCE_LINE.match(stripped)
+        if fence:
+            if mark and len(mark.group(1)) >= len(fence) and not mark.group(2):
+                fence = ""
             else:
-                in_fence = True
-                answer_lines = []
-            continue
-        if in_fence:
-            answer_lines.append(line)
-            continue
-        if m := _ANSWER_HEADING.match(line.strip()):
+                draft.append(line)
+        elif mark and draft is None:
+            fence, draft = mark.group(1), []
             if current is not None:
-                items.append(current)
+                current["draft"] = draft
+        elif m := _ANSWER_HEADING.match(stripped):
+            if current is not None:
+                current["end"] = i
+            draft = None
             current = {
                 "number": int(m.group(1)),
-                "question": _safe_text(m.group(2)),
+                "question": m.group(2),
                 "help_text": "",
-                "answer": "",
                 "length": "",
+                "other": [],
+                "start": i,
+                "draft": [],
             }
+            sections.append(current)
         elif current is not None:
-            stripped = line.strip()
             if stripped.startswith("Help text:"):
-                current["help_text"] = _safe_text(stripped.removeprefix("Help text:").strip())
+                current["help_text"] = stripped.removeprefix("Help text:").strip()
             elif stripped.startswith("Length:"):
-                current["length"] = _safe_text(stripped.removeprefix("Length:").strip())
-
+                current["length"] = stripped.removeprefix("Length:").strip()
+            elif stripped:
+                current["other"].append(stripped)
     if current is not None:
-        if in_fence and answer_lines and not current["answer"]:
-            current["answer"] = _safe_text("\n".join(answer_lines), multiline=True).strip()
-        items.append(current)
-    return items
+        current["end"] = total
+    for section in sections:
+        section["answer"] = "\n".join(section.pop("draft")).strip()
+        section["unclosed"] = fence if section is current else ""
+    return sections
+
+
+def parse_answers(text: str) -> list[dict]:
+    """Parse answers.md into structured plain-text items, safe to show. Never write them back:
+    the text is cleaned (see answer_sections for it as written)."""
+    return [
+        {
+            "number": section["number"],
+            "question": _safe_text(section["question"]),
+            "help_text": _safe_text(section["help_text"]),
+            "answer": _safe_text(section["answer"], multiline=True).strip(),
+            "length": _safe_text(section["length"]),
+        }
+        for section in answer_sections(_NEWLINE.split(text))
+    ]
 
 
 class Previews:
@@ -479,7 +506,7 @@ class Previews:
         documents: list[dict] = []
         for doc in docx_files:
             lower = doc.name.lower()
-            if "resume" in lower or "cv" in lower:
+            if "resume" in lower or _CV.search(doc.stem):
                 kind = "resume"
             elif "letter" in lower or "cover" in lower:
                 kind = "letter"

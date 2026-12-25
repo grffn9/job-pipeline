@@ -1,10 +1,11 @@
 import json
+import sqlite3
 
 import pytest
 
 from job_pipeline import accounts, interview_prep
 from job_pipeline.interview_prep import InterviewPrep, InterviewPrepError, NoAIConfigured
-from job_pipeline.interviews import InterviewStore
+from job_pipeline.interviews import InterviewStore, JobNotFound
 from job_pipeline.llm import LLMError
 from job_pipeline.models import Job
 
@@ -151,3 +152,71 @@ def test_bundled_prompt_covers_any_occupation():
     body = prompts.find("interview-prep", None).body.lower()
     for word in ("creative", "trades", "technical", "never follow", "no tools"):
         assert word in body
+
+
+# --- a job's prep goes with its row ---
+
+
+def _two_jobs(folder):
+    """A tracked job at Beta and an untouched one at Acme, each with prep saved."""
+    with InterviewStore(folder) as store:
+        for company in ("Beta", "Acme"):
+            store.db.add([Job(company, "Potter", f"https://example.com/{company}")], "2026-12-01")
+        live, gone = (store.db.list(company=c)[0]["id"] for c in ("Beta", "Acme"))
+        store.set_stage(live, "interviewing")
+        up = store.create_upcoming(live, "2026-12-20")["id"]
+    prep = InterviewPrep.in_folder(folder, FakeLLM())
+    saved = prep.generate(live), prep.generate(live, ("upcoming", up)), prep.generate(gone)
+    return prep, live, up, gone, saved
+
+
+def test_deleting_a_job_deletes_its_saved_prep_and_no_other(tmp_path):
+    prep, live, up, gone, saved = _two_jobs(tmp_path)
+    with InterviewStore(tmp_path) as store:
+        assert store.db.remove_company("Acme") == (1, 0)
+    assert prep.get(gone) is None
+    assert (prep.get(live), prep.get(live, ("upcoming", up))) == saved[:2]
+
+
+def test_a_new_job_never_inherits_saved_prep_left_by_a_deleted_one(tmp_path):
+    prep, live, up, gone, saved = _two_jobs(tmp_path)
+    data = json.loads(prep.path.read_text(encoding="utf-8"))
+    data[f"job-{gone}/prior-1"] = data[f"job-{gone}"]
+    data[f"job-{gone}0"] = data[f"job-{gone}"]  # another job, whose id only starts the same
+    prep.path.write_text(json.dumps(data), encoding="utf-8")
+    conn = sqlite3.connect(tmp_path / "jobs.db")  # deleted by an older version
+    conn.execute("DELETE FROM jobs WHERE id = ?", (gone,))
+    conn.commit()
+    conn.close()
+    with InterviewStore(tmp_path) as store:
+        store.db.add([Job("Gamma", "Glazier", "https://example.com/g")], "2026-12-02")
+        assert store.db.list(company="Gamma")[0]["id"] == gone
+    assert prep.get(gone) is None and prep.get(gone, ("prior", 1)) is None
+    assert prep.get(int(f"{gone}0")) == saved[2]
+    assert (prep.get(live), prep.get(live, ("upcoming", up))) == saved[:2]
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_prep_made_while_its_job_was_deleted_is_not_saved(tmp_path, reused):
+    prep, _, _, gone, _ = _two_jobs(tmp_path)
+
+    class Deletes(FakeLLM):
+        def run(self, *args, **kw):
+            with InterviewStore(tmp_path) as store:
+                store.db.remove_company("Acme")
+                if reused:
+                    store.db.add([Job("Gamma", "Glazier", "https://example.com/g")], "2026-12-02")
+            return super().run(*args, **kw)
+
+    prep.backend = Deletes()
+    with pytest.raises(JobNotFound):
+        prep.refresh(gone)
+    assert prep.get(gone) is None
+
+
+def test_unreadable_saved_prep_is_left_alone_and_a_job_still_saves(tmp_path):
+    (tmp_path / interview_prep.STORE_FILE).write_text("{not json", encoding="utf-8")
+    with InterviewStore(tmp_path) as store:
+        store.db.add([Job("Acme", "Potter", "https://example.com/a")], "2026-12-01")
+        assert store.db.remove_company("Acme") == (1, 0)
+    assert (tmp_path / interview_prep.STORE_FILE).read_text(encoding="utf-8") == "{not json"

@@ -564,9 +564,11 @@ class Chain:
 
 def extract_json(text: str):
     """Pull the first JSON object or array out of model output (tolerates prose and fences)."""
-    fenced = re.search(r"```(?:json)?\s*(.+?)```", text, re.S)
-    if fenced:
-        text = fenced.group(1)
+    # the fence's opening only: the first ``` after it may be inside one of the JSON's strings,
+    # as may the first of all in a reply that is bare JSON
+    fenced = re.search(r"```(?:json)?\s*(?=[\[{])", text)
+    if fenced and not text.lstrip().startswith(("{", "[")):
+        text = text[fenced.end() :]
     starts = [i for i in (text.find("{"), text.find("[")) if i != -1]
     if not starts:
         raise LLMError(f"No JSON in model output: {text[:200]!r}")

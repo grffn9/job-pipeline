@@ -868,10 +868,11 @@ function actionsFor(job) {
   return out;
 }
 
-// A job you started on (moved its status on, or had its packet built) can go too, but its
-// confirm says what goes with it: it was the record of that application.
+// A job you started on (its status moved on, or it has a packet, a stage, an interview or notes:
+// db.started) can go too, but its confirm says what goes with it: it was the record of that
+// application.
 function isStarted(job) {
-  return job.status !== "new" || Boolean(job.can_open);
+  return Boolean(job.started) || job.status !== "new" || Boolean(job.can_open);
 }
 
 // The jobs a confirm names, one per line, up to 12.
@@ -885,7 +886,7 @@ async function removeJob(job) {
   const record = isStarted(job)
     ? `
 
-You've marked it ${job.status}: it leaves the table with what you recorded on it ` +
+${job.status === "new" ? "You've started on it" : `You've marked it ${job.status}`}: it leaves the table with what you recorded on it ` +
       "(its packet's files stay)."
     : "";
   const ok = window.confirm(
