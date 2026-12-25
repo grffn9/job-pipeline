@@ -1,11 +1,12 @@
 """Tailored interview practice questions and preparation advice for one job.
 
-The prompt (prompt_files/interview-prep.md) is built from the job posting, the user's profile and
-application packet text when present, and the job's stage and logged interviews
-(`interviews.InterviewStore`). The call goes through the AI backend's `run`, the llm.py entry
-point (`llm.Backend`/`Chain` or `router.Router`), so its ledger, budget and pause rules apply;
-nothing here logs prompt text. Posting text is untrusted, so the call is made with tools off
-(`web=False`) under a task the router only gives to sandboxed models.
+The prompt (prompt_files/interview-prep.md) is built from the job posting (the packet's saved copy,
+else read again), the user's setup survey, resume folder and application packet text when present,
+and the job's stage and logged interviews (`interviews.InterviewStore`). The call goes through the
+AI backend's `run`, the llm.py entry point (`llm.Backend`/`Chain` or `router.Router`), so its
+ledger, budget and pause rules apply; nothing here logs prompt text. Posting text is untrusted, so
+the call is made with tools off (`web=False`) under a task the router only gives to sandboxed
+models.
 
 Results are saved in `profiles/<key>/interview_prep.json`, keyed by job and interview entry, so
 one user's prep is never read from another's folder.
@@ -13,11 +14,12 @@ one user's prep is never read from another's folder.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import accounts, apply, prep_file, prompts
+from . import accounts, apply, prep_file, prompts, survey_background
 from .db import JobNotFound
 from .interviews import InterviewError, InterviewStore
 from .llm import NO_AI, AISetupRequired, LLMError, extract_json, user_backend
@@ -31,16 +33,19 @@ __all__ = [
     "entry_key",
 ]
 
+log = logging.getLogger(__name__)
+
 PROMPT = "interview-prep"
 # The router's untrusted, no-tools task: pasted posting text is only ever read, never acted on.
 TASK = "read_posting"
 POSTING_CHARS = 12_000
-BACKGROUND_CHARS = 8_000
+BACKGROUND_CHARS = 8_000  # of each source: the survey, the resume folder and the packet
 QUESTION_CHARS = 600
 MAX_QUESTIONS = 20
 MAX_ADVICE = 12
 TEXT_SUFFIXES = (".md", ".txt", ".docx")
 KINDS = ("upcoming", "prior")
+ReadPosting = Callable[[dict], str]  # a DB row -> its posting's text, "" when it can't be read
 
 
 class InterviewPrepError(RuntimeError):
@@ -70,14 +75,54 @@ def _read_text(path: Path) -> str:
         return ""
 
 
-def _folder_text(folder: Path, limit: int) -> str:
-    if not folder.is_dir():
-        return ""
+def _folder_text(paths: Iterable[Path], limit: int) -> str:
     parts: list[str] = []
-    for path in sorted(folder.rglob("*")):
-        if path.is_file() and path.suffix.lower() in TEXT_SUFFIXES and (t := _read_text(path)):
+    for path in sorted(paths):
+        if path.suffix.lower() in TEXT_SUFFIXES and (t := _read_text(path)):
             parts.append(f"[{path.name}]\n{t.strip()}")
     return "\n\n".join(parts)[:limit]
+
+
+def _own_files(folder: Path, *, deep: bool = False) -> list[Path]:
+    """The files in folder (and, with deep, in the folders under it) that really are inside it:
+    a link an agent left there could lead to another account's files."""
+    if not folder.is_dir():
+        return []
+    root = folder.resolve()
+    found = folder.rglob("*") if deep else folder.iterdir()
+    return [p for p in found if p.is_file() and p.resolve().is_relative_to(root)]
+
+
+def _packet_folder(job: dict, applications: Path) -> Path | None:
+    """The job's packet folder, None when it has none. The name stored when it was built comes
+    first, whatever the job's status: one made from its title and company is another folder's
+    once either is corrected."""
+    root = applications.resolve()
+    for name in (str(job.get("packet") or ""), apply.packet_for(job)):
+        folder = applications / name
+        if name and folder.is_dir() and folder.resolve().parent == root:
+            return folder
+    return None
+
+
+def _saved_posting(packet: Path) -> str:
+    """The posting in the packet's job_description.md, "" when there is none. In the stub a build
+    leaves for a posting it couldn't read, only what was pasted below its line."""
+    path = packet / apply.DESCRIPTION
+    if path not in _own_files(packet):
+        return ""
+    text = _read_text(path)
+    if apply.STUB_MARKER in text:
+        text = text.split(apply.STUB_MARKER, 1)[1].partition("\n")[2]
+    return text.strip()
+
+
+def _read_again(job: dict, read_posting: ReadPosting | None) -> str:
+    try:
+        return read_posting(job) if read_posting else ""
+    except Exception:  # noqa: BLE001 - prep without the posting is better than none
+        log.warning("couldn't read job %s's posting for its prep", job["id"], exc_info=True)
+        return ""
 
 
 def _line(label: str, value: object) -> str:
@@ -136,7 +181,7 @@ def build_prompt(
     ]
     values = {
         "job": _job_block(job, stage, posting_text),
-        "background": background.strip()[:BACKGROUND_CHARS],
+        "background": background.strip(),
         "interviews": "\n".join(entries) or "No interviews are logged for this job yet.",
     }
     return prompts.render(prompts.find(PROMPT, folder), values)
@@ -270,10 +315,11 @@ class InterviewPrep:
         interview: tuple[str, int] | None = None,
         *,
         posting_text: str = "",
+        read_posting: ReadPosting | None = None,
     ) -> dict:
         """The saved prep, or new prep when there is none yet."""
         return self.get(job_id, interview) or self.refresh(
-            job_id, interview, posting_text=posting_text
+            job_id, interview, posting_text=posting_text, read_posting=read_posting
         )
 
     def refresh(
@@ -282,9 +328,12 @@ class InterviewPrep:
         interview: tuple[str, int] | None = None,
         *,
         posting_text: str = "",
+        read_posting: ReadPosting | None = None,
     ) -> dict:
         """Ask the AI again and replace the saved prep. JobNotFound, and nothing saved, when the
-        job was deleted while the AI was answering."""
+        job was deleted while the AI was answering. Without posting_text, the posting is the one
+        saved in the job's packet, else what read_posting reads; prep is made without one when
+        neither has it."""
         self._require_ai()
         with InterviewStore(self.paths.db) as store:
             job = store.db.get(job_id)
@@ -297,11 +346,13 @@ class InterviewPrep:
                 e.get("id") == iid for e in (upcoming if kind == "upcoming" else prior)
             ):
                 raise InterviewError(f"No {kind} interview {iid} for job {job_id}")
+        packet = _packet_folder(job, self.paths.applications)
+        posting_text = posting_text or (_saved_posting(packet) if packet else "")
         prompt = build_prompt(
             job,
             stage=stage,
-            posting_text=posting_text,
-            background=self._background_text(job),
+            posting_text=posting_text or _read_again(job, read_posting),
+            background=self._background_text(packet),
             upcoming=upcoming,
             prior=prior,
             target=interview,
@@ -326,14 +377,17 @@ class InterviewPrep:
             data[entry_key(job_id, *(interview or (None, None)))] = result
         return result
 
-    def _background_text(self, job: dict) -> str:
-        """The user's own profile (resume sources) and this job's packet text, when present."""
-        profile = _folder_text(self.paths.resume, BACKGROUND_CHARS)
-        name = apply.packet_name(job["id"], job.get("company", ""), job.get("title", ""))
-        packet = _folder_text(self.paths.applications / name, BACKGROUND_CHARS)
-        parts = []
-        if profile:
-            parts.append(f"Profile:\n{profile}")
-        if packet:
-            parts.append(f"Application packet:\n{packet}")
-        return "\n\n".join(parts)
+    def _background_text(self, packet: Path | None) -> str:
+        """The user's own profile (survey answers and resume sources) and the job's packet
+        documents, when present."""
+        documents = _own_files(packet) if packet else []
+        parts = {
+            "Profile": survey_background.read(self.paths.onboarding, BACKGROUND_CHARS),
+            "Resume files": _folder_text(
+                _own_files(self.paths.resume, deep=True), BACKGROUND_CHARS
+            ),
+            "Application packet": _folder_text(
+                (p for p in documents if p.name != apply.DESCRIPTION), BACKGROUND_CHARS
+            ),
+        }
+        return "\n\n".join(f"{label}:\n{text}" for label, text in parts.items() if text)
