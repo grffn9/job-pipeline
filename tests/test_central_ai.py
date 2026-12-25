@@ -1,6 +1,7 @@
 """A person's AI from their profile in the portal (central_ai), asked of a fake ai-profiles
 server on this computer: no test reaches a real one, or a real provider."""
 
+import contextlib
 import json
 import logging
 import os
@@ -264,23 +265,33 @@ def test_one_persons_requests_wait_for_the_answer_already_on_its_way(service, pr
 
 
 def test_a_reply_that_trickles_in_is_given_up_on(clock):
+    given_up = threading.Event()
     with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(10)
 
         def trickle():
             conn, _ = listener.accept()
-            with conn:
+            # The client may close the connection first: its abandoned request has a timeout too.
+            with conn, contextlib.suppress(ConnectionError):
                 conn.recv(9999)
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
                 for _ in range(8):  # each well inside the limit, together far past it
-                    time.sleep(0.3)
+                    if given_up.wait(0.3):
+                        return
                     conn.sendall(b" ")
 
-        threading.Thread(target=trickle, daemon=True).start()
+        server = threading.Thread(target=trickle, daemon=True)
+        server.start()
         url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         started = time.monotonic()
-        with pytest.raises(central_ai.ProfileUnreachable):
-            central_ai.Profiles(url, TOKEN, timeout=0.5, clock=clock).of(EMAIL)
-        assert time.monotonic() - started < 1.5
+        try:
+            with pytest.raises(central_ai.ProfileUnreachable):
+                central_ai.Profiles(url, TOKEN, timeout=0.5, clock=clock).of(EMAIL)
+            assert time.monotonic() - started < 1.5
+        finally:
+            given_up.set()
+            server.join(15)
+        assert not server.is_alive()
 
 
 # --- an account whose AI is in its profile ---
