@@ -104,6 +104,18 @@ def test_scan_writes_to_db_and_reruns_add_nothing(project):
         assert len(db.list()) == 2
 
 
+def test_a_scan_that_cant_tick_the_checklist_warns_and_goes_on(project, monkeypatch, capsys):
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    db_path = project / "jobs.db"
+    with file_lock.locked(project / "companies.md"):
+        assert run(project, "scan", "--db", str(db_path)) == 0
+    with JobDB(db_path) as db:
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}
+    out = capsys.readouterr().out
+    assert "warning: can't tick Acme" in out and "warning: can't tick Zeta" in out
+    assert "- [ ] Acme" in (project / "companies.md").read_text(encoding="utf-8")
+
+
 def test_scan_db_path_from_env_then_default(project, monkeypatch):
     monkeypatch.setenv("JOB_PIPELINE_DB", str(project / "env.db"))
     assert run(project, "scan", "--only", "Acme") == 0
