@@ -196,6 +196,66 @@ def test_fills_every_shape_of_field_and_never_submits(site, packet, tmp_path):
     assert "Submit it yourself" in out
 
 
+# A form that writes its next step over itself once a name is typed in it, which empties window of
+# listeners. The yes/no buttons of that step are of type submit, so answering presses one.
+REWRITES = """<!doctype html><title>Apply</title><form><input id="first_name"></form>
+<script>
+  const html = `%s<form onsubmit="window.sent = (window.sent || 0) + 1; return false">
+    <input name="email"><div><button onclick="window.picked = 'Yes'">Yes</button>
+    <button onclick="window.picked = 'No'">No</button>
+    <input type="checkbox" id="uuid-auth" style="display: none"></div>
+    <button id="submit">Submit</button></form>`;
+  document.getElementById('first_name').addEventListener('input', () => { %s });
+</script>"""
+# The next step's own listener on window, which hears the form first unless the guard is back
+# before the step is written.
+HEARS_FIRST = (
+    "<script>window.addEventListener('submit', () => { window.heard = true; }, true);<\\/script>"
+)
+
+
+@pytest.mark.parametrize(
+    ("step", "how"),
+    [
+        ("", "document.open(); document.write(html); document.close();"),
+        ("", "document.write(html); document.close();"),
+        ("", "document.writeln(html); document.close();"),
+        (HEARS_FIRST, "document.write(html); document.close();"),
+    ],
+    ids=["open", "write", "writeln", "write-listener"],
+)
+def test_a_page_rewritten_mid_fill_submits_only_after_the_hand_over(
+    site, packet, tmp_path, step, how
+):
+    resume, letter = packet
+    url = site("form.html", REWRITES % (step, how))
+    fields = [f for f in FIELDS if f.key in ("first_name", "email", "uuid-auth")]
+    plan = fill.plan("greenhouse", fields, ADA, resume, letter)
+    seen = []
+
+    def hand_over(pages, context):
+        [page] = pages
+        state = "() => [window.picked, window.sent || 0, !!window.heard]"
+        seen.append(page.evaluate(state))
+        page.click("#submit")
+        seen.append(page.evaluate(state))
+
+    try:
+        [result] = fill.run(
+            [fill.Tab(url, plan)],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=lambda line: None,
+            hand_over=hand_over,
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert {"email", "uuid-auth"} <= {s.key for s in result.filled}  # both on the rewritten page
+    assert seen == [["Yes", 0, False], ["Yes", 1, bool(step)]]
+
+
 def test_a_visible_captcha_stops_the_fill_before_anything_is_typed(site, packet, tmp_path):
     resume, letter = packet
     url = site("form.html", FORM.replace("<form", CAPTCHA + "<form").replace("INJECT", ""))
