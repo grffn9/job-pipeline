@@ -2,13 +2,15 @@
 
 Every adapter takes the prompt and whether to search the web, and returns the model's text as
 a Reply, which also says how many tokens (and web searches) the call used, for the budgets. A
-failure is an LLMError; a rate or usage limit is a LimitError, so the router pauses that account
-and moves on without counting it. Keys are read from the environment at call time and never put
-in an error message, even when the provider's own words quote one (_keyless).
+failure is an LLMError, whose `used` says the same of a failed call that reported it; a rate or
+usage limit is a LimitError, so the router pauses that account and moves on without counting it.
+Keys are read from the environment at call time and never put in an error message, even when the
+provider's own words quote one (_keyless).
 """
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import json
@@ -77,6 +79,12 @@ def _billed(value) -> float | None:
     return float(value) if 0 <= value < float("inf") else None
 
 
+def _after(error: LLMError, used: Reply) -> LLMError:
+    """error, carrying what its call used before it failed."""
+    error.used = used
+    return error
+
+
 class Answers(dict):
     """A decision model's answers, plus the input tokens it billed."""
 
@@ -142,6 +150,29 @@ def _keyless(run):
     return keyless
 
 
+def _mb_used(res: dict, searches: int = 0, text: str = "") -> Reply:
+    """text with what the bridge says a call used; billedUsd is the provider's own figure."""
+    return Reply.of(
+        text, res.get("inputTokens"), res.get("outputTokens"), searches, res.get("billedUsd")
+    )
+
+
+def _mb_error(e: model_backends.ModelBackendsError) -> LLMError:
+    """A bridge error from `run` as the LimitError, MissingError or LLMError it stands for."""
+    msg = str(e)
+    low = msg.lower()
+    if e.kind == "rate_limit":
+        return LimitError(msg, e.retry_after)
+    signed_out = ("is not set", "not found", "not installed", "sign in", "not logged in", "login")
+    if e.kind == "auth" and any(t in low for t in signed_out):
+        return MissingError(msg)
+    if e.kind == "unavailable" and any(
+        t in low for t in ("could not start", "not found", "isn't installed")
+    ):
+        return MissingError(msg)
+    return LLMError(msg)
+
+
 def _mb_run(
     spec,
     prompt: str,
@@ -177,31 +208,13 @@ def _mb_run(
             timeout=TIMEOUT,
         )
     except model_backends.ModelBackendsError as e:
-        msg = str(e)
-        low = msg.lower()
-        if e.kind == "rate_limit":
-            raise LimitError(msg, e.retry_after) from None
-        if e.kind == "auth" and any(
-            t in low
-            for t in (
-                "is not set",
-                "not found",
-                "not installed",
-                "sign in",
-                "not logged in",
-                "login",
-            )
-        ):
-            raise MissingError(msg) from None
-        if e.kind == "unavailable" and any(
-            t in low for t in ("could not start", "not found", "isn't installed")
-        ):
-            raise MissingError(msg) from None
-        raise LLMError(msg) from None
-    text = str(res.get("text") or "")
-    if not text.strip():
-        raise LLMError(f"{spec.model or spec.id} returned nothing")
-    return Reply.of(text, res.get("inputTokens", 0), res.get("outputTokens", 0), searches)
+        # its searches are billed only if the provider got as far as reporting usage
+        used = _mb_used(e.used, searches if e.used else 0)
+        raise _after(_mb_error(e), used) from None
+    reply = _mb_used(res, searches, str(res.get("text") or ""))
+    if not reply.strip():
+        raise _after(LLMError(f"{spec.model or spec.id} returned nothing"), reply)
+    return reply
 
 
 def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
@@ -220,15 +233,13 @@ def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
             **extra,
         )
     except model_backends.ModelBackendsError as e:
-        if e.kind == "rate_limit":
-            raise LimitError(str(e), e.retry_after) from None
-        raise LLMError(str(e)) from None
-    text = str(res.get("text") or "")
-    if not text.strip():
-        raise LLMError(f"{spec.model} returned nothing")
-    return Reply.of(
-        text, res.get("inputTokens", 0), res.get("outputTokens", 0), res.get("searches", 0)
-    )
+        limited = e.kind == "rate_limit"
+        error = LimitError(str(e), e.retry_after) if limited else LLMError(str(e))
+        raise _after(error, _mb_used(e.used, e.used.get("searches", 0))) from None
+    reply = _mb_used(res, res.get("searches", 0), str(res.get("text") or ""))
+    if not reply.strip():
+        raise _after(LLMError(f"{spec.model} returned nothing"), reply)
+    return reply
 
 
 # ---------------------------------------------------------------- CLI
@@ -254,6 +265,32 @@ def run_cli(spec, prompt: str, web: bool) -> str:
 # ---------------------------------------------------------------- Claude API
 
 
+# Refusal categories billed even when Claude declines before any output. In any other, the reply
+# reports its tokens but isn't billed for them (platform.claude.com, "Refusals and fallback
+# pricing"). The bridge has the same list.
+BILLED_REFUSALS = ("bio", "frontier_llm", "reasoning_extraction")
+
+
+def _refusal_category(message) -> str | None:
+    details = message.stop_details
+    return getattr(details, "category", None) if details else None
+
+
+def _count(used: dict, message) -> None:
+    """Add what one Messages API turn is billed for to used."""
+    if (
+        message.stop_reason == "refusal"
+        and not message.content
+        and _refusal_category(message) not in BILLED_REFUSALS
+    ):
+        return
+    usage = getattr(message, "usage", None)
+    used["input_tokens"] += getattr(usage, "input_tokens", 0) or 0
+    used["output_tokens"] += getattr(usage, "output_tokens", 0) or 0
+    tools = getattr(usage, "server_tool_use", None)
+    used["searches"] += getattr(tools, "web_search_requests", 0) or 0
+
+
 @_keyless
 def run_anthropic(spec, prompt: str, web: bool) -> str:
     """One Messages API call, streamed, with the server-side web search tool when web is set.
@@ -276,6 +313,15 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
             web_tool=spec.web_tool or "web_search_20260209",
             key_name=spec.api_key_env,
         )
+    used = {"input_tokens": 0, "output_tokens": 0, "searches": 0}
+    try:
+        return Reply.of(_claude_text(spec, prompt, web, key, used), **used)
+    except LLMError as e:
+        raise _after(e, Reply.of("", **used)) from None
+
+
+def _claude_text(spec, prompt: str, web: bool, key: str, used: dict) -> str:
+    """run_anthropic's call through the SDK, adding each turn's usage to used as it ends."""
     import anthropic  # only here: the SDK is thousands of modules, slow to load the first time
 
     client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT)
@@ -286,16 +332,17 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
         request["tools"] = [{"type": tool, "name": "web_search", "max_uses": WEB_SEARCHES}]
     if spec.effort:
         request["output_config"] = {"effort": spec.effort}
-    used = {"input_tokens": 0, "output_tokens": 0, "searches": 0}
     try:
         for _ in range(MAX_CONTINUATIONS):
             with client.messages.stream(messages=messages, **request) as stream:
-                message = stream.get_final_message()
-            usage = getattr(message, "usage", None)
-            used["input_tokens"] += getattr(usage, "input_tokens", 0) or 0
-            used["output_tokens"] += getattr(usage, "output_tokens", 0) or 0
-            tools = getattr(usage, "server_tool_use", None)
-            used["searches"] += getattr(tools, "web_search_requests", 0) or 0
+                try:
+                    message = stream.get_final_message()
+                except (anthropic.APIStatusError, anthropic.APIConnectionError):
+                    # broken off partway: what it had reported by then (nothing, if it hadn't begun)
+                    with contextlib.suppress(AssertionError):
+                        _count(used, stream.current_message_snapshot)
+                    raise
+            _count(used, message)
             if message.stop_reason != "pause_turn":
                 break
             messages = [*messages, {"role": "assistant", "content": message.content}]
@@ -314,15 +361,14 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
     except anthropic.APIConnectionError as e:
         raise LLMError(f"couldn't reach the Claude API: {type(e).__name__}") from None
     if message.stop_reason == "refusal":
-        details = message.stop_details
-        category = getattr(details, "category", None) if details else None
-        raise LLMError(f"{spec.model} declined the request ({category or 'no category'})")
+        category = _refusal_category(message) or "no category"
+        raise LLMError(f"{spec.model} declined the request ({category})")
     if message.stop_reason == "max_tokens":
         raise LLMError(f"{spec.model} ran out of output tokens")
     text = "".join(block.text for block in message.content if block.type == "text")
     if not text.strip():
         raise LLMError(f"{spec.model} returned nothing")
-    return Reply.of(text, **used)
+    return text
 
 
 # ---------------------------------------------------------------- HTTP APIs
@@ -384,23 +430,25 @@ def run_openai(spec, prompt: str, web: bool) -> str:
         {"Authorization": f"Bearer {key}"},
         spec.label or spec.model,
     )
-    try:
-        choice = reply["choices"][0]
-        text = choice["message"]["content"] or ""
-    except (KeyError, IndexError, TypeError):
-        raise LLMError(f"{spec.model} sent a reply with no message") from None
-    if choice.get("finish_reason") == "content_filter":
-        raise LLMError(f"{spec.model} declined the request")
-    if not text.strip():
-        raise LLMError(f"{spec.model} returned nothing")
-    usage = reply.get("usage") or {}
-    return Reply.of(
-        text,
+    usage = (reply.get("usage") if isinstance(reply, dict) else None) or {}
+    counts = (
         usage.get("prompt_tokens"),
         usage.get("completion_tokens"),
         1 if web else 0,
         usage.get("cost"),  # OpenRouter's billed USD, web searches included
     )
+    failed_used = Reply.of("", *counts) if usage else Reply()
+    try:
+        choice = reply["choices"][0]
+        text = choice["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        error = LLMError(f"{spec.model} sent a reply with no message")
+        raise _after(error, failed_used) from None
+    if choice.get("finish_reason") == "content_filter":
+        raise _after(LLMError(f"{spec.model} declined the request"), failed_used)
+    if not text.strip():
+        raise _after(LLMError(f"{spec.model} returned nothing"), failed_used)
+    return Reply.of(text, *counts)
 
 
 @_keyless
@@ -425,19 +473,21 @@ def run_gemini(spec, prompt: str, web: bool) -> str:
         spec.label or spec.model,
     )
     if block := (reply.get("promptFeedback") or {}).get("blockReason"):
-        raise LLMError(f"{spec.model} blocked the request ({block})")
+        raise LLMError(f"{spec.model} blocked the request ({block})")  # not billed
+    usage = reply.get("usageMetadata") or {}
+    out = (usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0)
+    used = Reply.of("", usage.get("promptTokenCount"), out)
     candidates = reply.get("candidates") or []
     if not candidates:
-        raise LLMError(f"{spec.model} returned nothing")
+        raise _after(LLMError(f"{spec.model} returned nothing"), used)
     if candidates[0].get("finishReason") == "SAFETY":
-        raise LLMError(f"{spec.model} declined the request (safety filters)")
+        error = LLMError(f"{spec.model} declined the request (safety filters)")
+        raise _after(error, Reply.of("", used.input_tokens))  # its output isn't billed
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     if not text.strip():
-        raise LLMError(f"{spec.model} returned nothing")
-    usage = reply.get("usageMetadata") or {}
-    out = (usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0)
-    return Reply.of(text, usage.get("promptTokenCount"), out)
+        raise _after(LLMError(f"{spec.model} returned nothing"), used)
+    return Reply.of(text, used.input_tokens, used.output_tokens)
 
 
 # ---------------------------------------------------------------- decision models
@@ -456,10 +506,13 @@ def run_decision(spec, state: dict, questions: dict) -> dict:
         timeout=DECISION_TIMEOUT,
     )
     answers = reply.get("answers") if isinstance(reply, dict) else None
+    usage = (reply.get("usage") if isinstance(reply, dict) else None) or {}
+    tokens = int(usage.get("input_tokens") or 0)
     if not isinstance(answers, dict):
-        raise LLMError(f"{spec.label or spec.model} sent no answers")
+        error = LLMError(f"{spec.label or spec.model} sent no answers")
+        raise _after(error, Reply.of("", tokens))
     out = Answers(answers)
-    out.input_tokens = int((reply.get("usage") or {}).get("input_tokens") or 0)
+    out.input_tokens = tokens
     return out
 
 

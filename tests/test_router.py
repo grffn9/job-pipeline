@@ -724,6 +724,25 @@ def test_spend_is_counted_and_an_account_at_its_budget_is_skipped(keys):
     assert [b.id for b in r.ranked("classify")] == ["paid", "free"]
 
 
+@pytest.mark.parametrize("kind", [llm.LLMError, LimitError])
+def test_a_failed_calls_spend_is_counted_and_the_next_model_answers(keys, kind):
+    error = kind("ran out of output tokens")
+    error.used = Reply.of("", 100_000, 10_000, searches=5)
+    priced = api("paid", 9, price=20.0, account="claude", price_input=4.0, price_search=0.01)
+    r = limited([priced, api("free", 5, account="g")], Script(paid=error), ai_usage.Ledger())
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert r.ledger.spent("claude", 3600) == pytest.approx(0.65) == r.spent
+    assert r.failures == {"paid": 1}
+
+
+def test_an_unreadable_answers_spend_is_counted_once(keys):
+    script = Script(paid=Reply.of("no JSON here", 0, 100_000))
+    r = limited([api("paid", 9, price=20.0, account="claude")], script, ai_usage.Ledger())
+    with pytest.raises(llm.LLMError):
+        r.run("p", task="classify")
+    assert r.spent == pytest.approx(2.0)
+
+
 def test_when_every_model_is_resting_the_error_says_why(keys):
     ledger = ai_usage.Ledger()
     ledger.pause("claude", 600, "HTTP 429")
@@ -846,6 +865,104 @@ def test_claude_api_usage_adds_up_across_a_paused_turn(claude):
     claude.replies = [first, second]
     out = ai_adapters.run_anthropic(spec("anthropic"), "p", web=True)
     assert (out.input_tokens, out.output_tokens, out.searches) == (300, 30, 3)
+
+
+def _claude_usage(i=100, o=20, s=2):
+    tools = types.SimpleNamespace(web_search_requests=s)
+    return types.SimpleNamespace(input_tokens=i, output_tokens=o, server_tool_use=tools)
+
+
+@pytest.mark.parametrize(
+    "stop, category, empty, times",
+    [
+        ("max_tokens", None, False, 1),
+        ("pause_turn", None, False, ai_adapters.MAX_CONTINUATIONS),
+        ("end_turn", None, True, 1),
+        ("refusal", "cyber", False, 1),
+        ("refusal", "bio", True, 1),
+        ("refusal", "cyber", True, 0),  # declined before any output: not billed
+        ("refusal", None, True, 0),
+    ],
+)
+def test_a_failed_claude_call_carries_what_it_used(claude, stop, category, empty, times):
+    reply = message(stop, category=category)
+    reply.usage = _claude_usage()
+    if empty:
+        reply.content = []
+    claude.replies = [reply] * ai_adapters.MAX_CONTINUATIONS
+    with pytest.raises(llm.LLMError) as failed:
+        ai_adapters.run_anthropic(spec("anthropic"), "p", web=True)
+    used = failed.value.used
+    assert (used.input_tokens, used.output_tokens, used.searches) == (
+        100 * times, 20 * times, 2 * times)  # fmt: skip
+
+
+def test_a_claude_stream_that_breaks_carries_what_it_had_used(claude, monkeypatch):
+    sdk = sys.modules["anthropic"]
+    broke = sdk.APIStatusError("overloaded")
+    broke.message, broke.status_code = "overloaded", 529
+
+    class Broken:
+        current_message_snapshot = message(stop=None)
+        current_message_snapshot.usage = _claude_usage(100, 1, 0)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_final_message(self):
+            raise broke
+
+    monkeypatch.setattr(claude, "stream", lambda self, **request: Broken())
+    with pytest.raises(llm.LLMError, match="HTTP 529") as failed:
+        ai_adapters.run_anthropic(spec("anthropic"), "p", web=False)
+    assert (failed.value.used.input_tokens, failed.value.used.output_tokens) == (100, 1)
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [[], [{"message": {"content": ""}}],
+     [{"message": {"content": "x"}, "finish_reason": "content_filter"}]],
+)  # fmt: skip
+def test_a_failed_chat_completion_carries_what_it_cost(monkeypatch, choices):
+    monkeypatch.setenv("T_KEY", "k")
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 0.5}
+    fake_urlopen(monkeypatch, {"choices": choices, "usage": usage})
+    b = spec("openai", base_url="https://h/v1", web=True)
+    with pytest.raises(llm.LLMError) as failed:
+        ai_adapters.run_openai(b, "p", web=True)
+    used = failed.value.used
+    assert (used.input_tokens, used.output_tokens, used.searches, used.usd) == (1000, 100, 1, 0.5)
+
+
+@pytest.mark.parametrize(
+    "reply, tokens",
+    [
+        ({"candidates": []}, (4, 5)),
+        ({"candidates": [{"content": {"parts": []}}]}, (4, 5)),
+        ({"candidates": [{"finishReason": "SAFETY"}]}, (4, 0)),
+        ({"promptFeedback": {"blockReason": "OTHER"}}, (0, 0)),
+    ],
+)
+def test_a_failed_gemini_call_carries_what_it_used(monkeypatch, reply, tokens):
+    monkeypatch.setenv("T_KEY", "k")
+    counts = {"promptTokenCount": 4, "candidatesTokenCount": 2, "thoughtsTokenCount": 3}
+    fake_urlopen(monkeypatch, reply | {"usageMetadata": counts})
+    with pytest.raises(llm.LLMError) as failed:
+        ai_adapters.run_gemini(spec("gemini"), "p", web=True)
+    used = failed.value.used
+    assert (getattr(used, "input_tokens", 0), getattr(used, "output_tokens", 0)) == tokens
+
+
+def test_a_decision_model_that_sends_no_answers_still_counts_its_spend(keys, monkeypatch):
+    fake_urlopen(monkeypatch, {"usage": {"input_tokens": 1_000_000}})
+    jev = replace(JEV, account="or", price_input=0.042)
+    r = Router(TASKS, [api("a", 9), api("b", 8), jev], adapters={"fake": Script()},
+               deciders=("jev",), decide={"decisions": ai_adapters.run_decision})  # fmt: skip
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert r.ledger.spent("or", 60) == pytest.approx(0.042)
 
 
 def test_models_lists_what_can_run_and_why_not(monkeypatch, capsys):

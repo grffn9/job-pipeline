@@ -961,3 +961,192 @@ def test_only_the_routers_ledger_decides_what_a_limit_pauses(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _claude_turn(stop, usage, *, text="partial", category=None, broken=False):
+    """One streamed Messages API turn; broken ends it with an error event instead."""
+    start = {"id": "m", "type": "message", "role": "assistant", "model": "m", "content": [],
+             "stop_reason": None, "stop_sequence": None,
+             "usage": {"input_tokens": usage["input_tokens"], "output_tokens": 0}}  # fmt: skip
+    events = [{"type": "message_start", "message": start}]
+    if text:
+        events += [
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": text}},
+            {"type": "content_block_stop", "index": 0},
+        ]  # fmt: skip
+    if broken:
+        error = {"type": "overloaded_error", "message": "Overloaded"}
+        return _sse([*events, {"type": "error", "error": error}])
+    delta = {"stop_reason": stop, "stop_sequence": None}
+    if stop == "refusal":
+        delta["stop_details"] = {"type": "refusal", "category": category, "explanation": None}
+    return _sse([*events, {"type": "message_delta", "delta": delta, "usage": usage},
+                 {"type": "message_stop"}])  # fmt: skip
+
+
+def _replies(*bodies, content_type="text/event-stream"):
+    """A local provider that answers each POST with the next of bodies (an int: that HTTP
+    status), repeating the last."""
+    left = list(bodies)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = left.pop(0) if len(left) > 1 else left[0]
+            self.send_response(body if isinstance(body, int) else 200)
+            self.send_header("Content-Type", content_type)
+            self.end_headers()
+            self.wfile.write(b"{}" if isinstance(body, int) else body)
+
+    return _serve(Handler)
+
+
+TURN = {"input_tokens": 100, "output_tokens": 20, "server_tool_use": {"web_search_requests": 2}}
+USED = {"inputTokens": 100, "outputTokens": 20, "searches": 2}
+NOTHING = {"inputTokens": 0, "outputTokens": 0, "searches": 0}
+
+
+@pytest.mark.parametrize(
+    "turns, says, used",
+    [
+        ([("max_tokens", TURN, {})], "ran out of output tokens", USED),
+        ([("pause_turn", TURN, {})], "kept pausing", {k: 5 * n for k, n in USED.items()}),
+        ([("pause_turn", TURN, {}), 400], "HTTP 400", USED),
+        ([("", TURN, {"broken": True})], "APIError", NOTHING | {"inputTokens": 100}),
+        ([("refusal", TURN, {"category": "cyber"})], "declined", USED),
+        ([("refusal", TURN, {"category": "bio", "text": ""})], "declined", USED),
+        # before any output, only some categories are billed (the pricing page for refusals)
+        ([("refusal", TURN, {"category": "cyber", "text": ""})], "declined", NOTHING),
+        ([400], "HTTP 400", NOTHING),
+    ],
+)
+def test_the_real_bridge_says_what_a_failed_claude_web_search_used(
+    model_backends_on, turns, says, used
+):
+    bodies = [t if isinstance(t, int) else _claude_turn(t[0], t[1], **t[2]) for t in turns]
+    server = _replies(*bodies)
+    try:
+        with pytest.raises(model_backends.ModelBackendsError, match=says) as failed:
+            model_backends.web_run(
+                "anthropic", key=ANTHROPIC_KEY, model="m", prompt="p", max_tokens=100, searches=3,
+                web_tool="web_search_20260209",
+                base_url=f"http://127.0.0.1:{server.server_address[1]}",
+            )  # fmt: skip
+        assert failed.value.used == used
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    "reply, used",
+    [
+        ({"candidates": []}, NOTHING | {"inputTokens": 4, "outputTokens": 5}),
+        # a safety stop bills the prompt only, and a blocked prompt nothing (Gemini's billing docs)
+        ({"candidates": [{"finishReason": "SAFETY"}]}, NOTHING | {"inputTokens": 4}),
+        ({"promptFeedback": {"blockReason": "OTHER"}}, NOTHING),
+    ],
+)
+def test_the_real_bridge_says_what_a_failed_gemini_web_search_used(model_backends_on, reply, used):
+    counts = {"promptTokenCount": 4, "candidatesTokenCount": 2, "thoughtsTokenCount": 3}
+    server = _replies(
+        json.dumps(reply | {"usageMetadata": counts}).encode(), content_type="application/json"
+    )
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1beta"
+        with pytest.raises(model_backends.ModelBackendsError) as failed:
+            model_backends.web_run("gemini", key="AIza" + "e" * 35, model="g", prompt="p", url=url)
+        assert failed.value.used == used
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _openrouter_router(server, tmp_path, **kw):
+    spec = BackendSpec(
+        id="or-model", adapter="openai", account="openrouter", label="OR", model="some/model",
+        base_url=f"http://127.0.0.1:{server.server_address[1]}/v1",
+        api_key_env="OPENROUTER_API_KEY", key=OPENROUTER_KEY, web=True, sandboxed=True,
+        price_input=2, price_output=10, price_search=0.01, skills={"classify": 9, "scan_site": 9},
+    )  # fmt: skip
+    return Router(
+        {"classify": router.Task("classify"), "scan_site": router.Task("scan_site", web=True)},
+        [spec],
+        adapters={"openai": ai_adapters.run_openai},
+        ledger=router.Ledger(tmp_path / "ai-usage.jsonl"),
+    )
+
+
+@pytest.mark.parametrize("task", ["classify", "scan_site"])
+@pytest.mark.parametrize("cost, spent", [(0.5, 0.5), (0, 0), (None, 0.003)])
+@pytest.mark.parametrize("fails", [False, True])
+def test_an_openrouter_replys_billed_cost_is_recorded_through_model_backends(
+    tmp_path, model_backends_on, task, cost, spent, fails
+):
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100}
+    if cost is not None:
+        usage["cost"] = cost
+    elif task == "scan_site":
+        spent += 0.01  # the table's price for its search
+    chunks = [
+        {"choices": [{"delta": {"content": '{"ok": "é"}'}}]},
+        {"choices": [], "usage": usage},
+        *([{"error": {"message": "upstream died"}}] if fails else []),
+    ]
+    body = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\r\n\r\n" for c in chunks)
+    server = _replies((": OPENROUTER PROCESSING\n\n" + body + "data: [DONE]\n\n").encode())
+    try:
+        r = _openrouter_router(server, tmp_path)
+        if fails:
+            with pytest.raises(LLMError, match="upstream died"):
+                r.run("p", task=task)
+        else:
+            assert r.run("p", task=task) == '{"ok": "é"}'
+        assert r.ledger.spent("openrouter", 3600) == pytest.approx(spent)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_web_search_the_host_refused_costs_nothing(tmp_path, model_backends_on):
+    server = _replies(400)
+    try:
+        r = _openrouter_router(server, tmp_path)
+        with pytest.raises(LLMError, match="HTTP 400"):
+            r.run("p", task="scan_site")
+        assert r.spent == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("kind", ["unavailable", "rate_limit"])
+def test_a_failed_bridge_call_carries_what_it_used(fake_bridge, kind):
+    def fail(**kw):
+        used = {"inputTokens": 100, "outputTokens": 20, "searches": 2, "billedUsd": 0.25}
+        raise model_backends.ModelBackendsError(kind, "no", used=used)
+
+    spec = BackendSpec(id="a", adapter="anthropic", model="m", key=ANTHROPIC_KEY)
+    fake_bridge.handlers |= {"run": fail, "web_run": fail}
+    for web in (False, True):
+        with pytest.raises(LLMError) as failed:
+            ai_adapters.run_anthropic(spec, "p", web)
+        used = failed.value.used
+        assert (used.input_tokens, used.output_tokens, used.usd) == (100, 20, 0.25)
+        assert used.searches == (2 if web else 0)
+
+
+def test_an_empty_bridge_reply_carries_what_it_used(fake_bridge):
+    empty = {"text": " ", "inputTokens": 100, "outputTokens": 20}
+    fake_bridge.handlers |= {"run": lambda **kw: empty, "web_run": lambda **kw: empty}
+    spec = BackendSpec(id="a", adapter="anthropic", model="m", key=ANTHROPIC_KEY)
+    for web in (False, True):
+        with pytest.raises(LLMError, match="returned nothing") as failed:
+            ai_adapters.run_anthropic(spec, "p", web)
+        assert (failed.value.used.input_tokens, failed.value.used.output_tokens) == (100, 20)
