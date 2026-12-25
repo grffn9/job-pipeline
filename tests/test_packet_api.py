@@ -7,11 +7,14 @@ import zipfile
 from http import HTTPStatus
 from pathlib import Path
 
+import pytest
+from test_packet_upload import pdf_bytes
 from test_pages import failing, unavailable, write_pdf
 
 from job_pipeline import packet_api
 from job_pipeline.db import JobDB
 from job_pipeline.models import Job
+from job_pipeline.onboarding import ANSWERS_FILE, Onboarding
 
 GENERATED_REPLY = json.dumps(
     {
@@ -536,3 +539,125 @@ def test_approval_is_cleared_before_any_partial_write_failure(tmp_path, monkeypa
         packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)[0]
         == HTTPStatus.FORBIDDEN
     )
+
+
+# --- the background a prompt gets from the profile ---
+
+
+def _save_survey(folder: Path, **answers) -> Onboarding:
+    survey = Onboarding(folder / "onboarding")
+    survey.folder.mkdir(parents=True, exist_ok=True)
+    (survey.folder / ANSWERS_FILE).write_text(json.dumps({"answers": answers}), encoding="utf-8")
+    return survey
+
+
+SURVEY = {
+    "personal": {
+        "name": "Ada Lovelace",
+        "email": "ada@example.com",
+        "city": "Exampleville",
+        "state": "VT",
+    },
+    "education": {"college": "Example Trade School", "majors": "Ceramics"},
+    "companies": [{"name": f"Unwanted Corp {n}", "why": "x" * 60} for n in range(200)],
+    "experiences": [{"title": "Studio potter", "description": "Fired 200 pieces."}],
+    "links": {"portfolio": "https://ada.example/work"},
+    "priorities": ["pay-ranked-first"],
+}
+
+
+def _generate_prompt(folder: Path, job_id: int) -> str:
+    ai = FakeAI()
+    status, body = packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=ai, ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.OK, body
+    return ai.calls[0]["prompt"]
+
+
+def _docx(tmp_path: Path, text: str) -> bytes:
+    path = tmp_path / "made.docx"
+    packet_api._write_docx(path, text)
+    return path.read_bytes()
+
+
+def test_a_long_company_list_never_displaces_the_persons_experience(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    survey = _save_survey(folder, **SURVEY)
+    survey.save_file("resume", "mine.docx", _docx(tmp_path, "Threw pots at Kiln House."))
+    prompt = _generate_prompt(folder, job_id)
+    for part in ("Studio potter", "Fired 200 pieces.", "Example Trade School", "Ceramics",
+                 "Threw pots at Kiln House.", "Experience: 3 years Python/ML."):  # fmt: skip
+        assert part in prompt
+    assert "Unwanted Corp" not in prompt and "pay-ranked-first" not in prompt
+
+
+def test_the_contact_details_reach_the_prompt(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    _save_survey(folder, **SURVEY)
+    (folder / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\nphone: 555-0100\n"
+        "links:\n  github: https://github.example/jane\n"
+        "work_authorization:\n  authorized: true\n",
+        encoding="utf-8",
+    )
+    prompt = _generate_prompt(folder, job_id)
+    for part in ("Jane", "Doe", "jane@example.com", "555-0100", "https://github.example/jane",
+                 "work_authorization.authorized: yes",
+                 "Exampleville, VT", "https://ada.example/work"):  # fmt: skip
+        assert part in prompt
+    assert "ada@example.com" not in prompt  # the profile file's own value wins
+
+
+@pytest.mark.parametrize("profile", [None, "first_name: [unclosed", "- a list"])
+def test_the_survey_gives_the_contact_details_without_a_usable_profile_file(tmp_path, profile):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    _save_survey(folder, **SURVEY)
+    if profile is None:
+        (folder / "applicant.yaml").unlink()
+    else:
+        (folder / "applicant.yaml").write_text(profile, encoding="utf-8")
+    prompt = _generate_prompt(folder, job_id)
+    for part in ("Ada", "Lovelace", "ada@example.com", "Fired 200 pieces."):
+        assert part in prompt
+
+
+def test_a_profile_file_alone_gives_its_work_history_and_skills(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    with (folder / "applicant.yaml").open("a", encoding="utf-8") as f:
+        f.write(
+            "skills: [glazing]\nlicenses: 'Kiln Operator #12'\nwork_history:\n"
+            "  - Apprentice potter\n  - title: Kiln tech\n    description: Ran two kilns.\n"
+        )
+    prompt = _generate_prompt(folder, job_id)
+    for part in ("glazing", "Kiln Operator #12", "Apprentice potter", "Kiln tech",
+                 "Ran two kilns."):  # fmt: skip
+        assert part in prompt
+
+
+def test_long_experiences_and_resume_files_leave_room_for_each_other(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    jobs = [{"title": f"Role {n}", "description": f"{n} " * 2000} for n in range(25)]
+    survey = _save_survey(folder, **{**SURVEY, "experiences": jobs})
+    survey.save_file("resume", "mine.txt", b"Uploaded resume line. " * 2000)
+    prompt = _generate_prompt(folder, job_id)
+    assert all(f"Role {n}" in prompt for n in range(25))
+    for part in ("Uploaded resume line.", "Experience: 3 years Python/ML.", "jane@example.com"):
+        assert part in prompt
+    assert len(prompt) < 20_000
+
+
+def test_an_unreadable_uploaded_resume_is_left_out(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    survey = _save_survey(folder, **SURVEY)
+    survey.save_file("resume", "mine.docx", _docx(tmp_path, "Gone."))
+    (survey.folder / "resume.docx").write_bytes(b"not a document")
+    prompt = _generate_prompt(folder, job_id)
+    assert "Fired 200 pieces." in prompt and "not a document" not in prompt
+
+
+def test_an_uploaded_pdf_resumes_text_is_included(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    survey = _save_survey(folder, **SURVEY)
+    survey.save_file("resume", "mine.pdf", pdf_bytes("Threw pots at Kiln House."))
+    assert "Threw pots at Kiln House." in _generate_prompt(folder, job_id)
