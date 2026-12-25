@@ -5,13 +5,18 @@ here works on the same `profiles/<key>/` folder (accounts.own_paths) it always h
 one SQLite file, `users.db` in the profiles folder, holding only what signing in needs:
 
 - users: each account's email, name, password hash (scrypt, salted), whether the owner turned
-  it off, and when it was made and last signed in;
+  it off, whether its email is verified, and when it was made and last signed in;
 - sessions: a SHA-256 of each signed-in browser's cookie token and when it expires;
-- codes: a SHA-256 of each invite code (to make an account) and reset code (to set a new
-  password), one of each per email, made by the owner and good for CODE_SECONDS;
+- codes: a SHA-256 of each invite code (to make an account), reset code (to set a new password)
+  and verify code, one of each kind per email. A code the server mailed is a kind of its own
+  (MAILED_*), since only its use shows that the person reads that mailbox: it verifies the email;
 - failures: failed sign-ins per email, so a guesser waits after MAX_FAILURES.
 
-Two limits live in this process's memory instead (`AddressLimit`, `HASH_SLOTS`): each client
+An account whose email isn't verified (every one made before this, or with a code the owner
+handed over) works the same, except that nobody can have a reset link mailed to it.
+
+Some limits live in this process's memory instead (`AddressLimit`, `MailLimit`, `HASH_SLOTS`):
+each account asks for at most MAX_MAILS emails per MAIL_WINDOW, each client
 address gets MAX_ADDRESS_TRIES sign-in, sign-up and reset tries per ADDRESS_WINDOW, whatever
 emails it tries, and at most HASH_SLOTS scrypt hashes run at once across all requests, so a
 flood can't use up the server's memory. A restart forgets the first, which only gives a guesser
@@ -59,7 +64,13 @@ MAX_EMAIL = 254
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 # scrypt's cost: 16 MB and about 50 ms a hash, OWASP's minimum for it.
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
-INVITE, RESET = "invite", "reset"
+INVITE, RESET, VERIFY = "invite", "reset", "verify"
+MAILED_INVITE, MAILED_RESET = "mailed-invite", "mailed-reset"  # the server emailed it
+INVITES, RESETS = (INVITE, MAILED_INVITE), (RESET, MAILED_RESET)
+FORGOT_SECONDS = 3600  # a reset link the sign-in page mailed works for an hour
+VERIFY_SECONDS = 24 * 3600  # and a verification link for a day
+MAX_MAILS = 3  # emails one account can have itself sent ...
+MAIL_WINDOW = 3600  # ... in this many seconds
 
 BAD_SIGN_IN = "That email and password don't match an account."
 BAD_INVITE = (
@@ -68,6 +79,7 @@ BAD_INVITE = (
 BAD_RESET = (
     "That reset code isn't right for this email, or it has expired: ask the owner for a new one."
 )
+BAD_VERIFY = "That verification link isn't this account's, or it has expired: ask for a new one."
 
 
 PROVIDER_VAR = "AUTH_PROVIDER"  # app: accounts of the server's own; cloudflare: Cloudflare Access
@@ -188,6 +200,9 @@ class AddressLimit:
     memory: MAX_ADDRESS_TRIES in any ADDRESS_WINDOW, counting every try, right or wrong, since
     each costs a password hash; a refused try doesn't count. At most MAX_ADDRESSES are kept."""
 
+    REFUSAL = "Too many sign-in tries from your network"
+    _key = staticmethod(address_key)
+
     def __init__(
         self,
         tries: int = MAX_ADDRESS_TRIES,
@@ -202,13 +217,13 @@ class AddressLimit:
     def attempt(self, address: str) -> None:
         """Count a try from address; TooManyTries, counting nothing, when it has had its
         MAX_ADDRESS_TRIES in the last window."""
-        key = address_key(address)
+        key = self._key(address)
         with self._lock:
             now = self.now()
             times = self._seen.get(key)
             wait = times[0] + self.window - now if times and len(times) == self.tries else 0
             if wait > 0:
-                raise TooManyTries(f"Too many sign-in tries from your network: {_wait(wait)}", wait)
+                raise TooManyTries(f"{self.REFUSAL}: {_wait(wait)}", wait)
             if times is None:
                 self._make_room(now)
                 times = self._seen[key] = deque(maxlen=self.tries)
@@ -222,6 +237,13 @@ class AddressLimit:
             del self._seen[key]
         while len(self._seen) >= self.most:  # all recent: forget the longest-known
             del self._seen[next(iter(self._seen))]
+
+
+class MailLimit(AddressLimit):
+    """The same count, for the emails one account has itself sent (by its email)."""
+
+    REFUSAL = "Too many emails to this address"
+    _key = staticmethod(str)
 
 
 def _b64(data: bytes) -> str:
@@ -265,7 +287,8 @@ def _password(password) -> str:
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     email TEXT PRIMARY KEY, name TEXT NOT NULL, password TEXT NOT NULL,
-    disabled INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, last_sign_in REAL
+    disabled INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, last_sign_in REAL,
+    verified INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, email TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL
@@ -299,10 +322,13 @@ class UserStore:
         # tries per client address, which the server counts before each sign-in, sign-up
         # and reset (in memory: see the module's notes)
         self.addresses = AddressLimit(now=now)
+        self._mails = MailLimit(MAX_MAILS, MAIL_WINDOW, now)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         new = not self.path.exists()
         with self._db() as db:
             db.executescript(SCHEMA)
+            if "verified" not in {c["name"] for c in db.execute("PRAGMA table_info(users)")}:
+                db.execute("ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0")
         if new and os.name == "posix":
             os.chmod(self.path, 0o600)  # the server's own account only
 
@@ -400,17 +426,21 @@ class UserStore:
 
     # --- making an account ---
 
-    def _take_code(self, db, email: str, kind: str, code) -> bool:
-        """Whether code is email's unexpired code of this kind; used up when it is."""
-        row = db.execute(
-            "SELECT code FROM codes WHERE email = ? AND kind = ? AND expires > ?",
-            (email, kind, self.now()),
-        ).fetchone()
+    def _take_code(self, db, email: str, kinds: tuple[str, ...], code) -> str:
+        """Which of these kinds of email's unexpired codes code is, used up; "" for none."""
         given = _digest(code.strip()) if isinstance(code, str) and code.strip() else ""
-        if not row or not given or not hmac.compare_digest(row["code"], given):
-            return False
-        db.execute("DELETE FROM codes WHERE email = ? AND kind = ?", (email, kind))
-        return True
+        rows = db.execute(
+            "SELECT kind, code FROM codes WHERE email = ? AND expires > ?", (email, self.now())
+        ).fetchall()
+        for row in rows:
+            if row["kind"] in kinds and given and hmac.compare_digest(row["code"], given):
+                self._drop_codes(db, email, (row["kind"],))
+                return row["kind"]
+        return ""
+
+    def _drop_codes(self, db, email: str, kinds: tuple[str, ...]) -> None:
+        for kind in kinds:
+            db.execute("DELETE FROM codes WHERE email = ? AND kind = ?", (email, kind))
 
     def sign_up(self, email, name, password, code=None, owner_without_code: bool = False) -> dict:
         """Make an account: {email, name, owner}. It needs email's invite code unless this
@@ -421,13 +451,15 @@ class UserStore:
 
         def make(db):
             self._check_failures(db, email)
-            if not free and not self._take_code(db, email, INVITE, code):
+            taken = self._take_code(db, email, INVITES, code)
+            if not free and not taken:
                 return BAD_INVITE
             if self._user(db, email):
                 return "This email already has an account: sign in instead."
             db.execute(
-                "INSERT INTO users (email, name, password, created) VALUES (?, ?, ?, ?)",
-                (email, name, hashed, self.now()),
+                "INSERT INTO users (email, name, password, created, verified) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (email, name, hashed, self.now(), int(taken == MAILED_INVITE)),
             )
             return ""
 
@@ -437,32 +469,36 @@ class UserStore:
             raise SignInError(problem)
         return {"email": email, "name": name, "owner": email == self.owner}
 
-    def _new_code(self, email: str, kind: str) -> str:
+    def _new_code(
+        self, email: str, kind: str, replaces: tuple[str, ...] = (), seconds: float = CODE_SECONDS
+    ) -> str:
+        """A new code of this kind for email, in place of its earlier one and of the kinds it
+        replaces."""
         code = secrets.token_urlsafe(12)
         now = self.now()
 
         def save(db):
+            self._drop_codes(db, email, replaces)
             db.execute(
                 "INSERT OR REPLACE INTO codes VALUES (?, ?, ?, ?, ?)",
-                (email, kind, _digest(code), now, now + CODE_SECONDS),
+                (email, kind, _digest(code), now, now + seconds),
             )
 
         self._run(save)
         return code
 
-    def invite(self, email) -> str:
+    def invite(self, email, mailed: bool = False) -> str:
         """A new invite code for email to make its account with (any earlier one stops
-        working). SignInError for an email that already has one."""
+        working); mailed: the server emails it, so using it verifies the email. SignInError for
+        an email that already has an account."""
         email = normal_email(email)
         if self._run(lambda db: self._user(db, email)):
             raise SignInError(f"{email} already has an account.")
-        return self._new_code(email, INVITE)
+        return self._new_code(email, MAILED_INVITE if mailed else INVITE, INVITES)
 
     def cancel_invite(self, email) -> None:
         email = normal_email(email)
-        self._run(
-            lambda db: db.execute("DELETE FROM codes WHERE email = ? AND kind = ?", (email, INVITE))
-        )
+        self._run(lambda db: self._drop_codes(db, email, INVITES))
 
     def owner_setup_code(self) -> str | None:
         """A new invite code for the owner's own account while it has none (the server
@@ -480,6 +516,7 @@ class UserStore:
             (email, _digest(keep) if keep else ""),
         )
         db.execute("DELETE FROM failures WHERE email = ?", (email,))
+        self._drop_codes(db, email, RESETS)
 
     def change_password(self, email: str, current, new, keep: str | None = None) -> None:
         """Set a signed-in account's new password, given its current one; every session but
@@ -492,13 +529,28 @@ class UserStore:
         hashed = hash_password(new)
         self._run(lambda db: self._set_password(db, email, hashed, keep))
 
-    def reset_code(self, email) -> str:
-        """A new code for an existing account to set a new password with (the owner hands it
-        over when someone forgets theirs)."""
+    def reset_code(self, email, mailed: bool = False) -> str:
+        """A new code for an existing account to set a new password with, which the owner hands
+        over when someone forgets theirs (mailed: which the server emails them)."""
         email = normal_email(email)
         if not self._run(lambda db: self._user(db, email)):
             raise SignInError(f"There is no account for {email}.")
-        return self._new_code(email, RESET)
+        return self._new_code(email, MAILED_RESET if mailed else RESET, RESETS)
+
+    def forgotten(self, email) -> str | None:
+        """A reset code to mail to someone who says on the sign-in page that they forgot their
+        password, or None when nothing may be sent: no account, one that is turned off or whose
+        email isn't verified, or one mailed too often lately. The page never says which. A code
+        the owner handed over keeps working, so nobody else can cancel it by asking."""
+        email = normal_email(email)
+        row = self._run(lambda db: self._user(db, email))
+        if not row or row["disabled"] or not row["verified"]:
+            return None
+        try:
+            self._mails.attempt(email)
+        except TooManyTries:
+            return None
+        return self._new_code(email, MAILED_RESET, seconds=FORGOT_SECONDS)
 
     def reset_password(self, email, code, new) -> None:
         """Set a new password with a reset code; every session of the account signs out."""
@@ -507,13 +559,43 @@ class UserStore:
 
         def reset(db):
             self._check_failures(db, email)
-            if not self._user(db, email) or not self._take_code(db, email, RESET, code):
+            taken = self._user(db, email) and self._take_code(db, email, RESETS, code)
+            if not taken:
                 return False
             self._set_password(db, email, hashed)
+            if taken == MAILED_RESET:
+                self._set_verified(db, email)
             return True
 
         if not self._run(reset):
             self._fail(email, BAD_RESET)
+
+    # --- verifying an email ---
+
+    def _set_verified(self, db, email: str) -> None:
+        db.execute("UPDATE users SET verified = 1 WHERE email = ?", (email,))
+
+    def verified(self, email: str) -> bool:
+        """Whether email's account has shown that it reads that mailbox."""
+        return bool(self._run(lambda db: self._user(db, email)).get("verified"))
+
+    def verification_code(self, email: str) -> str:
+        """A new code to mail to a signed-in account, which verifies its email. TooManyTries
+        when it was mailed too often lately."""
+        self._mails.attempt(email)
+        return self._new_code(email, VERIFY, seconds=VERIFY_SECONDS)
+
+    def verify(self, email: str, code) -> None:
+        """Verify a signed-in account's email with the code mailed there."""
+
+        def check(db):
+            taken = self._take_code(db, email, (VERIFY,), code)
+            if taken:
+                self._set_verified(db, email)
+            return taken
+
+        if not self._run(check):
+            raise SignInError(BAD_VERIFY)
 
     # --- the owner's view of everyone ---
 
@@ -524,9 +606,9 @@ class UserStore:
         def read(db):
             rows = db.execute("SELECT * FROM users ORDER BY created, email").fetchall()
             invites = db.execute(
-                "SELECT email, expires FROM codes WHERE kind = ? AND expires > ? "
+                "SELECT email, expires FROM codes WHERE kind IN (?, ?) AND expires > ? "
                 "ORDER BY created, email",
-                (INVITE, self.now()),
+                (*INVITES, self.now()),
             ).fetchall()
             return [dict(r) for r in rows], [dict(i) for i in invites]
 

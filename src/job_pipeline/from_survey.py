@@ -13,15 +13,17 @@ links, work-authorization answers and willingness to relocate the person gave, n
 blank.
 
 Each file keeps every other key and its comments. A value already in a file that the survey
-would change is replaced only when the survey wrote it last time (recorded beside the answers)
-or with force: otherwise that file is held, unchanged, and the change is listed as a conflict.
+would change is replaced only when the survey wrote it (each key it wrote is recorded beside the
+answers, for as long as the file still holds that value) or with force: otherwise that file is
+held, unchanged, and the change is listed as a conflict.
 """
 
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 
 from . import applicant
@@ -137,9 +139,9 @@ def _prefs_changes(path: Path, answers: dict, commute: dict | None, ours: dict) 
     def theirs(key: str) -> bool:  # set in the file, and not by the survey last time
         return _stated(_get(raw, key)) and now[key] != ours.get(key)
 
-    # A home and commute table the survey wrote are redrawn from the latest answers and drafted
-    # tiers; ones the person wrote are kept while the home stays the same.
-    start = base if theirs("home") or theirs("commute") else replace(base, home="")
+    # A commute table the survey wrote, or none, is drawn from the latest answers and drafted
+    # tiers; one the person wrote is kept while the home stays the same.
+    start = replace(base, home="") if home(answers) and not theirs("commute") else base
     new = _prefs_form(prefs_for_answers(start, answers, commute))
     return [
         Change(
@@ -154,7 +156,7 @@ def _prefs_changes(path: Path, answers: dict, commute: dict | None, ours: dict) 
     ]
 
 
-def _prefs_record(path: Path) -> dict:
+def _prefs_now(path: Path) -> dict:
     return _prefs_form(parse_prefs(read_mapping(path)))
 
 
@@ -244,7 +246,20 @@ def _read_applicant(path: Path) -> dict:
         raise applicant.ApplicantError(str(e)) from None
 
 
+def _applicant_now(path: Path, keys: Iterable[str]) -> dict:
+    raw = _read_applicant(path)
+    return {key: _get(raw, key) for key in keys}
+
+
 # --- both ---
+
+
+def _surveys_keys(ours: dict, before: dict, changes: list[Change]) -> set[str]:
+    """The keys whose values are the survey's own once changes are written: those it wrote
+    earlier that the file (before) still held as written, those it fills in now and the person's
+    it replaces with force. One it only adds to (a rank keeping their order) stays theirs."""
+    kept = {key for key, value in ours.items() if key in before and before[key] == value}
+    return kept | {c.key for c in changes if c.old is None or c.conflict}
 
 
 def sync(
@@ -260,7 +275,9 @@ def sync(
     force; dry_run works out the changes and writes nothing. A file that can't be read raises
     (PrefsError or ApplicantError) before anything is written."""
     answers = store.answers()
-    ours = store.synced()
+    # Earlier versions recorded every value in the files, the person's own included, outside
+    # "wrote": those records say nothing about who wrote a value, so they are left out.
+    ours = store.synced().get("wrote", {})
     result = Result(unused=unused_priorities(answers))
 
     # (file, its changes, the top-level keys to write, the check they must pass, which file)
@@ -301,12 +318,13 @@ def sync(
             continue
         if dry_run:
             continue
+        mine = ours.get(name, {})
+        keys = {*mine, *(c.key for c in file_changes)}
+        now = _prefs_now if name == "prefs" else partial(_applicant_now, keys=keys)
+        own = _surveys_keys(mine, now(path), file_changes)
         write_keys(path, values, check, at_end=name == "applicant")
         result.written.append(path)
-        if name == "prefs":
-            record["prefs"] = _prefs_record(path)
-        else:
-            record["applicant"] = applicant_values(answers)
+        record[name] = {key: value for key, value in now(path).items() if key in own}
     if result.written:
-        store.save_synced(record)
+        store.save_synced({"wrote": record})
     return result

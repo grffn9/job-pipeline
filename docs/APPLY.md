@@ -75,7 +75,8 @@ check-prompts` compares each bundled prompt with the same-named one in your prom
 `--prompts-dir`) and lists which differ (`--diff` shows how): most are copies of the prompt
 library's and must match, while `cover-letter` and `tailor-resume` are adapted to job-pipeline,
 so for those it checks the library's file is unchanged since the adaptation was ported. Both prompts and the agent's CLI are checked before any
-posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`),
+following any links in it (an account's runs, which set `JOB_PIPELINE_RESUME_LINKS=0`, leave them out);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
 survey above). The run says which source it used, and so does each packet's `notes.md`. A
@@ -133,6 +134,46 @@ limits back it up:
   `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
   `--interactive` sessions (you approve what runs) or for Copilot.
 
+**Codex builds packets only for a ui account on its own OpenAI key**, headless, and only inside
+its OS sandbox (bubblewrap on Linux, Seatbelt on macOS). It has no list of allowed commands, so
+its sandbox, which covers its file edits as well as its commands, is stricter: they can read the
+packet, uv and the system's own programs, and nothing else on the machine; write only the packet,
+the agents' uv cache and a temp folder; and reach only PyPI. Its commands don't get the key. It
+runs with none of the server's `~/.codex`: each run has a settings folder of its own, deleted when
+it ends, with web search, MCP servers, plugins, hooks and subagents off, and settings or
+instructions found in the packet are ignored. Apply starts the sandbox once before each run and
+stops with the reason if it can't. [tests/test_codex_sandbox.py](../tests/test_codex_sandbox.py)
+checks all of this with the real CLI and a stand-in for OpenAI's API; it runs on Linux where
+`codex` is installed (CI does). The sandbox hasn't been tried on macOS.
+
+**Gemini CLI builds packets only for a ui account on its own Gemini key**, headless, on Linux with
+bubblewrap. Its own sandbox shows commands the whole disk, and unattended it loads the settings,
+hooks and MCP servers of the folder it starts in, so it isn't trusted with either: it starts in an
+empty folder made for the run, every tool of its own is off, and it gets the five tools of
+`packet_tools.py` instead: list, read, write and edit files in the packet, and run a Python script
+from it. Scripts run in bubblewrap with the packet, Python and its packages (`python-docx`, `lxml`,
+`pypdf`) and nothing else: no network, not even PyPI, no other file, and no key. Settings,
+instructions and `.env` files found in the packet are never loaded, and the server's `~/.gemini` is
+never read. [tests/test_gemini_sandbox.py](../tests/test_gemini_sandbox.py) checks all of this with
+the real CLI and a stand-in for Google's API (CI runs it).
+
+**The server owner's own plans build packets with no CLI on this side.** The plans' CLIs run in the
+server's `ai-plans` service, beside their sign-ins, so they get no packet, file tool or shell there.
+Each turn, `ai-plans` answers with text saying what to do next; `plans_agent.py` does it here and
+sends back the result, for up to 40 turns:
+
+- It can list, read, write and edit files in the packet, and run a Python script from it. Nothing
+  else exists to ask for, and a path or link that leads out of the packet is refused.
+- A script runs in bubblewrap with the packet, Python and its packages (`python-docx`, `lxml`,
+  `pypdf`), and nothing else of the machine: no network at all, so neither the internet nor the
+  server's other services, no environment variables of the app's, and at most 2 minutes. A link or
+  other special file it leaves in the packet is deleted.
+- It is Linux only, headless only, and never runs without that sandbox. Before each run the sandbox
+  is started once, so a host that refuses it fails before a plan is asked for anything.
+
+[tests/test_plans_agent.py](../tests/test_plans_agent.py) checks the sandbox for real where
+bubblewrap is installed (CI does).
+
 **Copilot runs without an OS sandbox, on every platform.** Its file and shell rules and the
 environment allowlist are all that confine it: no web tool, a shell limited to the same command
 names, and only its GitHub token. Copilot's shell rules match a command's first word, so its
@@ -160,6 +201,24 @@ taken down since doesn't stop it). `--open` opens a job's apply page and packet 
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
+
+## Word on a Mac
+
+LibreOffice is used first where it is installed. Without it, the one-page check and the review's
+PDF previews go through Microsoft Word on macOS:
+
+- **Open Word once yourself first**, so it has set up its folder and finished its first-run screens.
+- **Allow the two permissions macOS may ask for** the first time: to control Microsoft Word (System
+  Settings → Privacy & Security → Automation) and to access data from other apps. They belong to
+  the app that started job-pipeline, such as Terminal. A prompt nobody answers makes that check
+  fail after two minutes at most, never the packet; `notes.md` says so.
+- job-pipeline opens a copy of the document read-only in Word's own folder
+  (`~/Library/Containers/com.microsoft.Word/Data`), with macros off where Word allows it, and
+  removes the copy afterwards. It closes only that copy: your other documents stay open, and so
+  does Word. If an export hangs, its copy may stay open in Word; close it without saving.
+
+This follows Word's published scripting dictionary and is tested with a faked Word; it has not yet
+been run on a real Mac. To try it there: `JOB_PIPELINE_REAL_WORD=1 uv run pytest tests/test_pages.py`.
 
 ## Filling the form (apply --fill)
 
@@ -206,14 +265,16 @@ What it fills:
 - Your `location` in Lever's and Ashby's location fields and in questions about where you live
   now ("Where are you currently located?", "What is the address from which you plan on
   working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
-  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
-  the field (and says so) when none does. Questions about where you'd like to work are left.
+  location autocomplete it picks the first suggestion that starts with what it typed, with a US
+  state's two letters also read as its name ("Burlington, VT" takes "Burlington, Vermont, United
+  States"), and leaves the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
-  states. One that asks "authorized to work without the need for sponsorship?" is answered yes
-  only when you are authorized and won't need sponsorship, and left when either answer is
-  missing; other questions that ask both at once are left. The answers are for the job's
-  country: check them on each form.
+  states. One that asks "authorized to work without the need for sponsorship?" or "can you work
+  without sponsorship?" is answered yes only when you are authorized and won't need
+  sponsorship, and left when either answer is missing; other questions that ask both at once
+  are left, and so is one that asks whether you need a work permit or authorization. The
+  answers are for the job's country: check them on each form.
 - A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
   about relocation assistance or where you live now are left for you.
 
@@ -259,7 +320,12 @@ How it works:
    form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
    answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
    now stops the fill and is recorded on the job, so `list`, the ui and `export` show
-   `AI rule`.
+   `AI rule`. A new job's form is read during its build in the same browser and on the same
+   profile the fill uses (`JOB_PIPELINE_BROWSER`, and `browser-profile/` or
+   `JOB_PIPELINE_BROWSER_PROFILE`, an account's own with `--account`), so a board you signed in
+   to there stays signed in for the read too.
+   When the review's **Read it in a browser** read the same form in the last day, the build uses
+   that read and starts no second browser run; notes.md says when it was read.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, current location and
@@ -267,28 +333,91 @@ How it works:
    without the need for sponsorship" question is Yes only when you're authorized and won't need
    sponsorship, and left when either answer is unstated), uploads the packet's resume (and cover
    letter where asked), and enters drafted essay answers.
-4. **Hands over for submission**: The agent never submits the application. The visible browser
-   remains open for you to verify the answers, complete any remaining fields, and submit.
+4. **Hands over for submission**: The agent is told never to submit, and the browser blocks
+   submitting a form while it works (see below for what that can't stop). The visible browser
+   remains open until you close it, for you to verify the answers, complete any remaining fields,
+   and submit. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser on
+   the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
+   127.0.0.1, open only while that browser is, since a browser the agent opened itself would close
+   with its run. Forms the builds couldn't read are read before it opens.
+
+**The agent's report**: After each run the terminal shows what the agent says it filled and what it
+left for you, each line marked `|`, as plain text (terminal codes and invisible characters removed).
+A report over 40 lines is saved as plain text in the packet's `.work/agent_fill/report.txt`, and the
+terminal says so. It is the agent's own account, written after reading a web page, and nothing
+checks it against the form, so still check every field. When it says the resume isn't attached, or
+doesn't say that it is, the form isn't reported as ready to submit and `apply` exits 1; the browser
+still stays open for you to attach the resume and finish.
+
+**Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
+first, then have the agent fill each form in turn, each in its own tab of one browser that stays
+open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
+on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
+was filled cleanly.
 
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
 or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,
-it opens the form in a browser on the same browser profile the agent uses (`browser-profile/`,
-or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step yourself in that browser, then
-press Enter in the terminal: the browser closes and the agent runs again from the same profile,
-signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
+it opens the form in a tab of that browser (or, while reading the form, in a browser on the same
+profile, `browser-profile/` or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step
+yourself there, then press Enter in the terminal: that tab or browser closes and the agent runs
+again, signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
 hands over at most three times per fill. The agent itself never signs in, creates an account or
-solves a check, and still stops before Submit. Opening that browser needs Playwright
-(`uv sync --extra fill`); a run with no terminal (from a pipe or the ui) stops as before.
+solves a check, and still stops before Submit. A run with no terminal (from a pipe or the ui)
+doesn't hand over: it reports the step it stopped on.
+The read during a new job's build doesn't hand over itself: when it stops on such a step, the
+build goes on with the form unread (notes.md flags `application form read stopped`), and the fill
+step right after reads the form again first, handing that step to you as above and checking its
+AI rule before it fills. Essays aren't drafted for that build, since its form wasn't read; a
+later build with `--agent-fill` reads it on the same profile, where you're now signed in.
 
 **Agent lockdown & safety constraints**:
 - **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
-  Playwright MCP server (`@playwright/mcp`).
+  Playwright MCP server (`@playwright/mcp`, pinned to `agent_fill.PLAYWRIGHT_MCP_VERSION`: an
+  installed `playwright-mcp` runs as is, else `npx` fetches that release).
 - **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
-  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill`,
+  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`,
   `browser_file_upload`, etc.) are allowed.
-- **Execution denied**: `browser_evaluate` and run-code tools (`Bash`, `PowerShell`, `REPL`) are
-  explicitly denied.
+- **Reads get fewer tools**: A run that only reads the form (`read-form`, the review's **Read it
+  in a browser**, and the read before a fill or during a build) may use just `browser_navigate`,
+  `browser_snapshot`, `browser_click`, `browser_hover`, `browser_tabs` and `browser_wait_for`.
+  The tools that type, choose from a list, upload or press keys are denied. Clicking stays
+  allowed, since many forms open from an Apply button, so only the agent's instructions keep a
+  read from clicking a checkbox or a button in the form.
+- **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
+  `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
+- **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume
+  and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
+- **Public sites only**: Every request the agent's browser makes, redirects, frames and assets
+  included, goes through a small proxy job-pipeline runs on 127.0.0.1 while that browser is open
+  (`browser_proxy.py`). It connects only to public names, on the usual web ports (80 and 443), at
+  the address it checked, and to nothing on this computer or its network; a proxy set for the
+  computer (`HTTPS_PROXY`, or the system's) is still used. When the form's page is refused, the
+  run stops and says the page isn't at a public address, with nothing handed to you to clear, and
+  other parts of a page that are refused just don't load. In the browser that holds the filled
+  forms this lasts until you close it, so a private page doesn't open there for you either. The
+  browser that opens for you to clear a step met while a form is read, and `--fill`'s, are your
+  own and aren't limited.
+- **Submitting is blocked**: While the agent works, the browser itself stops every form from being
+  submitted, in all of its tabs and in frames: a click on the form's button, Enter in a field, and
+  a page script that submits the form or sends it from the form's submit handler. Pressing a
+  button whose name is plainly a final submit (by click, Enter or Space) does nothing either, even
+  where the page would send the application from a script of its own. Those names are "Submit",
+  "Submit application" and "Send application", also with "now" after them; "my", "your", "the",
+  "this" or "job" may come before "application", and capitals, punctuation and icons don't matter.
+  Any other button, such as Apply, Next, Save and continue, Attach or Yes, works. The block is
+  yours too, so wait until the last form is filled; it lifts as each run ends (also while you
+  clear a sign-in), and the same page then submits without loading again. Each blocked try is
+  reported (`the browser blocked 1 try to submit a form`). One may be harmless, since some sites
+  make a Yes/No or Next button a submit button: a form that needs one submitted to reach its next
+  page, or to upload a file, is left there for you. If the block can't be turned on, the agent
+  doesn't run.
+  **What it can't block, and only the agent's instructions prevent**: a page that sends the
+  application from a script of its own (`fetch` or XHR), with no form submitted, in any other way:
+  from a button with another name ("Finish", "Apply", or one not in English), or from something
+  that isn't a button to the browser, such as a link. That looks the same as the page saving a
+  draft or uploading your resume, which has to work. The runs that only read a form use a browser of
+  their own, without the block; they can click but not type, upload or press keys.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
   EEO questions (race, gender, veteran status, disability, pronouns) are never touched.

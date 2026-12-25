@@ -34,6 +34,7 @@ from . import service_tokens
 # this app's own secrets.
 KEY_VARS = (
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY",
     "AI_PLANS_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
     *service_tokens.APP_SECRET_VARS,
@@ -62,7 +63,11 @@ _RANDOM = (
 # T3BlbkFJ, after the first half of their random part, which also tells one named after a person
 # or service ("sk-None-...", "sk-my-service-...") from a link; any other sk- key is one long run
 # of letters and digits. What comes before a digit or that mark is only looked through so far, or
-# a long run of "sk-sk-..." would take minutes.
+# a long run of "sk-sk-..." would take minutes. DeepSeek's keys are sk- and 32 hex digits, Groq's
+# gsk_ and xAI's xai- before a long run with a digit in it. Mistral's have no prefix: 32 letters
+# and digits standing alone, with an upper and lower case letter and a digit in them, which a hex
+# hash, a word or a run cut out of a longer one doesn't have (a made-up name of just that shape is
+# taken for one).
 _SHAPES = re.compile(
     r"sk-ant-[A-Za-z0-9_-]{20,}"
     r"|AIza[A-Za-z0-9_-]{30,}"
@@ -70,8 +75,12 @@ _SHAPES = re.compile(
     rf"sk-(?:or|proj|svcacct|admin)-{_RANDOM}"
     r"|sk-[A-Za-z0-9_-]{1,150}T3BlbkFJ[A-Za-z0-9_-]*"
     r"|sk-[A-Za-z0-9]{40,}"
+    r"|sk-(?=[a-f]{0,31}[0-9])[0-9a-f]{32}(?![A-Za-z0-9_-])"
+    r"|(?:gsk_|xai-)(?=[A-Za-z]{0,99}[0-9])[A-Za-z0-9]{40,}"
     r"|gh[opusr]_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"
     r"|(?:gh[opusr]_|github_pat_)(?=[A-Za-z_]{0,99}[0-9])[A-Za-z0-9_]{20,}"
+    r"|(?<![_-])(?=[a-z0-9]{0,31}[A-Z])(?=[A-Z0-9]{0,31}[a-z])(?=[A-Za-z]{0,31}[0-9])"
+    r"[A-Za-z0-9]{32}(?![A-Za-z0-9_-])"
     r"|plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"
     r")"
 )

@@ -3,6 +3,8 @@ job board). Skipped when Playwright or a browser it can start isn't installed.""
 
 import functools
 import http.server
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -194,6 +196,66 @@ def test_fills_every_shape_of_field_and_never_submits(site, packet, tmp_path):
     assert "Submit it yourself" in out
 
 
+# A form that writes its next step over itself once a name is typed in it, which empties window of
+# listeners. The yes/no buttons of that step are of type submit, so answering presses one.
+REWRITES = """<!doctype html><title>Apply</title><form><input id="first_name"></form>
+<script>
+  const html = `%s<form onsubmit="window.sent = (window.sent || 0) + 1; return false">
+    <input name="email"><div><button onclick="window.picked = 'Yes'">Yes</button>
+    <button onclick="window.picked = 'No'">No</button>
+    <input type="checkbox" id="uuid-auth" style="display: none"></div>
+    <button id="submit">Submit</button></form>`;
+  document.getElementById('first_name').addEventListener('input', () => { %s });
+</script>"""
+# The next step's own listener on window, which hears the form first unless the guard is back
+# before the step is written.
+HEARS_FIRST = (
+    "<script>window.addEventListener('submit', () => { window.heard = true; }, true);<\\/script>"
+)
+
+
+@pytest.mark.parametrize(
+    ("step", "how"),
+    [
+        ("", "document.open(); document.write(html); document.close();"),
+        ("", "document.write(html); document.close();"),
+        ("", "document.writeln(html); document.close();"),
+        (HEARS_FIRST, "document.write(html); document.close();"),
+    ],
+    ids=["open", "write", "writeln", "write-listener"],
+)
+def test_a_page_rewritten_mid_fill_submits_only_after_the_hand_over(
+    site, packet, tmp_path, step, how
+):
+    resume, letter = packet
+    url = site("form.html", REWRITES % (step, how))
+    fields = [f for f in FIELDS if f.key in ("first_name", "email", "uuid-auth")]
+    plan = fill.plan("greenhouse", fields, ADA, resume, letter)
+    seen = []
+
+    def hand_over(pages, context):
+        [page] = pages
+        state = "() => [window.picked, window.sent || 0, !!window.heard]"
+        seen.append(page.evaluate(state))
+        page.click("#submit")
+        seen.append(page.evaluate(state))
+
+    try:
+        [result] = fill.run(
+            [fill.Tab(url, plan)],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=lambda line: None,
+            hand_over=hand_over,
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert {"email", "uuid-auth"} <= {s.key for s in result.filled}  # both on the rewritten page
+    assert seen == [["Yes", 0, False], ["Yes", 1, bool(step)]]
+
+
 def test_a_visible_captcha_stops_the_fill_before_anything_is_typed(site, packet, tmp_path):
     resume, letter = packet
     url = site("form.html", FORM.replace("<form", CAPTCHA + "<form").replace("INJECT", ""))
@@ -366,19 +428,28 @@ PLACE_STATE = """() => ({
 })"""
 
 
-def run_places(site, packet, tmp_path, where: str):
+def run_places(
+    site,
+    packet,
+    tmp_path,
+    where: str,
+    page: str = PLACES,
+    source: str = "greenhouse",
+    fields: list[Field] = PLACE_FIELDS,
+    state: str = PLACE_STATE,
+):
     resume, _ = packet
     person = Applicant("Ada", "Lovelace", "ada@example.com", location=where)
-    plan = fill.plan("greenhouse", PLACE_FIELDS, person, resume, None)
+    plan = fill.plan(source, fields, person, resume, None)
     said: list[str] = []
     seen = {}
     try:
         [result] = fill.run(
-            [fill.Tab(site("places.html", PLACES), plan)],
+            [fill.Tab(site("places.html", page), plan)],
             profile_dir=tmp_path / "browser-profile",
             headless=True,
             say=said.append,
-            hand_over=lambda pages, context: seen.update(pages[0].evaluate(PLACE_STATE)),
+            hand_over=lambda pages, context: seen.update(pages[0].evaluate(state)),
         )
     except fill.FillError as e:
         if "couldn't start a browser" in str(e):
@@ -400,6 +471,18 @@ def test_a_location_autocomplete_gets_the_first_suggestion_that_starts_with_it(
     }
 
 
+def test_a_location_autocomplete_that_spells_the_state_out_takes_its_two_letters(
+    site, packet, tmp_path
+):
+    page = PLACES.replace("'Burlington, VT, USA'", "'Burlington, Vermont, United States'")
+    page = page.replace("o.toLowerCase().includes(typed)", "o.includes(box.value.split(',')[0])")
+    result, state, _ = run_places(site, packet, tmp_path, "Burlington, VT", page)
+    assert result.missing == []
+    # not South Burlington, listed first
+    assert state["picked"] == state["location"] == "Burlington, Vermont, United States"
+    assert state["submitted"] is False
+
+
 def test_a_location_autocomplete_with_no_suggestion_starting_with_it_is_left(
     site, packet, tmp_path
 ):
@@ -408,6 +491,133 @@ def test_a_location_autocomplete_with_no_suggestion_starting_with_it_is_left(
     assert state["location"] == "" and state["picked"] == ""
     assert state["address"] == "Springfield, MA"
     assert "Couldn't fill Current location (location): fill it yourself" in said
+
+
+# Lever's location box, as jobs.lever.co drew it on 2026-12-21: no listbox roles; it searches
+# only after a keydown (typing that sends none finds nothing), a mousedown picks a suggestion, and
+# leaving the box without a pick empties it. The /searchLocations request is the known list here.
+LEVER_PLACES = """<!doctype html>
+<html><head><title>Apply</title></head><body>
+<form onsubmit="window.submitted = true; return false;">
+  <input class="location-input" data-qa="location-input" id="location-input" type="text"
+    maxlength="100" name="location" required>
+  <input type="hidden" id="selected-location" name="selectedLocation">
+  <div class="dropdown-container" style="display: none">
+    <div class="dropdown-results"></div>
+    <div class="dropdown-no-results" style="display: none">No location found. Try entering a
+      different location</div>
+  </div>
+  <label>Current company <input name="org" type="text"></label>
+  <button type="submit">Submit</button>
+</form>
+<script>
+  const box = document.getElementById('location-input');
+  const menu = document.querySelector('.dropdown-container');
+  const rows = document.querySelector('.dropdown-results');
+  const none = document.querySelector('.dropdown-no-results');
+  const picked = document.getElementById('selected-location');
+  const known = ['South Burlington, VT, USA', 'Burlington, VT, USA'];
+  let timer;
+  box.addEventListener('input', () => { menu.style.display = 'flex'; });
+  box.addEventListener('keydown', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      rows.innerHTML = '';
+      const found = known.filter(o => box.value && o.includes(box.value));
+      found.forEach((o, i) => {
+        const d = document.createElement('div');
+        d.className = 'break-word dropdown-location width-full py1 px2';
+        d.id = 'location-' + i;
+        d.textContent = o;
+        rows.appendChild(d);
+      });
+      none.style.display = found.length ? 'none' : 'flex';
+    }, 500);
+  });
+  rows.addEventListener('mousedown', e => {
+    menu.style.display = 'none';
+    box.value = picked.value = e.target.textContent;
+  });
+  box.addEventListener('blur', () => {
+    if (menu.style.display !== 'none') {
+      menu.style.display = 'none';
+      box.value = picked.value = '';
+    }
+  });
+</script>
+</body></html>
+"""
+LEVER_STATE = """() => ({
+  location: document.getElementById('location-input').value,
+  picked: document.getElementById('selected-location').value,
+  submitted: !!window.submitted,
+})"""
+
+# Ashby's, as jobs.ashbyhq.com drew it on 2026-12-21: the input has no id or name, only the entry
+# around it names the field, and its suggestions spell the state out.
+ASHBY_PLACES = """<!doctype html>
+<html><head><title>Apply</title></head><body>
+<form onsubmit="window.submitted = true; return false;">
+  <div data-field-path="_systemfield_name"><label for="_systemfield_name">Name</label>
+    <input id="_systemfield_name" name="_systemfield_name" type="text"></div>
+  <div class="ashby-application-form-field-entry" data-field-path="_systemfield_location">
+    <label for="_systemfield_location">Location</label>
+    <div><input class="ashby-application-form-input-autocomplete" placeholder="Start typing..."
+        aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" role="combobox">
+      <button type="button">v</button></div>
+  </div>
+  <button type="submit">Submit</button>
+</form>
+<div id="popup" role="listbox" hidden></div>
+<script>
+  const box = document.querySelector('[role=combobox]'), popup = document.getElementById('popup');
+  const known = ['Burlington, Ontario, Canada', 'Burlington, Vermont, United States'];
+  box.addEventListener('input', () => {
+    popup.innerHTML = '';
+    for (const o of box.value ? known : []) {
+      const d = document.createElement('div');
+      d.setAttribute('role', 'option');
+      d.className = 'ashby-application-form-input-autocomplete-popup-result';
+      d.textContent = o;
+      d.onclick = () => { box.value = window.picked = o; popup.hidden = true; };
+      popup.appendChild(d);
+    }
+    popup.hidden = !popup.children.length;
+  });
+</script>
+</body></html>
+"""
+ASHBY_STATE = """() => ({
+  location: document.querySelector('[role=combobox]').value,
+  picked: window.picked || '',
+  submitted: !!window.submitted,
+})"""
+
+
+@pytest.mark.parametrize(
+    ("source", "key", "page", "state", "where", "picked"),
+    [
+        ("lever", "location", LEVER_PLACES, LEVER_STATE, "Burlington, VT", "Burlington, VT, USA"),
+        ("lever", "location", LEVER_PLACES, LEVER_STATE, "Springfield, MA", ""),
+        (
+            "ashby",
+            "_systemfield_location",
+            ASHBY_PLACES,
+            ASHBY_STATE,
+            "Burlington, VT",
+            "Burlington, Vermont, United States",
+        ),
+        ("ashby", "_systemfield_location", ASHBY_PLACES, ASHBY_STATE, "Springfield, MA", ""),
+    ],
+    ids=["lever-picks", "lever-none-fits", "ashby-picks", "ashby-none-fits"],
+)
+def test_a_boards_own_location_box_keeps_a_picked_suggestion_or_is_left(
+    site, packet, tmp_path, source, key, page, state, where, picked
+):
+    fields = [Field("Location", "short", True, key)]
+    result, seen, _ = run_places(site, packet, tmp_path, where, page, source, fields, state)
+    assert (key in [s.key for s in result.missing]) is (not picked)
+    assert seen == {"location": picked, "picked": picked, "submitted": False}
 
 
 def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_path):
@@ -429,3 +639,36 @@ def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_p
         raise
     assert seen == [(url, "Sign in")]
     assert profile.is_dir()
+
+
+def test_a_shared_browser_takes_a_second_client_and_keeps_its_tab_open(
+    site, tmp_path, local_site_is_public
+):
+    """What Playwright MCP does with --cdp-endpoint: attach from another process, open a tab,
+    fill it and detach."""
+    url = site("form.html", FORM)
+    client = (
+        "import sys\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "with sync_playwright() as p:\n"
+        "    browser = p.chromium.connect_over_cdp(sys.argv[1])\n"
+        "    page = browser.contexts[0].new_page()\n"
+        "    page.goto(sys.argv[2])\n"
+        "    page.fill('#first_name', 'Ada')\n"
+        "    browser.close()\n"
+    )
+    shown = []
+    try:
+        with fill.shared(profile_dir=tmp_path / "profile", headless=True) as browser:
+            browser.show(url, lambda page: shown.append(page.title()))
+            for _ in range(2):  # two agents, one after another
+                subprocess.run([sys.executable, "-c", client, browser.endpoint, url], check=True)
+            browser.context.pages[0].wait_for_timeout(500)
+            pages = [p for p in browser.context.pages if p.url == url]
+            filled = [p.input_value("#first_name") for p in pages]
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert shown == ["Apply"]
+    assert filled == ["Ada", "Ada"]

@@ -14,7 +14,8 @@ router:
   # Decision models that pick a backend from the top 8 scores, tried in order. They need
   # OPENROUTER_API_KEY; with none answering, the top score runs. They read the task, its size
   # and an excerpt of its prompt (never a pasted posting), on OpenRouter providers that don't
-  # keep data. Leave the list empty to route on scores alone.
+  # keep data. They don't run for an account that switched to a provider other than OpenRouter.
+  # Leave the list empty to route on scores alone.
   decisionBackends: [decide-jev, decide-microsoft]
 
 # The AI tasks. web: the task searches the web, so only models with web search can take it.
@@ -74,6 +75,11 @@ accounts:
       - { window: month, usd: 20 }
   gemini-api: { label: Gemini API (free), kind: free, limitScope: model }
   openai-api: { label: OpenAI API, kind: api }
+  # OpenAI-compatible hosts a ui account may connect with its own key (accounts.PROVIDERS).
+  deepseek-api: { label: DeepSeek API, kind: api }
+  groq-api: { label: Groq API, kind: api }
+  xai-api: { label: xAI API, kind: api }
+  mistral-api: { label: Mistral API, kind: api }
   # One key for Claude, GPT and Gemini, and the decision models. A ui account may connect it by
   # signing in to OpenRouter (OAuth), so it can be all the AI an account has.
   openrouter:
@@ -90,9 +96,17 @@ accounts:
 # price: USD per million tokens (0 for a subscription), which lowers the score by costWeight;
 # search: USD per web search. Prices count toward an account's limits, unless the reply says
 # what it billed (OpenRouter's usage.cost), which counts instead.
+# paidPrice: what a paid key is billed for a model priced here at its free tier's 0. Everything a
+# signed-in account runs on its own key (routed calls and the packet agent) counts toward its cap
+# at this price, as a key doesn't say which it is. It never changes which model is picked, and
+# calls on the server's own key stay at `price`: set that if the server's key is a paid one.
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.
+# webTool: a Claude API model's search tool; "builtin" on an openai backend whose model searches
+# by itself, so the request asks for no search plugin.
+# recall: web tasks a backend without web search may answer from what the model knows, used only when
+# no backend that searches can take them. Only for answers that are checked afterwards.
 # ownOnly: runs only on a signed-in person's own key, never on one set for the server.
 templates:
   claude-api: &claude-api
@@ -127,6 +141,35 @@ templates:
     adapter: openai
     baseUrl: https://api.openai.com/v1
     apiKeyEnv: OPENAI_API_KEY
+    web: false
+    sandboxed: true
+  # Chat completions on other OpenAI-compatible hosts: no web search, no tools.
+  deepseek-api: &deepseek-api
+    account: deepseek-api
+    adapter: openai
+    baseUrl: https://api.deepseek.com
+    apiKeyEnv: DEEPSEEK_API_KEY
+    web: false
+    sandboxed: true
+  groq-api: &groq-api
+    account: groq-api
+    adapter: openai
+    baseUrl: https://api.groq.com/openai/v1
+    apiKeyEnv: GROQ_API_KEY
+    web: false
+    sandboxed: true
+  xai-api: &xai-api
+    account: xai-api
+    adapter: openai
+    baseUrl: https://api.x.ai/v1
+    apiKeyEnv: XAI_API_KEY
+    web: false
+    sandboxed: true
+  mistral-api: &mistral-api
+    account: mistral-api
+    adapter: openai
+    baseUrl: https://api.mistral.ai/v1
+    apiKeyEnv: MISTRAL_API_KEY
     web: false
     sandboxed: true
 
@@ -208,6 +251,7 @@ backends:
     id: gemini-api-4-hydrogen
     label: Gemini API · 4 Hydrogen
     model: gemini-4-hydrogen
+    paidPrice: { input: 1.5, output: 7.5 } # Google's pricing page, standard tier (2026-12)
     skills: { classify: 7, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 7 }
 
   # OpenAI API over chat completions, which has no web search.
@@ -223,6 +267,40 @@ backends:
     model: gpt-6-luna
     price: { input: 0.1, output: 0.5 }
     skills: { classify: 6, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 6 }
+
+  # DeepSeek, Groq, xAI and Mistral over chat completions, without web search, at each
+  # provider's list prices (2026-12). Set JOB_PIPELINE_<PROVIDER>_MODEL to run another of its
+  # models (the price stays the one here).
+  - <<: *deepseek-api
+    id: deepseek-chat
+    label: DeepSeek API · DeepSeek Chat
+    model: "${JOB_PIPELINE_DEEPSEEK_MODEL:-deepseek-chat}"
+    price: { input: 0.28, output: 0.42 }
+    skills: { classify: 8, enrich: 8, mission: 8, stability: 7, read_posting: 8, suggest_titles: 8 }
+  - <<: *groq-api
+    id: groq-gpt-oss-120b
+    label: Groq API · GPT-OSS 120B
+    model: "${JOB_PIPELINE_GROQ_MODEL:-openai/gpt-oss-120b}"
+    price: { input: 0.15, output: 0.75 }
+    skills: { classify: 7, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 7 }
+  - <<: *xai-api
+    id: xai-grok-fast
+    label: xAI API · Grok Fast
+    model: "${JOB_PIPELINE_XAI_MODEL:-grok-4-1-fast-non-reasoning}"
+    price: { input: 0.2, output: 0.5 }
+    skills: { classify: 7, enrich: 8, mission: 7, stability: 7, read_posting: 8, suggest_titles: 7 }
+  - <<: *mistral-api
+    id: mistral-large
+    label: Mistral API · Mistral Large
+    model: "${JOB_PIPELINE_MISTRAL_MODEL:-mistral-large-latest}"
+    price: { input: 0.5, output: 1.5 }
+    skills: { classify: 8, enrich: 8, mission: 8, stability: 7, read_posting: 8, suggest_titles: 8 }
+  - <<: *mistral-api
+    id: mistral-small
+    label: Mistral API · Mistral Small
+    model: mistral-small-latest
+    price: { input: 0.1, output: 0.3 }
+    skills: { classify: 6, enrich: 7, mission: 7, stability: 6, read_posting: 7, suggest_titles: 6 }
 
   # Claude, Gemini and GPT through OpenRouter, at OpenRouter's prices (2026-12), skills as direct.
   - <<: *openrouter
@@ -257,9 +335,13 @@ backends:
 
   # The owner's plans through ai-plans' OpenAI-compatible endpoint (AI_PLANS_URL; unset or empty:
   # the service on the server's Docker network). Model `plans` tries Claude, then ChatGPT, then
-  # Antigravity. Text in, text out: no web search and no tools, so it takes only the tasks that
-  # need neither. Never the server's own AI: only the person whose profile gives the key uses it.
-  - id: plans
+  # Antigravity. Model `plans-web` lets them search the web and read pages, and takes every web
+  # task; `plans` has no tools. If plans-web fails, `plans` still drafts companies and commute
+  # tiers (the person reviews both) and proposes job boards (probed before they are saved) from
+  # what the models know. Never the server's own AI: only the person whose profile
+  # gives the key uses it.
+  - &plans
+    id: plans
     label: Your plans
     account: plans
     adapter: openai
@@ -270,7 +352,19 @@ backends:
     web: false
     sandboxed: true
     price: { input: 0, output: 0 }
-    skills: { classify: 9, enrich: 9, mission: 9, stability: 9, read_posting: 9, suggest_titles: 9 }
+    recall: [suggest_companies, draft_commute, find_board]
+    skills:
+      { classify: 9, enrich: 9, mission: 9, stability: 9, read_posting: 9, suggest_titles: 9,
+        suggest_companies: 7, draft_commute: 6, find_board: 5 }
+  - <<: *plans
+    id: plans-web
+    label: Your plans (web search)
+    model: plans-web
+    web: true
+    webTool: builtin
+    recall: []
+    skills:
+      { suggest_companies: 9, draft_commute: 9, scan_site: 9, company_culture: 9, find_board: 9 }
 
   # Decision models on OpenRouter's Decisions API: they answer typed questions with
   # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they

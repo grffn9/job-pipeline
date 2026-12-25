@@ -263,6 +263,98 @@ def test_structured_preview_returns_docs_answers_and_safe_job_metadata(tmp_path)
     assert ans["items"][0]["length"] == "6 words"
 
 
+def test_answers_are_shown_with_the_paths_they_were_written_with(tmp_path):
+    packet = _build_packet(tmp_path)
+    question = "Why move /v1/users/list?"
+    help_text = "See /docs/api/users"
+    draft = (
+        "I moved it from /v1/users/list to /v2/users/list.\n"
+        "Its config went from C:\\Users\\Ada Lovelace\\app.toml to /etc/app/app.toml.\n"
+        "<b>Plain</b> text"
+    )
+    written = (
+        f"## 1. {question}\nHelp text: {help_text}\n\n```text\n{draft}\n```\n\nLength: 17 words\n"
+    )
+    (packet / "answers.md").write_text(
+        written.replace("I moved", "I\x00 \x1bmoved"), encoding="utf-8"
+    )
+    job = {"title": "AI Engineer", "notes": "From /srv/app/profiles/acct-123/notes.md"}
+
+    data = previews.Previews(tmp_path / "previews", {}).preview(packet, job=job)
+
+    assert data["answers"]["text"] == written  # as answers.md has it, less control characters
+    [item] = data["answers"]["items"]
+    assert (item["question"], item["help_text"], item["answer"]) == (question, help_text, draft)
+    assert data["job"]["notes"] == "From notes.md"
+
+
+def test_a_documents_text_is_shown_with_the_paths_it_was_written_with(tmp_path):
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    moved = "Moved /v1/users/list to https://api.example.com/v2/users/list"
+    config = "Kept its config in C:\\Users\\Ada Lovelace\\app.toml and /etc/app/app.toml"
+    markup = "&lt;b&gt;Plain&lt;/b&gt; text"
+    table = f"<w:tbl><w:tr><w:tc>{para('Owned /srv/app/api')}</w:tc></w:tr></w:tbl>"
+    body = para(moved.replace("Moved", "Mo\x7fved")) + para(config) + para(markup) + table
+    make_docx(packet, body, name="Resume.docx")
+    job = {"title": "AI Engineer", "notes": "From /srv/app/profiles/acct-123/notes.md"}
+    cache = previews.Previews(tmp_path / "previews", {})
+    cache.approve(packet, note="Read /srv/app/profiles/acct-123/notes.md")
+
+    data = cache.preview(packet, job=job)
+
+    [document] = data["documents"]
+    assert document["text"].splitlines() == [
+        moved,
+        config,
+        "<b>Plain</b> text",
+        "Owned /srv/app/api",
+    ]
+    # what isn't the document's own words still has server paths cut
+    assert data["job"]["notes"] == "From notes.md"
+    assert data["approval"]["note"] == "Read notes.md"
+
+
+def test_parse_answers_closes_a_fence_only_on_one_as_long_as_it_opened_with():
+    text = (
+        "## 1. Code?\n\n````text\nBefore\n```python\nrun()\n```\n## 9. not a question\nAfter\n"
+        "`````\n\nLength: 5 words\n\n## 2. Next?\n\n```text\n```sh\nls\n```\n"
+    )
+    first, second = previews.parse_answers(text)
+    assert first["answer"] == "Before\n```python\nrun()\n```\n## 9. not a question\nAfter"
+    assert first["length"] == "5 words"
+    assert (second["number"], second["answer"]) == (2, "```sh\nls")
+
+
+def test_a_draft_cut_short_by_its_own_code_block_does_not_hide_the_next_question():
+    # as answers.md was written before its fence grew past the draft's own
+    text = (
+        "## 1. Code?\n\n```text\nBefore\n```python\nrun()\n```\nAfter\n```\n\nLength: 5 words\n\n"
+        "## 2. Next?\n\n```text\nHere.\n```\n"
+    )
+    assert [i["answer"] for i in previews.parse_answers(text)] == [
+        "Before\n```python\nrun()",
+        "Here.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("Ann_McVey_Cover_Letter.docx", "letter"),
+        ("Ann_McVey_Resume.docx", "resume"),
+        ("Ann_McVey_Notes.docx", "document"),
+        ("Ann_McVey_CV.docx", "resume"),
+        ("cv.docx", "resume"),
+        ("AnnMcVeyCV.docx", "resume"),
+    ],
+)
+def test_a_surname_containing_cv_does_not_change_a_documents_kind(tmp_path, name, kind):
+    make_docx(tmp_path, para("Hello"), name=name)
+    data = previews.Previews(tmp_path / "previews", {}).preview(tmp_path)
+    assert [(d["name"], d["kind"]) for d in data["documents"]] == [(name, kind)]
+
+
 def test_malformed_url_does_not_hide_document_and_answer_previews(tmp_path):
     packet = _build_packet(tmp_path)
     cache = previews.Previews(tmp_path / "previews", {})

@@ -120,6 +120,8 @@ def web(provider, host_ai_env, monkeypatch):
         discovery, "default_adapters", lambda: [discovery.FixtureAdapter("indeed", [hit])]
     )
     monkeypatch.setattr(discovery.http, "get_text", lambda url, *a, **kw: "")
+    # Nor does interview prep read the jobs' made-up postings again.
+    monkeypatch.setattr(ui.posting, "read", lambda row, entry, **kw: ui.posting.Posting())
     connect_a()
     assert cli.main(["ui", "--no-browser"]) == 0
     app = seen[0].app
@@ -228,6 +230,28 @@ def test_packet_generation_for_a_user_with_no_ai_is_the_setup_error(web, provide
     assert provider.bridge.sent("run") == []
 
 
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("/api/review/generate", {}),
+        ("/api/review/tailor", {"upload_id": "a" * 32}),
+        ("/api/review/revise", {"piece": "resume", "notes": "Shorter"}),
+        ("/api/review/questions", {"questions": ["Why now?"]}),
+        ("/api/review/approve", {}),
+    ],
+)
+def test_packet_writes_wait_while_a_run_is_queued_for_the_job(
+    web, provider, monkeypatch, path, extra
+):
+    job_id = web.jobs[A["email"]]
+    assert ask(web, A, "POST", "/api/review/generate", {"job_id": job_id})[0] == 200
+    asked = len(provider.runs)
+    monkeypatch.setattr(web.app.workspace_for(A).runs, "active_ids", lambda: {job_id})
+    status, _, body = ask(web, A, "POST", path, {"job_id": job_id, **extra})
+    assert status == 409 and "a run is working on" in body["error"]
+    assert len(provider.runs) == asked
+
+
 def test_apply_builds_on_user_as_own_key_and_never_the_hosts(web):
     status, _, _ = ask(web, A, "POST", "/api/apply", {"ids": [web.jobs[A["email"]]]})
     assert status == 202
@@ -237,6 +261,39 @@ def test_apply_builds_on_user_as_own_key_and_never_the_hosts(web):
     assert args[0] == "apply"
     assert environ["ANTHROPIC_API_KEY"] == KEY_A and environ[llm.OWN_KEY_VAR] == "1"
     assert environ["OPENROUTER_API_KEY"] == "" and environ["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+
+def test_apply_on_an_own_key_over_its_cap_doesnt_start(web):
+    from job_pipeline import ai_usage
+
+    accounts.Credential(folder_of(A), SECRET).set_cap(10)
+    ledger = ai_usage.Ledger(folder_of(A) / "runs" / "ai-usage.jsonl")
+    ledger.spend("claude-api", "claude-code-agent", 10.5)  # an earlier apply run's agent
+    job = web.jobs[A["email"]]
+    status, _, body = ask(web, A, "POST", "/api/apply", {"ids": [job]})
+    assert status == 429 and body["error"].startswith("Your AI key has reached its $10 monthly")
+    assert "frees up at" in body["error"] and web.launched == []
+    # Another account's key, or one under its cap, starts as before.
+    ledger.spend("openrouter", "x", 50)
+    accounts.Credential(folder_of(A), SECRET).set_cap(None)  # no cap
+    assert ask(web, A, "POST", "/api/apply", {"ids": [job]})[0] == 202
+    assert web.app.workspace_for(A).runs.wait_idle(10)
+
+
+def test_apply_pauses_at_its_own_providers_cap_and_no_others(web):
+    from job_pipeline import ai_usage
+
+    cred = accounts.Credential(folder_of(A), SECRET)
+    cred.set_cap(2, "openrouter")
+    cred.set_cap(30, "anthropic")
+    ledger = ai_usage.Ledger(folder_of(A) / "runs" / "ai-usage.jsonl")
+    ledger.spend("claude-api", "claude-code-agent", 25)  # past openrouter's cap, not its own
+    job = web.jobs[A["email"]]
+    assert ask(web, A, "POST", "/api/apply", {"ids": [job]})[0] == 202
+    assert web.app.workspace_for(A).runs.wait_idle(10)
+    ledger.spend("claude-api", "claude-code-agent", 6)
+    status, _, body = ask(web, A, "POST", "/api/apply", {"ids": [job]})
+    assert status == 429 and body["error"].startswith("Your AI key has reached its $30 monthly")
 
 
 def test_apply_for_a_user_with_no_ai_is_the_setup_error_even_for_the_owner(web):

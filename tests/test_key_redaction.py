@@ -133,7 +133,7 @@ def test_a_key_is_found_as_it_is_in_a_url_and_in_json():
 def test_every_variable_a_key_or_sign_in_is_kept_in_is_known():
     known = {*llm.API_KEY_VARS, *agent.SERVER_SIGN_INS, *agent.COPILOT_TOKENS}
     assert known | set(service_tokens.APP_SECRET_VARS) == set(redact.KEY_VARS)
-    secrets = {accounts.SECRET_VAR, "GITHUB_APP_CLIENT_SECRET"}
+    secrets = {accounts.SECRET_VAR, "GITHUB_APP_CLIENT_SECRET", "SMTP_PASSWORD"}
     assert set(service_tokens.APP_SECRET_VARS) == secrets
     assert redact.env_keys({"GEMINI_API_KEY": KEY, "PATH": "/bin"}) == [KEY]
 
@@ -150,6 +150,10 @@ SHAPED = {
     "copilot": "github_pat_11MADEUP0_" + "aB3" * 15,
     "openai": "sk-proj-" + OPENAI_PART,
     "gemini": OLD_KEY,
+    "deepseek": "sk-" + "0a1b2c3d4e5f6a7b" * 2,
+    "groq": "gsk_" + "Made0UpKeys4" * 4 + "aB3c",
+    "xai": "xai-" + "Made0UpKeys4" * 6 + "aB3c",
+    "mistral": "Made0UpKeys4" * 2 + "aBcDeF12",  # built, so no scanner takes it for a real one
 }
 
 
@@ -204,6 +208,10 @@ def test_a_key_is_known_by_its_shape_when_nobody_names_it():
         "https://jobs.example.com/sk-admin-telecommunications-2026",
         "https://example.com/task-da39a3ee5e6b4b0d3255bfef95601890afd80709",
         "highs_and_lows_of_the_2025_market, roughs_",
+        "https://jobs.example.com/xai-Senior-Engineer-R2026, gsk_ and xai- start keys",
+        "build " + "3fa85f6457174562" * 2 + ", md5 " + "D41D8CD98F00B204" * 2,
+        "https://jobs.example.com/job/Senior-Engineer_Abc" + "1234567890" * 2 + "123456789",
+        "SoftwareEngineerMachineLearning2026 and requisitionNumberR2026123",
         "sk-ant-... is what a key starts with; AIza too",
     ],
 )
@@ -213,7 +221,7 @@ def test_ordinary_text_that_looks_a_little_like_a_key_is_left_alone(text):
 
 @pytest.mark.parametrize(
     "start",
-    ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-"]
+    ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-", "gsk_", "xai-", "aB3"]
     + ["sk-proj-", "sk-svcacct-", "sk-proj-telecommunicat-", "sk-T3BlbkF", "T3BlbkFJ-"],
 )
 def test_text_made_to_look_like_the_start_of_many_keys_is_still_quick_to_clean(start):
@@ -283,19 +291,11 @@ def test_the_bridges_web_searches_never_name_the_key(model_backends_on, quoting,
         assert_no_key(str(failed(run, spec_for(adapter, quoting), "p", True)))
 
 
-def test_a_call_through_model_backends_never_names_the_key(model_backends_on, quoting, tmp_path):
+def test_a_call_through_model_backends_never_names_the_key(model_backends_on, quoting):
     quoting.status = 429
-    ledger = tmp_path / "mb.db"
-    token = ai_adapters.LEDGER_PATH.set(ledger)
-    try:
-        error = failed(ai_adapters.run_openai, spec_for("openai", quoting), "p", False)
-    finally:
-        ai_adapters.LEDGER_PATH.reset(token)
+    error = failed(ai_adapters.run_openai, spec_for("openai", quoting), "p", False)
     assert isinstance(error, ai_adapters.LimitError) and "[key]" in str(error)
     assert_no_key(str(error))
-    stored = b"".join(p.read_bytes() for p in tmp_path.glob("mb.db*")).decode("latin-1")
-    assert "has been suspended" in stored
-    assert_no_key(stored)
 
 
 @pytest.mark.parametrize(
@@ -386,7 +386,7 @@ def interrupted_run(tmp_path, monkeypatch, before: str = "") -> list[str]:
     logs = tmp_path / "logs"
     said = [logs / "agent.out.log", logs / "agent.err.log"]
 
-    def interrupted(proc, timeout):
+    def interrupted(proc, timeout, idle=None):
         while not all(KEY in log.read_text(encoding="utf-8") for log in said):
             assert proc.poll() is None
             time.sleep(0.02)
@@ -874,7 +874,7 @@ def test_files_with_no_key_in_them_are_not_written_again(tmp_path):
     book = CompanyBook(store.folder, survey=store)
     book.record_scan("Acme", {"state": "failed", "message": "HTTP 500: try again"})
     ai_usage.Ledger(folder / "runs" / "ai-usage.jsonl").pause("acct", 600, "HTTP 429: wait")
-    files = [p for p in folder.rglob("*") if p.is_file()]
+    files = [p for p in folder.rglob("*") if p.is_file() and p.suffix != ".lock"]
     before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files}
     start_clean_up(tmp_path)
     assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files} == before

@@ -1,8 +1,12 @@
-"""Run a tool-enabled LLM CLI (Claude Code or Copilot) as a locked-down agent inside one folder."""
+"""Run a tool-enabled LLM CLI (Claude Code, Copilot, Codex) as a locked-down agent in one folder.
+
+The agent on the server owner's own plans starts no CLI here: see plans_agent.py. Gemini CLI is
+started by gemini_agent.py, with none of its own tools."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -15,7 +19,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import redact
+from . import codex_agent, redact
 from .llm import (
     API_KEY_VARS,
     OPENROUTER_ANTHROPIC_URL,
@@ -28,7 +32,9 @@ from .llm import (
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
-AGENT_BACKENDS = ("claude", "copilot")
+# codex: only on an account's OpenAI key; gemini: only on its Gemini key (gemini_agent); plans:
+# only on the owner's own plans (plans_agent)
+AGENT_BACKENDS = ("claude", "copilot", "codex", "gemini", "plans")
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
 # run note spells them, `uv run --no-project --with <pkg> python <script>`) and moving files
 # around. No PowerShell or LibreOffice: job-pipeline renders the PDF for the one-page check
@@ -52,7 +58,7 @@ WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
 
 @dataclass(frozen=True)
 class AgentSpec:
-    name: str  # claude | copilot
+    name: str  # claude | copilot | codex | gemini | plans
     model: str | None = None
 
 
@@ -64,7 +70,10 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     """
     name, _, m = spec.strip().partition(":")
     if name not in AGENT_BACKENDS or "," in spec:
-        raise LLMError(f"apply runs claude or copilot, not '{spec}'")
+        raise LLMError(
+            "apply runs claude or copilot, or on an account's own AI codex, gemini or plans, "
+            f"not '{spec}'"
+        )
     model = m or model
     check_model(model)  # a flag or shell syntax here would loosen the lockdown
     return AgentSpec(name, model)
@@ -104,15 +113,22 @@ def headless_argv(
 
     Claude: --restricted and --strict-mcp-config keep the user's settings, hooks and MCP
     servers out, and dontAsk denies anything off the allow list instead of waiting for an
-    answer. Where its shell is sandboxed, it can't read the `private` paths except `packet`
-    (sandbox_settings). Copilot support is experimental: its flags are less proven than
-    Claude's.
+    answer; its reply comes as JSON, with what the run cost (read_result). Where its shell is
+    sandboxed, it can't read the `private` paths except `packet` (sandbox_settings). Copilot
+    support is experimental: its flags are less proven than Claude's. Codex: what it may do is
+    in the config its run_folder writes (codex_agent).
     """
     check_own_key(spec)
+    if spec.name == "plans":
+        raise LLMError("your plans' agent isn't a CLI this server starts")  # plans_agent.run
+    if spec.name == "gemini":
+        raise LLMError("gemini starts only with its run's own settings")  # gemini_agent.run
+    if spec.name == "codex":
+        return codex_agent.argv(spec.model)
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
-    return [exe, "-p", "--output-format", "text", "--no-session-persistence", "--restricted",
+    return [exe, "-p", "--output-format", "json", "--no-session-persistence", "--restricted",
             "--strict-mcp-config", "--permission-mode", "dontAsk",
             *_sandbox(spec, packet, private), *_claude_allow(), *_model(spec)]  # fmt: skip
 
@@ -137,6 +153,8 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     """
     _check_line(line)
     check_own_key(spec)
+    if spec.name in ("codex", "gemini", "plans"):  # confined only in an unattended run
+        raise LLMError(f"--interactive runs claude or copilot, not {spec.name}")
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-i", line, *_copilot_allow(), *_model(spec)]
@@ -190,6 +208,8 @@ def _allowed(name: str, backend: str) -> bool:
         return True
     if backend == "copilot":
         return name in COPILOT_ENV or name.startswith(COPILOT_ENV_PREFIXES)
+    if backend in ("codex", "gemini"):  # their key and folders are set for each run
+        return False
     return name in CLAUDE_ENV or name.startswith(CLAUDE_ENV_PREFIXES)
 
 
@@ -205,7 +225,9 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     in with the account's Anthropic key, or through OpenRouter with its OpenRouter key as
     ANTHROPIC_AUTH_TOKEN (on_openrouter), the one thing it can hand out being the account's
     own, and gets none of the server's sign-ins nor the account's other keys. The key reaches
-    it only here, never as a file in its folder.
+    it only here, never as a file in its folder. Codex gets the account's OpenAI key alone, as
+    CODEX_API_KEY, and Gemini CLI its Gemini key alone; neither gets anything to sign in with off
+    the account's own keys.
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
     (agent_uv_cache), the one place outside the packet the sandbox lets it write."""
@@ -234,7 +256,25 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     if backend == "claude" and sandbox_mode(env) != "off":
         out = {k: v for k, v in out.items() if k.upper() != "UV_CACHE_DIR"}
         out["UV_CACHE_DIR"] = str(agent_uv_cache())
+    if backend == "codex" and own is not None and own.get("OPENAI_API_KEY"):
+        out[codex_agent.KEY_VAR] = own["OPENAI_API_KEY"]
+    if backend == "gemini" and own is not None and own.get("GEMINI_API_KEY"):
+        out["GEMINI_API_KEY"] = own["GEMINI_API_KEY"]
     return out
+
+
+@contextmanager
+def run_env(
+    spec: AgentSpec, packet: Path, private: Iterable[Path] = ()
+) -> Iterator[dict[str, str]]:
+    """The environment for one headless run in `packet`: child_env, and for Codex the run's own
+    folder, whose config confines it to the packet (codex_agent.run_folder)."""
+    env = child_env(backend=spec.name)
+    if spec.name != "codex":
+        yield env
+        return
+    with codex_agent.run_folder(packet, private, env, agent_uv_cache(), SANDBOX_DOMAINS) as env:
+        yield env
 
 
 # ---------------------------------------------------------------- sandbox (macOS and Linux)
@@ -360,22 +400,44 @@ def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
 
 def own_agent(environ: Mapping[str, str] | None = None) -> str:
     """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
-    (its plan), anthropic, openrouter or copilot; "" when it doesn't say."""
+    (its plan), anthropic, openrouter, copilot, openai, gemini or plans (the server
+    owner's own); "" when it doesn't say."""
     env = os.environ if environ is None else environ
     return (env.get(OWN_AGENT_VAR) or "").strip()
 
 
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
     """On a ui account's own AI the agent signs in only with what the account connected: its
-    Claude plan, Anthropic key or OpenRouter key (Claude Code), or its Copilot plan (copilot),
-    never with the server's sign-ins."""
+    Claude plan, Anthropic key or OpenRouter key (Claude Code), its Copilot plan (copilot),
+    its OpenAI key (codex) or its Gemini key (gemini), never with the server's sign-ins. Codex
+    and Gemini CLI run on nothing else."""
     env = os.environ if environ is None else environ
-    if own_keys(env) is None:
+    own = own_keys(env)
+    if own is None:
+        if spec.name == "codex":
+            raise LLMError("codex builds packets only on an account's own OpenAI key")
+        if spec.name == "gemini":
+            raise LLMError("gemini builds packets only on an account's own Gemini key")
+        if spec.name == "plans":
+            raise LLMError("plans builds packets only for an account whose profile has Your plans")
         return
     signed_in = own_agent(env)
+    if (signed_in == "plans") != (spec.name == "plans"):
+        builds = "Your plans" if signed_in == "plans" else "another provider"
+        raise LLMError(f"your own AI builds packets with {builds}, not {spec.name}")
+    if signed_in == "plans":
+        return
     if signed_in == "copilot":
         if spec.name != "copilot" or not (env.get("COPILOT_GITHUB_TOKEN") or "").strip():
             raise LLMError(f"your own AI builds packets with GitHub Copilot, not {spec.name}")
+        return
+    if signed_in == "openai":
+        if spec.name != "codex" or not own["OPENAI_API_KEY"]:
+            raise LLMError(f"your own AI builds packets with Codex on OpenAI, not {spec.name}")
+        return
+    if signed_in == "gemini":
+        if spec.name != "gemini" or not own["GEMINI_API_KEY"]:
+            raise LLMError(f"your own AI builds packets with Gemini CLI, not {spec.name}")
         return
     if spec.name != "claude":
         raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
@@ -383,8 +445,8 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
         return
     if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
         raise LLMError(
-            "building a packet on your own AI needs Claude, Anthropic, OpenRouter or GitHub "
-            "Copilot connected"
+            "building a packet on your own AI needs Claude, Anthropic, OpenRouter, GitHub "
+            "Copilot, OpenAI or Gemini connected"
         )
 
 
@@ -394,6 +456,27 @@ class RunResult:
     timed_out: bool
     out: str
     err: str
+    cost: float | None = None  # USD the agent says the run cost (read_result); None: unknown
+    tokens: codex_agent.Tokens | None = None  # what Codex or Gemini CLI used, with no price
+
+
+def read_result(out: str) -> tuple[str, float | None]:
+    """A Claude Code run's reply and what it cost in USD, from its --output-format json result
+    ({"type": "result", "result": reply, "total_cost_usd": cost, ...}); out as it is and None
+    when it isn't one (a run killed before it answered, or another agent's text)."""
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return out, None
+    if not isinstance(data, dict) or data.get("type") != "result":
+        return out, None
+    reply = data.get("result")
+    cost = data.get("total_cost_usd")
+    usd = float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
+    return (
+        reply if isinstance(reply, str) else "",
+        usd if usd is not None and math.isfinite(usd) and usd >= 0 else None,
+    )
 
 
 def run_headless(
@@ -403,6 +486,7 @@ def run_headless(
     log_dir: Path,
     timeout: float | None,
     env: Mapping[str, str] | None = None,
+    idle: Callable[[], None] | None = None,
 ) -> RunResult:
     """Run an agent in `cwd` with `prompt` on stdin, logging prompt, stdout and stderr to
     files in `log_dir`.
@@ -412,7 +496,10 @@ def run_headless(
     process group/session so a timeout or Ctrl+C (or, on POSIX, a hangup or SIGTERM) can kill
     everything it started. The key or token it signed in with is taken out of its output and
     those files, since a run that fails shows its last line on the page. An interrupted run's
-    files are cleaned too; clean_logs does it for one that was killed outright.
+    files are cleaned too; clean_logs does it for one that was killed outright. A run asked
+    for JSON (headless_argv) answers with its reply as out and what it cost (read_result).
+    idle, when given, is called over and over while the agent runs, for work this process has to
+    keep doing meanwhile; each call should take a fraction of a second.
     """
     env = child_env() if env is None else dict(env)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -437,7 +524,7 @@ def run_headless(
             )
             try:
                 with hangup_interrupts():  # also when the caller holds them already
-                    timed_out = _wait(proc, timeout)
+                    timed_out = _wait(proc, timeout, idle)
             except KeyboardInterrupt:
                 _kill_tree(proc)
                 raise
@@ -449,17 +536,34 @@ def run_headless(
                 redact.clean_file(path, keys, redact.BIGGEST_FILE)
         raise
     out_text, err_text = (redact.clean_file(path, keys) or "" for path in (out_path, err_path))
-    return RunResult(proc.returncode, timed_out, out_text, err_text)
+    cost = tokens = None
+    if _json_output(argv):
+        out_text, cost = read_result(out_text)
+    elif argv[1:3] == ["exec", "--json"]:  # codex_agent.argv
+        out_text, failure, tokens = codex_agent.read_events(out_text)
+        err_text = failure or err_text  # its own log lines say less
+    return RunResult(proc.returncode, timed_out, out_text, err_text, cost, tokens)
 
 
-def _wait(proc: subprocess.Popen, timeout: float | None) -> bool:
+def _json_output(argv: list[str]) -> bool:
+    """Whether argv asks Claude Code for its reply as JSON (headless_argv)."""
+    return any(a == "--output-format" and b == "json" for a, b in zip(argv, argv[1:], strict=False))
+
+
+def _wait(
+    proc: subprocess.Popen, timeout: float | None, idle: Callable[[], None] | None = None
+) -> bool:
     """Wait for the agent to exit (no deadline if `timeout` is None); True if it timed out.
 
     Waits in short slices: on Windows one long wait is a single call Ctrl+C can't interrupt,
     so it would only land once the agent exited, and the agent's own process group ignores
-    Ctrl+C.
+    Ctrl+C. With idle, its calls take the slices' place.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
+    while idle is not None and proc.poll() is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            return True
+        idle()
     while True:
         left = WAIT_SLICE if deadline is None else min(WAIT_SLICE, deadline - time.monotonic())
         if left <= 0:

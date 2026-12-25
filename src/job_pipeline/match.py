@@ -306,7 +306,8 @@ _MATERIALS = [
 _DEADLINE = re.compile(
     r"(?:deadline|apply by|applications? (?:due|close|accepted until)|closing date|posting end)"
     r"[^.\n]{0,40}?(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}"
-    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.? \d{1,2},? \d{4})",
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+    r" \d{1,2}(?:st|nd|rd|th)?,? \d{4})",
     re.I,
 )
 

@@ -4,21 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="job-pipeline-token" content="{{TOKEN}}">
-  <title>Account · job-pipeline</title>
+  <title>Account · Job Pipeline</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f6b4f'/%3E%3Cpath d='M6 7.5h12M6 12h8M6 16.5h4' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/app.css">
   <script src="/account.js" defer></script>
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="/">job-pipeline</a>
+    <a class="brand" href="/"><svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><rect width="24" height="24" rx="6"/><path d="M6 7.5h12M6 12h8M6 16.5h4"/></svg><span class="brand-name">Job Pipeline</span></a>
     <a href="/" class="account-back">Back to my jobs</a>
   </header>
   <main class="account-page">
+    <!-- Until the script runs its forms do nothing: method="dialog" outside a dialog keeps the
+         browser from sending them itself, which would put a password in the address. The script
+         hides this note, which app.css holds back for a moment. -->
+    <p class="auth-error script-note" id="script-note" role="alert">This page hasn't finished loading, so its buttons don't work yet. Reload the page to try again.</p>
     <p class="auth-error" id="account-error" role="alert" hidden></p>
 
     <section class="account-section" aria-labelledby="me-title">
       <h1 id="me-title">Your account</h1>
       <p><span id="me-name"></span> <span class="muted" id="me-email"></span></p>
+      <!-- Shown when the server sends email (account.js showVerified). -->
+      <div id="verify" hidden>
+        <p class="muted" id="verify-status" role="status"></p>
+        <button type="button" id="verify-send" hidden>Email me a verification link</button>
+      </div>
       <button type="button" id="sign-out">Sign out</button>
     </section>
 
@@ -29,23 +39,12 @@
       <p class="muted" id="ai-key-notice" role="status" hidden></p>
       <ul class="ai-providers" id="ai-providers" aria-label="AI providers"
           aria-describedby="ai-key-status"></ul>
-      <form class="ai-key-form" id="ai-cap-form" hidden>
-        <label for="ai-cap-input" class="ai-key-label">Monthly spending cap, per provider</label>
-        <p class="muted small ai-cap-status" id="ai-cap-status"></p>
-        <span class="ai-cap-amount">$
-          <input type="number" id="ai-cap-input" min="0.01" max="100000" step="0.01"
-                 inputmode="decimal" aria-label="Monthly cap in US dollars">
-        </span>
-        <label class="ai-cap-none"><input type="checkbox" id="ai-cap-none"> No cap</label>
-        <button type="submit" id="ai-cap-save">Save cap</button>
-      </form>
-      <p class="auth-error" id="ai-cap-error" role="alert" hidden></p>
     </section>
 
     <section class="account-section" aria-labelledby="password-title">
       <h2 id="password-title">Change your password</h2>
       <p class="muted small">Your other browsers are signed out when you change it.</p>
-      <form class="auth-form" id="password-form" novalidate>
+      <form class="auth-form" id="password-form" method="dialog" novalidate>
         <label>Current password
           <input type="password" name="current" autocomplete="current-password" required maxlength="200">
         </label>
@@ -65,16 +64,18 @@
     <section class="account-section" id="people" aria-labelledby="people-title" hidden>
       <h2 id="people-title">People</h2>
       <p class="muted small" id="people-lead"></p>
-      <form class="invite-form" id="invite-form" novalidate>
+      <form class="invite-form" id="invite-form" method="dialog" novalidate>
         <label for="invite-email">Invite someone by email</label>
         <input type="email" id="invite-email" name="email" autocomplete="off" required maxlength="254">
         <button type="submit" class="primary">Make an invite code</button>
+        <button type="button" id="invite-mail" hidden>Email an invite</button>
       </form>
+      <p class="muted" id="mail-done" role="status" hidden></p>
       <div class="code-box" id="code-box" role="status" hidden>
         <p id="code-what"></p>
         <p><code id="code-value"></code></p>
         <p class="muted small">Or send the link: <code id="code-link"></code></p>
-        <p class="muted small">It works once, for 7 days. Send it to them yourself: this server sends no email.</p>
+        <p class="muted small">It works once, for 7 days. Send it to them yourself.</p>
       </div>
       <table class="people">
         <thead>

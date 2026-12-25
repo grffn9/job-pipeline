@@ -53,7 +53,9 @@ def describe(job: Job, params: dict) -> str:
         data = get_json(
             f"{params['base'].rstrip('/')}/api/apply/v2/jobs/{pid}", {"domain": params["domain"]}
         )
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     return html_to_text(data.get("job_description", ""))
 

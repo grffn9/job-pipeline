@@ -22,6 +22,7 @@ from . import (
     rank,
     stability,
 )
+from .http import FetchError
 from .match import excluded_level, prefilter, rule_category, rule_deadline, rule_materials
 from .models import Company, Job
 from .prefs import Prefs
@@ -31,13 +32,20 @@ MAX_CANDIDATES = 250  # per company, after the title prefilter
 
 
 class CultureBook(Protocol):
-    """Where a company's culture score is kept between scans (company_book.CompanyBook)."""
+    """Where a company's culture score and the AI's judgement of its job security are kept
+    between scans (company_book.CompanyBook)."""
 
     def culture_score(self, name: str) -> int | None:
         """The company's score while it is fresh, else None."""
 
     def record_culture(self, name: str, score: int) -> None:
         """Keep the company's score as read now."""
+
+    def stability_signal(self, name: str) -> int | None:
+        """The judgement of the company (1 or -1) while it is fresh, else None."""
+
+    def record_stability(self, name: str, signal: int) -> None:
+        """Keep the judgement of the company (1, -1 or 0) as made now."""
 
 
 @dataclass
@@ -51,6 +59,22 @@ class Result:
     # Postings left out, with the reason: the prefs filters (location or active clearance) or a
     # link that doesn't open the posting (link_check).
     filtered: list[tuple[Job, str]] = field(default_factory=list)
+    # Links of filtered postings whose job is saved all the same, through another posting of
+    # its group that took its place (_promote): the job itself wasn't left out.
+    replaced: set[str] = field(default_factory=set)
+
+    def link_left_out(self) -> list[dict]:
+        """The jobs left out for their link (link_check.REASONS, never location or clearance),
+        each {"title", "url", "reason"} once, in the order found, for the scan's summary and
+        the Companies tab. A posting whose job another posting stood in for isn't one."""
+        out: list[dict] = []
+        seen: set[str] = set()
+        for job, reason in self.filtered:
+            if reason not in link_check.REASONS or job.url in self.replaced or job.url in seen:
+                continue
+            seen.add(job.url)
+            out.append({"title": job.title, "url": job.url, "reason": reason})
+        return out
 
 
 def _judge(job: Job, prefs: Prefs) -> location.Verdict:
@@ -174,6 +198,15 @@ def _groups(jobs: list[Job], prefs: Prefs) -> list[tuple[Job, list[Job]]]:
     return out
 
 
+def _text(src: Source, job: Job, params: dict) -> str:
+    """The posting's description from describe(), "" when the board couldn't be asked: one
+    posting that can't be read doesn't stop the company's scan."""
+    try:
+        return src.describe(job, params)
+    except FetchError:
+        return ""
+
+
 def _describe(
     buckets: list[list[Job]], src: Source, params: dict, prefs: Prefs, res: Result
 ) -> tuple[list[list[Job]], set[int]]:
@@ -199,7 +232,7 @@ def _describe(
         if not need:
             break
         with ThreadPoolExecutor(4) as pool:
-            texts = list(pool.map(lambda j: src.describe(j, params), need))
+            texts = list(pool.map(lambda j: _text(src, j, params), need))
         for j, text in zip(need, texts, strict=True):
             j.description = text
             described.add(id(j))
@@ -239,14 +272,43 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
         pass
 
 
-def _company_stability(company: str, backend) -> Callable[[], int]:
-    """The AI's judgement of how secure a job at company looks (llm.rate_company_stability),
-    asked the first time it is wanted and remembered, so a scan judges each company once."""
-    judged: list[int] = []
+def _company_stability(
+    company: str, backend, book: CultureBook | None = None, kind: str = ""
+) -> Callable[[], int | None]:
+    """How secure a job at company looks when a posting doesn't say, from the survey's kind of
+    company for it (prefs employer_types) and the AI. A public one (government, a nonprofit, a
+    university) is stable, with nothing asked. Any other takes the AI's judgement
+    (llm.company_stability_answer, with the kind as a hint), or None without the AI or when it
+    gives no usable answer, which unlike NO_SIGNAL says nothing of the employer. It is asked the
+    first time it is wanted and remembered, so a scan judges each company once. With a book, a
+    judgement it keeps that is still fresh is used instead of asking, and a new one is kept there;
+    a failed or unusable answer is never kept, and an "unknown" one never counts as fresh, so the
+    next scan asks again. The book is best-effort, as in _company_culture."""
+    judged: list[int | None] = []
 
-    def judge() -> int:
+    def ask() -> int | None:
+        if kind == "public":
+            return stability.STABLE
+        if backend is None:
+            return None
+        if book is not None:
+            try:
+                kept = book.stability_signal(company)
+            except (OSError, ValueError):  # unreadable: ask, as with nothing kept
+                kept = None
+            if kept is not None:
+                return kept
+        signal = llm.company_stability_answer(company, backend, kind)
+        if signal is not None and book is not None:
+            try:
+                book.record_stability(company, signal)
+            except (OSError, ValueError):  # not kept: asked again next scan
+                pass
+        return signal
+
+    def judge() -> int | None:
         if not judged:
-            judged.append(llm.rate_company_stability(company, backend))
+            judged.append(ask())
         return judged[0]
 
     return judge
@@ -258,11 +320,12 @@ def _fill(
     params: dict,
     backend,
     causes: str = "",
-    company_stability: Callable[[], int] | None = None,
+    company_stability: Callable[[], int | None] | None = None,
 ) -> None:
     """Details (the application form where the board has one), rule-based materials/deadline/
     clearance, pay, the benefits, growth and balance scores, the stability signal (from the
-    posting, else company_stability's judgement of the employer), LLM enrichment and, with
+    posting, else company_stability's judgement of the employer; stability_from says which), whether
+    the posting's full text was there to score (text_read), LLM enrichment and, with
     causes (prefs mission), the AI's mission score, in place."""
     own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
     with ThreadPoolExecutor(4) as pool:
@@ -275,17 +338,20 @@ def _fill(
         j.deadline = j.deadline or rule_deadline(j.description)
         j.clearance = match.clearance_status(j.description)
     for j in matches:
+        j.text_read = bool(j.description.strip()) and not j.summary_only
         if not j.pays:
             j.pays = comp.parse_pay(j.description)
         j.benefits = j.benefits or benefits.score(j.description)
         j.growth = j.growth or growth.score(j.description)
         j.balance = j.balance or balance.score(j.description)
         j.stability = j.stability or stability.score(j.title, j.description, j.company)
+        j.stability_from = stability.POSTING if stability.read(j.stability) else ""
     unsure = [j for j in matches if not stability.read(j.stability)]
     if company_stability is not None and unsure:  # the posting says nothing: ask of the company
         signal = company_stability()
-        for j in unsure:
-            j.stability = signal
+        if signal is not None:
+            for j in unsure:
+                j.stability, j.stability_from = signal, stability.EMPLOYER
     if backend is not None and own:
         llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
     if backend is not None and causes:
@@ -349,13 +415,14 @@ def _promote(
     backend,
     prefs: Prefs,
     res: Result,
-    company_stability: Callable[[], int] | None = None,
+    company_stability: Callable[[], int | None] | None = None,
 ) -> Job | None:
     """rep can't be the row, for the reason why: its link doesn't open its posting, or it needs
     an active clearance that only its details showed. Drop it, and make the next best member of
     its group (fresh copies of the postings as merged) the row, once its own link is checked,
     filled the same way and judged on its own clearance. The rest become the new row's variants.
     None when no member will do."""
+    first = len(res.filtered)
     res.filtered.append((rep, why))
     others = [m for m in members if m.url != rep.url]
     for alt in _best_first(others, prefs):
@@ -365,7 +432,7 @@ def _promote(
             continue
         alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
         if src is not None and src.describe and not alt.description:
-            alt.description = src.describe(alt, params)  # only the best one was described
+            alt.description = _text(src, alt, params)  # only the best one was described
         _fill([alt], src, params, backend, prefs.mission, company_stability)
         if prefs.drop_active_clearance and alt.clearance == "active":
             res.filtered.append((alt, ACTIVE_CLEARANCE))
@@ -379,6 +446,7 @@ def _promote(
                 if m.location not in alt.extra_locations:
                     alt.extra_locations.append(m.location)
             _fold(alt, m)
+        res.replaced.update(j.url for j, _ in res.filtered[first:])
         return alt
     return None
 
@@ -414,8 +482,8 @@ def scan_company(
     """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
     is filtered and matches rank FDE first. Without a target (the setup survey's job titles and
     level) it looks for AI/ML and forward-deployed roles at entry or mid level. culture_book
-    keeps the company's culture score between scans (_company_culture); without the AI it is
-    neither read nor written."""
+    keeps the company's culture score and job security between scans (_company_culture,
+    _company_stability); without the AI it is neither read nor written."""
     prefs = prefs or Prefs()
     res = Result(company)
     try:
@@ -490,7 +558,8 @@ def scan_company(
 
         with ThreadPoolExecutor(4) as pool:
             problems = dict(zip(map(id, matches), pool.map(_link_problem, matches), strict=True))
-        judge = _company_stability(company.name, backend) if backend is not None else None
+        kind = prefs.type_of(company.name)
+        judge = _company_stability(company.name, backend, culture_book, kind)
         opens = [j for j in matches if not problems[id(j)]]
         _fill(opens, src, company.params, backend, prefs.mission, judge)
 

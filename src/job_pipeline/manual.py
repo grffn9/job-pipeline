@@ -9,10 +9,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import balance, benefits, comp, growth, llm, match, posting, stability
+from .addresses import is_public_url
 from .apply import MIN_POSTING, is_web_link
-from .companies import is_job_board
+from .companies import is_job_board, job_board_refusal
 from .db import parse_date
-from .models import Job
+from .models import Company, Job
+from .scan import CultureBook, _company_culture
 from .sources import parse_link
 
 PASTE_END = "END"  # the line that ends a pasted posting
@@ -34,7 +36,8 @@ def clean_link(
 ) -> str:
     """The link without surrounding space, "" for none. Only web addresses on a company's
     own career site or ATS board are accepted: direct aggregator URLs (LinkedIn, Indeed,
-    Glassdoor, ZipRecruiter, ...) are rejected with EntryError unless resolved."""
+    Glassdoor, ZipRecruiter, ...) are rejected with EntryError unless resolved, and so is a link
+    to anything but a public site."""
     link = (text or "").strip()
     if not link:
         return ""
@@ -48,12 +51,12 @@ def clean_link(
                 and is_web_link(resolved)
                 and not is_job_board(resolved)
                 and not posting.is_non_career_url(resolved)
+                and is_public_url(resolved)
             ):
                 return resolved
-        raise EntryError(
-            f"Direct aggregator URL is not allowed ({link!r}): provide the company's own "
-            "career site or ATS board link instead"
-        )
+        raise EntryError(job_board_refusal(link))
+    if not is_public_url(link):
+        raise EntryError(f"Not a link to a public site: {link!r}")
     return link
 
 
@@ -106,6 +109,7 @@ def _with_rules(job: Job, text: str) -> Job:
     job.growth = growth.score(text)
     job.balance = balance.score(text)
     job.stability = stability.score(job.title, text, job.company)
+    job.stability_from = stability.POSTING if job.stability else ""
     return job
 
 
@@ -148,6 +152,17 @@ def rate_mission(job: Job, text: str, causes: str, backend: llm.Backend | llm.Ch
     rated = replace(job, description=text or job.description)
     llm.rate_mission([rated], causes, backend)
     job.mission, job.mission_causes = rated.mission, rated.mission_causes
+
+
+def fill_culture(
+    job: Job, backend: llm.Backend | llm.Chain | None, book: CultureBook | None = None
+) -> None:
+    """Give a job whose posting showed nothing of its team and culture (0) the score its
+    company's own pages show, in place, as a scan does: a posting's own score wins, and a score
+    book keeps is reused. Only the company's name goes to that web task, never the posting's
+    text. No AI or a failed call leaves culture 0 (no signal)."""
+    if backend is not None and job.company:
+        _company_culture([job], Company(job.company), backend, book)
 
 
 def parse_links(text: str) -> list[str]:

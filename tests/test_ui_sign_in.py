@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import threading
+import time
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from test_ui import FakeFetch, FakeLaunch
 
 from job_pipeline import accounts, cli, onboarding, ui
 from job_pipeline.auth import users
+from job_pipeline.auth.mailer import NOT_SENT, MailError
 from job_pipeline.auth.users import UserStore
 from job_pipeline.db import JobDB
 from job_pipeline.prefs import Prefs
@@ -126,6 +128,7 @@ def test_a_signed_out_visitor_is_sent_to_the_sign_in_page(site):
     status, _, data = call(site, "GET", "/api/jobs")
     assert status == 401 and data["error"]
     assert call(site, "GET", "/api/auth/me")[0] == 401
+    assert call(site, "GET", "/api/review/1/image/resume/image1.png")[0] == 401
     assert site.seen == []  # no account's files were touched
 
 
@@ -453,6 +456,169 @@ def test_sign_in_routes_work_before_the_profile_is_set_up(site):
     assert call(site, "GET", "/api/auth/me", cookie=owner)[0] == 200
 
 
+# --- a server that sends email ---
+
+
+class FakeMailer:
+    """Keeps what would have been mailed: (kind, email, code)."""
+
+    def __init__(self):
+        self.sent, self.down = [], False
+
+    def __getattr__(self, kind):
+        def send(email, code):
+            if self.down:
+                raise MailError(NOT_SENT)
+            self.sent.append((kind, email, code))
+
+        return send
+
+
+def wait_for(ready, within=30):
+    """Wait until ready(): the server answers a forgotten password before it hands on the mail,
+    so the answer can arrive first."""
+    deadline = time.monotonic() + within
+    while not ready():
+        assert time.monotonic() < deadline, "it never happened"
+        time.sleep(0.01)
+
+
+@pytest.fixture
+def mail(site):
+    """The site with a mailer, its background work held until run()."""
+    site.app.mailer = FakeMailer()
+    held = []
+    site.app.background = held.append
+
+    def run():
+        while held:
+            held.pop(0)()
+
+    return SimpleNamespace(mailer=site.app.mailer, sent=site.app.mailer.sent, held=held, run=run)
+
+
+def mailed_account(site, mail, owner, email="pat@example.com") -> str:
+    """An account made from an invite the server mailed; its session token."""
+    body = {"email": email, "mail": True}
+    status, _, data = call(site, "POST", "/api/users/invite", body, cookie=owner)
+    assert status == 200 and data["mailed"] is True and "code" not in data
+    kind, to, code = mail.sent[-1]
+    assert (kind, to) == ("invite", email)
+    body = {"email": email, "name": "Pat", "password": PASSWORD, "code": code}
+    status, headers, data = call(site, "POST", "/api/auth/signup", body)
+    assert status == 201, data
+    return session_of(headers)
+
+
+def test_the_owner_mails_an_invite_and_a_reset_link(site, mail):
+    owner = sign_up_owner(site)
+    pat = mailed_account(site, mail, owner)
+    assert call(site, "GET", "/api/auth/me", cookie=pat)[2]["verified"] is True
+    body = {"email": "pat@example.com", "mail": True}
+    status, _, data = call(site, "POST", "/api/users/reset", body, cookie=owner)
+    assert status == 200 and data["mailed"] is True and "code" not in data
+    kind, to, code = mail.sent[-1]
+    assert (kind, to) == ("reset", "pat@example.com")
+    body = {"email": to, "code": code, "password": "a new long password"}
+    assert call(site, "POST", "/api/auth/reset", body)[0] == 200
+
+
+def test_the_owner_still_gets_a_code_without_asking_for_email(site, mail):
+    owner = sign_up_owner(site)
+    data = call(site, "POST", "/api/users/invite", {"email": "a@example.com"}, cookie=owner)[2]
+    assert data["code"] and "mailed" not in data and mail.sent == []
+
+
+def test_when_the_mail_fails_the_owner_gets_a_code_to_hand_over(site, mail):
+    owner = sign_up_owner(site)
+    mail.mailer.down = True
+    body = {"email": "pat@example.com", "mail": True}
+    status, _, data = call(site, "POST", "/api/users/invite", body, cookie=owner)
+    assert status == 200 and data["mailed"] is False and data["mail_error"] == NOT_SENT
+    body = {"email": "pat@example.com", "name": "Pat", "password": PASSWORD, "code": data["code"]}
+    status, headers, _ = call(site, "POST", "/api/auth/signup", body)
+    assert status == 201
+    me = call(site, "GET", "/api/auth/me", cookie=session_of(headers))[2]
+    assert me["verified"] is False  # the owner handed it over: nothing shows who reads the mail
+
+
+def test_a_forgotten_password_is_reset_from_the_mailed_link(site, mail):
+    mailed_account(site, mail, sign_up_owner(site))
+    status, _, data = call(site, "POST", "/api/auth/forgot", {"email": "Pat@example.com"})
+    assert status == 200 and data == {"asked": True}
+    wait_for(lambda: mail.held)
+    mail.run()
+    kind, to, code = mail.sent[-1]
+    assert (kind, to) == ("forgotten", "pat@example.com")
+    body = {"email": to, "code": code, "password": "a new long password"}
+    assert call(site, "POST", "/api/auth/reset", body)[0] == 200
+
+
+def test_asking_for_a_reset_never_tells_whether_the_email_has_an_account(site, mail):
+    owner = sign_up_owner(site)  # not verified
+    mailed_account(site, mail, owner)
+    mailed_account(site, mail, owner, "off@example.com")
+    site.store.set_disabled("off@example.com", True)
+    mail.sent.clear()
+    answers = []
+    for email in ("pat@example.com", "off@example.com", OWNER, "nobody@example.com"):
+        status, headers, data = call(site, "POST", "/api/auth/forgot", {"email": email})
+        answers.append((status, sorted(headers), headers["content-length"], data))
+        assert mail.sent == []  # answered before looking anything up or sending anything
+    assert all(a == answers[0] for a in answers)
+    wait_for(lambda: len(mail.held) == len(answers))
+    mail.mailer.down = True
+    mail.held[0]()  # a mail server that is down raises nothing either
+    mail.mailer.down = False
+    mail.run()
+    assert [to for _, to, _ in mail.sent] == ["pat@example.com"]
+
+
+def test_asking_for_resets_is_limited_per_network(site, mail):
+    for _ in range(users.MAX_ADDRESS_TRIES):
+        assert call(site, "POST", "/api/auth/forgot", {"email": "x@example.com"})[0] == 200
+    status, headers, _ = call(site, "POST", "/api/auth/forgot", {"email": "x@example.com"})
+    assert status == 429 and headers["retry-after"]
+    assert call(site, "POST", "/api/auth/forgot", {"email": "x@example.com"}, token=False)[0] == 403
+
+
+def test_a_signed_in_account_verifies_its_email_from_the_mailed_link(site, mail):
+    owner = sign_up_owner(site)
+    me = call(site, "GET", "/api/auth/me", cookie=owner)[2]
+    assert me["mail"] is True and me["verified"] is False
+    status, _, data = call(site, "POST", "/api/auth/verify/send", {}, cookie=owner)
+    assert status == 200 and data == {"sent": True}
+    kind, to, code = mail.sent[-1]
+    assert (kind, to) == ("verify", OWNER)
+    assert call(site, "POST", "/api/auth/verify", {"code": code})[0] == 401  # signed out
+    assert call(site, "POST", "/api/auth/verify", {"code": "wrong"}, cookie=owner)[0] == 400
+    status, _, data = call(site, "POST", "/api/auth/verify", {"code": code}, cookie=owner)
+    assert status == 200 and data == {"verified": True}
+    assert call(site, "GET", "/api/auth/me", cookie=owner)[2]["verified"] is True
+
+
+def test_a_verification_email_that_fails_says_so(site, mail):
+    owner = sign_up_owner(site)
+    mail.mailer.down = True
+    status, _, data = call(site, "POST", "/api/auth/verify/send", {}, cookie=owner)
+    assert status == 502 and data["error"] == NOT_SENT
+
+
+def test_the_sign_in_page_learns_whether_the_server_sends_email(site, mail):
+    data = call(site, "GET", "/api/auth/options")[2]
+    assert data == {"provider": "app", "sign_up": "invite", "mail": True}
+
+
+def test_without_a_mail_server_nothing_is_mailed(site):
+    owner = sign_up_owner(site)
+    assert call(site, "GET", "/api/auth/me", cookie=owner)[2]["mail"] is False
+    assert call(site, "POST", "/api/auth/forgot", {"email": OWNER})[0] == 404
+    assert call(site, "POST", "/api/auth/verify/send", {}, cookie=owner)[0] == 404
+    body = {"email": "pat@example.com", "mail": True}
+    assert call(site, "POST", "/api/users/invite", body, cookie=owner)[0] == 404
+    assert call(site, "GET", "/api/users", cookie=owner)[2]["invites"] == []
+
+
 # --- a server that signs in with Cloudflare Access instead ---
 
 
@@ -534,6 +700,7 @@ def test_a_hosted_server_prints_the_owners_one_time_setup_link(served, monkeypat
         ({"AUTH_PROVIDER": "magic"}, "AUTH_PROVIDER"),
         ({"SIGN_UP": "maybe"}, "SIGN_UP"),
         ({"SIGN_UP": "open"}, "SIGN_UP"),
+        ({"SMTP_HOST": "smtp.example.com"}, "SMTP_FROM"),
     ],
 )
 def test_ui_refuses_a_sign_in_setting_it_cant_use(served, monkeypatch, capsys, env, why):
@@ -541,6 +708,19 @@ def test_ui_refuses_a_sign_in_setting_it_cant_use(served, monkeypatch, capsys, e
         monkeypatch.setenv(name, value)
     assert cli.main(["ui", "--no-browser"]) == 2
     assert why in capsys.readouterr().out and served == []
+
+
+def test_ui_sends_email_only_with_a_mail_server_set(served, monkeypatch, capsys):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert served[0].app.mailer is None and "Email:" not in capsys.readouterr().out
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM", "jobs@example.com")
+    monkeypatch.setenv("APP_URL", "https://jobs.example.com")
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert served[1].app.mailer.url == "https://jobs.example.com"
+    assert "Email: invite and reset links go out through smtp.example.com" in (
+        capsys.readouterr().out
+    )
 
 
 def test_users_command_invites_resets_and_lists(capsys):

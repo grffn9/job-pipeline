@@ -2,7 +2,8 @@
  * Thin Node.js ESM bridge to `model-backends` for job-pipeline's Python modules.
  *
  * Reads one JSON request on stdin and writes one JSON response on stdout.
- * Never logs prompts or secrets; UsageLedger records only metadata and token counts.
+ * Never logs prompts or secrets, and keeps no usage ledger: job-pipeline's router records spend
+ * and decides which account a limit pauses.
  */
 
 // MODEL_BACKENDS_ENTRY (set by model_backends.py) names a local checkout's build when one is
@@ -13,7 +14,6 @@ const {
   BackendError,
   ConnectError,
   PROVIDER_CATALOG,
-  UsageLedger,
   checkCallbackState,
   checkKey,
   claudeCliLogin,
@@ -97,7 +97,27 @@ function retryAfterMs(value) {
   return Number.isNaN(when) ? undefined : Math.max(0, when - Date.now());
 }
 
-async function webAnthropic(req) {
+/**
+ * Refusal categories billed even when Claude declines before any output. In any other, the reply
+ * reports its tokens but isn't billed for them (platform.claude.com, "Refusals and fallback
+ * pricing"). ai_adapters.py has the same list.
+ */
+const BILLED_REFUSALS = ["bio", "frontier_llm", "reasoning_extraction"];
+
+/** Add what one Messages API turn (none, if it never began) is billed for to `used`. */
+function countTurn(used, message) {
+  const unbilled =
+    message?.stop_reason === "refusal" &&
+    !message.content?.length &&
+    !BILLED_REFUSALS.includes(message.stop_details?.category);
+  if (unbilled) return;
+  used.inputTokens += message?.usage?.input_tokens ?? 0;
+  used.outputTokens += message?.usage?.output_tokens ?? 0;
+  used.searches += message?.usage?.server_tool_use?.web_search_requests ?? 0;
+}
+
+/** Both web calls add what they use to `used` as they go, so a failed one still reports it. */
+async function webAnthropic(req, used) {
   const { default: Anthropic } = await import("@anthropic-ai/sdk");
   const client = new Anthropic({
     apiKey: req.key,
@@ -111,15 +131,18 @@ async function webAnthropic(req) {
     tools: [{ type: req.webTool, name: "web_search", max_uses: req.searches }],
     ...(req.effort ? { output_config: { effort: req.effort } } : {}),
   };
-  const used = { inputTokens: 0, outputTokens: 0, searches: 0 };
   const maxTurns = req.maxContinuations || 5;
   let message;
   try {
     for (let turn = 0; turn < maxTurns; turn += 1) {
-      message = await client.messages.stream({ ...params, messages }).finalMessage();
-      used.inputTokens += message.usage?.input_tokens ?? 0;
-      used.outputTokens += message.usage?.output_tokens ?? 0;
-      used.searches += message.usage?.server_tool_use?.web_search_requests ?? 0;
+      const stream = client.messages.stream({ ...params, messages });
+      try {
+        message = await stream.finalMessage();
+      } catch (error) {
+        countTurn(used, stream.currentMessage); // what it had reported when it broke off
+        throw error;
+      }
+      countTurn(used, message);
       if (message.stop_reason !== "pause_turn") break;
       messages = [...messages, { role: "assistant", content: message.content }];
       if (turn === maxTurns - 1) {
@@ -159,7 +182,7 @@ async function webAnthropic(req) {
   return { ok: true, text, ...used };
 }
 
-async function webGemini(req) {
+async function webGemini(req, used) {
   const body = {
     contents: [{ role: "user", parts: [{ text: req.prompt ?? "" }] }],
     tools: [{ google_search: {} }],
@@ -197,23 +220,67 @@ async function webGemini(req) {
   }
   if (!reply) return failure("unavailable", `${what} replied with something other than JSON`);
   const block = reply.promptFeedback?.blockReason;
-  if (block) return failure("refused", `${req.model} blocked the request (${block})`);
+  if (block) return failure("refused", `${req.model} blocked the request (${block})`); // not billed
+  const usage = reply.usageMetadata ?? {};
+  used.inputTokens = usage.promptTokenCount ?? 0;
+  used.outputTokens = (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0);
   const candidate = (reply.candidates ?? [])[0];
   if (!candidate) return failure("unavailable", `${req.model} returned nothing`);
   if (candidate.finishReason === "SAFETY") {
+    used.outputTokens = 0; // only the prompt is billed
     return failure("refused", `${req.model} declined the request (safety filters)`);
   }
   const text = (candidate.content?.parts ?? [])
     .filter((part) => !part.thought)
     .map((part) => part.text ?? "")
     .join("");
-  const usage = reply.usageMetadata ?? {};
-  return {
-    ok: true,
-    text,
-    inputTokens: usage.promptTokenCount ?? 0,
-    outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
-    searches: 0,
+  return { ok: true, text, ...used };
+}
+
+// ---------------------------------------------------------------- what a run used
+// runWithFallback reports usage only for a call that succeeds, and model-backends' openai adapter
+// leaves out the cost OpenRouter puts in a reply's usage, so `run` notes both for itself.
+
+/** The adapters, noting in `used` the token counts a call reports. */
+function metered(adapters, used) {
+  const wrap = (adapter) =>
+    async function* (backend, input) {
+      for await (const event of adapter(backend, input)) {
+        if (event.type === "usage") {
+          used.inputTokens = event.inputTokens;
+          used.outputTokens = event.outputTokens;
+        }
+        yield event;
+      }
+    };
+  return Object.fromEntries(Object.entries(adapters).map(([name, a]) => [name, wrap(a)]));
+}
+
+/** `fetch`, noting in `used` the billed cost (usage.cost, in USD) a streamed reply reports. The
+ * reply itself passes through as it came. */
+function billing(fetch, used) {
+  return async (...args) => {
+    const response = await fetch(...args);
+    if (!response.ok || !response.body) return response;
+    const decoder = new TextDecoder();
+    let rest = "";
+    const watch = new TransformStream({
+      transform(chunk, controller) {
+        const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
+        rest = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          try {
+            const cost = JSON.parse(line.slice(5))?.usage?.cost;
+            if (typeof cost === "number") used.billedUsd = cost;
+          } catch {
+            // [DONE], or a keep-alive
+          }
+        }
+        controller.enqueue(chunk);
+      },
+    });
+    return new Response(response.body.pipeThrough(watch), response);
   };
 }
 
@@ -353,7 +420,10 @@ async function handle(req) {
       if (!connections.backends.length) {
         throw new BackendError("auth", "No connected AI provider can run this task");
       }
-      const ledger = req.ledgerPath ? new UsageLedger(req.ledgerPath) : undefined;
+      const used = {};
+      if (connections.backends.some((b) => b.adapter === "openai")) {
+        globalThis.fetch = billing(globalThis.fetch, used); // this process makes one run
+      }
       const controller = new AbortController();
       const timeoutMs = req.timeoutMs ?? 600_000;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -364,8 +434,7 @@ async function handle(req) {
         for await (const event of runWithFallback({
           backends: connections.backends,
           accounts: connections.accounts,
-          ledger,
-          adapters: defaultAdapters(),
+          adapters: metered(defaultAdapters(), used),
           input: {
             messages: [{ role: "user", content: req.prompt ?? "" }],
             attachments: [],
@@ -388,15 +457,22 @@ async function handle(req) {
             };
           }
         }
-        return { ok: true, text, ...done };
+        const { billedUsd } = used;
+        return { ok: true, text, ...done, ...(billedUsd !== undefined ? { billedUsd } : {}) };
+      } catch (error) {
+        if (error instanceof Error && Object.keys(used).length) error.used = used;
+        throw error;
       } finally {
         clearTimeout(timer);
-        ledger?.close();
       }
     }
 
-    case "web_run":
-      return req.provider === "gemini" ? webGemini(req) : webAnthropic(req);
+    case "web_run": {
+      const used = { inputTokens: 0, outputTokens: 0, searches: 0 };
+      const web = req.provider === "gemini" ? webGemini : webAnthropic;
+      const res = await web(req, used);
+      return res.ok ? res : { ...res, used };
+    }
 
     case "cli_exec":
       return cliExec(req);
@@ -421,6 +497,7 @@ try {
         ...(error instanceof BackendError && error.retryAfterMs !== undefined
           ? { retryAfterMs: error.retryAfterMs }
           : {}),
+        ...(error.used ? { used: error.used } : {}),
       }),
     );
   } else {

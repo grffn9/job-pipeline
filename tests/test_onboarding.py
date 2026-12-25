@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import match, onboarding
+from job_pipeline import file_retry, match, onboarding
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import RANK_KEYS, Prefs
@@ -308,6 +308,47 @@ def test_an_answer_saved_while_another_reader_has_the_answers_open_is_kept(tmp_p
     assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
 
 
+def test_a_save_windows_refuses_to_rename_over_answers_json_is_tried_again(tmp_path, monkeypatch):
+    # On Windows the rename of the staged .answers.json.<tmp> over answers.json is refused
+    # (WinError 5, a PermissionError) while the server or a virus scan has answers.json open.
+    # The save tries again briefly instead of failing, on every platform.
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    refused, real = [], onboarding.os.replace
+
+    def busy_once(src, dst, *args, **kwargs):
+        if Path(dst) == store.path and not refused:
+            refused.append(Path(src).name)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onboarding.os, "replace", busy_once)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    store.answer("fields", ["Healthcare"])
+    assert refused and refused[0].startswith(".answers.json.")
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []  # no staged file left
+
+
+def test_a_save_still_refused_after_the_wait_fails_and_keeps_the_old_answers(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    real = onboarding.os.replace
+
+    def busy(src, dst, *args, **kwargs):
+        if Path(dst) == store.path:
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onboarding.os, "replace", busy)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    with pytest.raises(PermissionError):
+        store.answer("fields", ["Healthcare"])
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Finance & Banking"]
+    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []
+
+
 def test_a_read_windows_refuses_while_the_answers_are_replaced_is_tried_again(
     tmp_path, monkeypatch
 ):
@@ -373,6 +414,20 @@ def test_title_suggestions_come_from_the_built_in_lists_or_the_ai_for_custom_fie
 
 DOCX = b"PK\x03\x04" + b"\x00" * 60  # a .docx is a zip file
 PDF = b"%PDF-1.7\n" + b"\x00" * 60
+# How a real file of each kind an upload takes begins.
+REAL_FILES = {
+    ".docx": DOCX,
+    ".pdf": PDF,
+    ".doc": bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 60,
+    ".odt": b"PK\x03\x04" + b"\x00" * 26 + b"mimetypeapplication/vnd.oasis.opendocument.text",
+    ".rtf": rb"{\rtf1\ansi\deff0 {\fonttbl {\f0 Arial;}} Ada Lovelace\par}",
+    ".md": b"# Ada Lovelace\n",
+    ".txt": "Ada Lovelace, résumé\n".encode(),
+    ".pptx": b"PK\x03\x04" + b"\x00" * 60,
+    ".png": bytes.fromhex("89504e470d0a1a0a0000000d49484452"),
+    ".jpg": bytes.fromhex("ffd8ffe000104a46494600"),
+    ".jpeg": bytes.fromhex("ffd8ffe1001845786966"),
+}
 PRIORITY_ORDER = [o["value"] for o in onboarding.step("priorities")["options"]]
 ANSWERS = {  # a valid answer to every step that isn't an upload
     "personal": BASICS,
@@ -568,6 +623,32 @@ def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(
     dest = tmp_path / "resume2"
     assert store.copy_sources(dest)["letter"] == "cover_letter_template.docx"
     assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
+
+
+def test_an_upload_is_found_under_the_name_it_was_uploaded_as(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    assert store.uploaded("resume") is None  # not answered yet
+    store.save_file("resume", "My CV.docx", DOCX)
+    assert store.uploaded("resume") == (tmp_path / "survey" / "resume.docx", "My CV.docx")
+    store.skip("cover_letter")
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)  # a draft is no upload
+    assert store.uploaded("cover_letter") is None
+    assert store.uploaded("fields") is None and store.uploaded("no-such-step") is None
+    (tmp_path / "survey" / "resume.docx").unlink()
+    assert store.uploaded("resume") is None
+
+
+@pytest.mark.parametrize("stored", ["../other/resume.docx", "answers.json", "cover_letter.docx", 3])
+def test_only_an_upload_steps_own_file_is_ever_found(tmp_path, stored):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.save_file("cover_letter", "letter.docx", DOCX)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "resume.docx").write_bytes(DOCX)
+    saved = json.loads(store.path.read_text(encoding="utf-8"))
+    saved["answers"]["resume"]["file"] = stored
+    store.path.write_text(json.dumps(saved), encoding="utf-8")
+    assert store.uploaded("resume") is None
 
 
 def test_skipping_the_cover_letter_again_keeps_the_drafted_style(tmp_path):
@@ -869,9 +950,20 @@ def test_drafted_commute_tiers_are_kept_beside_the_answers(tmp_path):
     view = store.save_commute("Austin, TX", tiers=tiers)
     assert view["commute"] == {"home": "Austin, TX", "tiers": tiers, "error": ""}
     assert Onboarding(tmp_path).commute() == view["commute"]
-    failed = store.save_commute("Austin, TX", error="no backend can browse")
-    assert failed["commute"] == {"home": "Austin, TX", "tiers": None,
-                                 "error": "no backend can browse"}  # fmt: skip
+
+
+def test_a_failed_redraft_keeps_the_tiers_of_the_same_home_only(tmp_path):
+    store = Onboarding(tmp_path)
+    tiers = {"A": ["Austin, TX"], "B": ["Waco, TX"]}
+    store.save_commute("Austin, TX", tiers=tiers)
+    for place in ("Austin, TX", "austin, tx"):  # the same home, typed another way
+        for _ in range(2):  # a second failure keeps them too
+            failed = store.save_commute(place, error="over quota")
+            assert failed["commute"] == {"home": place, "tiers": tiers, "error": "over quota"}
+    moved = store.save_commute("Denver, CO", error="over quota")
+    assert moved["commute"] == {"home": "Denver, CO", "tiers": None, "error": "over quota"}
+    again = store.save_commute("Denver, CO", tiers={"A": ["Denver, CO"]})
+    assert again["commute"]["error"] == ""
 
 
 def test_ai_drafted_titles_are_kept_per_field(tmp_path):
@@ -899,6 +991,7 @@ def test_the_view_says_what_a_company_list_would_be_drawn_from_now(tmp_path):
         ("cv.docx", b"%PDF-1.7 not a zip", "isn't a .docx"),
         ("cv.pdf", DOCX, "isn't a .pdf"),
         ("cv.md", b"\xff\xfe\x00bad", "isn't a .md"),
+        ("cv.rtf", DOCX, "isn't a .rtf"),
     ],
 )
 def test_an_upload_that_is_not_a_document_is_refused(tmp_path, name, data, problem):
@@ -906,6 +999,15 @@ def test_an_upload_that_is_not_a_document_is_refused(tmp_path, name, data, probl
     with pytest.raises(SurveyError, match=problem):
         store.save_file("resume", name, data)
     assert "resume" not in store.view()["answers"]
+
+
+@pytest.mark.parametrize("step_id", ["resume", "cover_letter"])
+@pytest.mark.parametrize("ext", onboarding.DOCUMENTS)
+def test_a_real_file_of_every_document_type_is_accepted(tmp_path, ext, step_id):
+    store = Onboarding(tmp_path)
+    view = store.save_file(step_id, f"mine{ext}", REAL_FILES[ext])
+    assert view["answers"][step_id]["file"] == f"{step_id}{ext}"
+    assert (tmp_path / f"{step_id}{ext}").read_bytes() == REAL_FILES[ext]
 
 
 def test_an_upload_too_big_or_for_a_question_that_takes_none_is_refused(tmp_path):
@@ -1088,6 +1190,40 @@ def test_a_pull_hands_each_companys_outcome_to_on_done():
     assert seen[0][1]["jobs"] == 3
 
 
+def test_a_pull_skips_a_queued_company_no_longer_wanted():
+    fetch, seen, dropped = FakeFetch(hold=True), [], set()
+    pull = onboarding.Pull(
+        fetch,
+        on_done=lambda name, outcome: seen.append(name),
+        wanted=lambda name: name not in dropped,
+    )
+    pull.start(["Fidelity", "Vanguard", "Globex"])
+    wait_for(lambda: fetch.calls == ["Fidelity"])
+    dropped |= {"Fidelity", "Vanguard"}  # the one being pulled carries on
+    fetch.release.set()
+    assert pull.wait_idle(10)
+    assert fetch.calls == seen == ["Fidelity", "Globex"]
+    skipped = pull.snapshot()["companies"][1]
+    assert (skipped["state"], skipped["message"]) == ("skipped", "no longer checked")
+    pull.start(["Fidelity", "Globex"])  # the list without it: nothing left to pull
+    assert pull.wait_idle(10) and fetch.calls == ["Fidelity", "Globex"]
+    dropped.clear()
+    pull.start(["Fidelity", "Vanguard", "Globex"])  # ticked again: it still has to be pulled
+    assert pull.wait_idle(10)
+    assert "Vanguard" in fetch.calls
+
+
+def test_a_pull_goes_on_when_the_list_cannot_be_read():
+    def unreadable(name):
+        raise OnboardingError("answers.json can't be read")
+
+    fetch = FakeFetch()
+    pull = onboarding.Pull(fetch, wanted=unreadable)
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    assert fetch.calls == ["Fidelity"]
+
+
 def test_one_company_failing_never_stops_the_others():
     fetch = FakeFetch({"Fidelity": RuntimeError("board is down")})
     pull = onboarding.Pull(fetch)
@@ -1174,6 +1310,67 @@ def test_the_scan_target_carries_the_drafted_variants_of_the_answered_titles():
     assert onboarding.target_for_answers(answers, {}) == onboarding.target_for_answers(answers)
 
 
+def with_titles(tmp_path, *titles: str) -> Onboarding:
+    store = Onboarding(tmp_path)
+    store.answer("titles", list(titles))
+    return store
+
+
+def test_a_person_adds_and_removes_the_ways_a_title_is_written(tmp_path):
+    store = with_titles(tmp_path, "Accountant", "Auditor")
+    store.save_title_variants({"Accountant": ["Staff Accountant"]})
+    view = store.add_title_variant("accountant", "  Bookkeeping   Clerk ")
+    assert view["title_variants"] == {"Accountant": ["Staff Accountant", "Bookkeeping Clerk"]}
+    store.add_title_variant("Accountant", "staff accountant")  # there already, in another case
+    store.add_title_variant("Auditor", "Audit Associate")  # a title nothing was drafted for
+    view = store.remove_title_variant("Accountant", "Staff Accountant")
+    assert view["title_variants"] == {
+        "Accountant": ["Bookkeeping Clerk"], "Auditor": ["Audit Associate"]}  # fmt: skip
+    assert store.remove_title_variant("Accountant", "Staff Accountant") == view  # gone: no error
+    target = onboarding.target_for_answers(store.answers(), store.title_variants())
+    assert target.title_match("Bookkeeping Clerk") == "Accountant"
+    assert target.title_match("Audit Associate") == "Auditor"
+
+
+@pytest.mark.parametrize(
+    ("title", "variant"),
+    [
+        ("Senior Tax Accountant", "Accountant"),  # broader: only some of its words
+        ("Accountant", "accountant"),  # the same words
+        ("Accountant", "Senior Accountant"),  # a level the title doesn't have
+        ("Accountant", "  "),
+        ("Accountant", None),
+        ("Accountant", "x" * 101),
+        ("Plumber", "Pipefitter"),  # not one of their titles
+        (None, "Bookkeeper"),
+    ],
+)
+def test_a_variant_that_cant_stand_for_the_title_is_refused(tmp_path, title, variant):
+    store = with_titles(tmp_path, "Accountant", "Senior Tax Accountant")
+    with pytest.raises(SurveyError):
+        store.add_title_variant(title, variant)
+    assert store.title_variants() == {}
+
+
+def test_a_title_holds_only_so_many_variants(tmp_path):
+    store = with_titles(tmp_path, "Accountant")
+    full = [f"Bookkeeper {chr(97 + n)}" for n in range(onboarding.VARIANTS_PER_TITLE)]
+    store.save_title_variants({"Accountant": full})
+    with pytest.raises(SurveyError, match="remove one first"):
+        store.add_title_variant("Accountant", "Ledger Clerk")
+    assert store.title_variants() == {"Accountant": full}
+
+
+def test_a_first_draft_never_replaces_a_list_made_while_it_ran(tmp_path):
+    store = with_titles(tmp_path, "Accountant", "Auditor")
+    store.add_title_variant("Accountant", "Bookkeeper")
+    drafted = {"accountant": ["Staff Accountant"], "Auditor": []}
+    view = store.save_title_variants(drafted, new_only=True)
+    assert view["title_variants"] == {"Accountant": ["Bookkeeper"], "Auditor": []}
+    view = store.save_title_variants(drafted)  # drafted again: that title's list, whatever case
+    assert view["title_variants"] == {"Accountant": ["Staff Accountant"], "Auditor": []}
+
+
 def test_drafted_title_variants_are_kept_per_title_beside_the_answers(tmp_path):
     store = Onboarding(tmp_path)
     assert store.title_variants() == {} and store.view()["title_variants"] == {}
@@ -1219,6 +1416,36 @@ def test_the_pull_scans_each_board_saves_its_matches_and_counts_them():
     assert (fidelity.name, fidelity.source, fidelity.params) == ("Fidelity", "workday",
                                                                   {"tenant": "fmr"})  # fmt: skip
     assert saved == [two, one]
+
+
+def test_the_pull_says_which_jobs_the_scan_left_out_for_their_link():
+    one = [Job("Fidelity", "Financial Analyst", "u1")]
+    gone = [{"title": "Budget Analyst", "url": "https://x/2", "reason": "link leads nowhere"}]
+
+    def scanned(company):
+        return SimpleNamespace(matches=one, error="", link_left_out=lambda: gone)
+
+    result = onboarding.board_scanner(SOURCES, scanned, list)("Fidelity")
+    assert result["left_out"] == gone and result["message"] == "1 job"
+    assert onboarding.outcome(result)["left_out"] == gone  # as a pull and a rescan report it
+
+
+def test_the_jobs_left_out_are_kept_only_as_short_text():
+    long = {"title": "T" * 400, "url": "https://x/" + "a" * 3000, "reason": "link leads nowhere"}
+    kept = onboarding.left_out([
+        long,
+        {"title": "Two\n  lines", "url": "https://x/1", "reason": "link couldn't be checked"},
+        {"title": "No reason", "url": "https://x/2"},
+        {"title": 3, "url": None, "reason": "posting has closed"},
+        "not a job",
+    ])  # fmt: skip
+    assert [len(kept[0]["title"]), len(kept[0]["url"])] == [300, 2000]
+    assert kept[1] == {"title": "Two lines", "url": "https://x/1",
+                       "reason": "link couldn't be checked"}  # fmt: skip
+    assert len(kept) == 2
+    assert len(onboarding.left_out([long] * 500)) == onboarding.LEFT_OUT_LIMIT
+    assert onboarding.left_out("nope") == [] and onboarding.left_out(None) == []
+    assert "left_out" not in onboarding.outcome({"state": "done", "left_out": "nope"})
 
 
 def test_the_pull_skips_a_company_with_no_board_and_says_why():
@@ -1373,6 +1600,13 @@ def test_a_file_attached_to_an_experience_is_saved_under_its_own_name(tmp_path):
     assert view["answers"]["experiences"][0]["files"] == [attached]
 
 
+@pytest.mark.parametrize("ext", onboarding.ATTACHMENTS)
+def test_a_real_file_of_every_attachment_type_is_accepted(tmp_path, ext):
+    attached = Onboarding(tmp_path).save_attachment(f"mine{ext}", REAL_FILES[ext])
+    assert attached["file"].endswith(ext)
+    assert (tmp_path / attached["file"]).read_bytes() == REAL_FILES[ext]
+
+
 def test_an_attachment_is_checked_like_any_upload(tmp_path):
     store = Onboarding(tmp_path)
     with pytest.raises(SurveyError, match="isn't a .png"):
@@ -1452,6 +1686,19 @@ def test_the_experiences_and_their_files_are_copied_into_the_sources(tmp_path):
     ]  # fmt: skip
     assert (dest / paper["file"]).read_bytes() == PDF  # named as each experience refers to it
     assert (dest / poster["file"]).read_bytes() == PNG
+
+
+def test_an_experiences_skills_are_written_into_the_sources(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    trade = {"title": "Electrical apprentice", "description": "Wired panels."}
+    store.answer("experiences", [trade | {"skills": ["conduit bending", "PLC wiring"]}, INTERN])
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    listed, unlisted = context["experiences"]
+    assert listed["skills"] == ["conduit bending", "PLC wiring"]
+    assert "skills" not in unlisted  # only an experience that has some
 
 
 def test_an_attachment_no_saved_experience_lists_is_never_copied(tmp_path):

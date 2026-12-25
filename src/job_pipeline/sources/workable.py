@@ -67,7 +67,9 @@ def describe(job: Job, params: dict) -> str:
         data = get_json(
             f"https://apply.workable.com/api/v2/accounts/{params['account']}/jobs/{code}"
         )
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     job.title = job.title or str(data.get("title") or "").strip()  # for a job entered by link
     if not job.location and isinstance(data.get("location"), dict):

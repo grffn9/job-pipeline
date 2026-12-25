@@ -1,5 +1,8 @@
 import json
+import locale
 import sqlite3
+from contextlib import suppress
+from datetime import date
 
 import pytest
 
@@ -16,8 +19,11 @@ from job_pipeline.db import (
     JobDB,
     JobNotFound,
     NoDatabase,
+    parse_date,
 )
-from job_pipeline.models import STATUSES, Job
+from job_pipeline.models import STATUSES, Job, category_priority
+from job_pipeline.prefs import Prefs
+from job_pipeline.rank import rank_rows
 
 
 def test_open_creates_schema(tmp_path):
@@ -408,6 +414,7 @@ NEW_COLUMNS = V2_ONLY | {
     "mission_causes",
     "balance",
     "stability",
+    "stability_from",
     "entered",
 }
 
@@ -1629,6 +1636,95 @@ def test_hand_typed_stability_reads_as_its_sign(tmp_path, typed, read):
         assert db.list()[0]["stability"] == read
 
 
+# --- a rescan that read the posting's text corrects its balance and stability scores ---
+
+
+def rescanned(tmp_path, stored, again):
+    """The one row after a scan stored it and a rescan found it again."""
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", **stored)], "2026-11-14")
+        db.add([make("ML Engineer", **again)], "2026-11-15")
+        return db.list()[0]
+
+
+READ = {"text_read": True}
+
+
+@pytest.mark.parametrize("now", [0, 2])
+def test_a_rescan_that_read_the_text_corrects_the_balance(tmp_path, now):
+    assert rescanned(tmp_path, {"balance": -1}, {"balance": now, **READ})["balance"] == now
+
+
+def test_a_rescan_that_read_no_text_leaves_both_scores(tmp_path):
+    row = rescanned(tmp_path, {"balance": -1, "stability": -1, "stability_from": "posting"}, {})
+    assert (row["balance"], row["stability"]) == (-1, -1)
+
+
+def test_another_postings_text_leaves_the_rows_scores(tmp_path):
+    stored = {"balance": -1, "stability": -1, "stability_from": "posting"}
+    row = rescanned(tmp_path, stored, {"url": "https://example.com/other", **READ})
+    assert (row["balance"], row["stability"]) == (-1, -1)
+
+
+@pytest.mark.parametrize(
+    "stored_from, again, want",
+    [
+        # The posting's own signal goes once its text gives none, whatever the employer's says.
+        ("posting", {}, (0, "")),
+        ("posting", {"stability_from": "employer"}, (0, "")),
+        ("posting", {"stability": 1, "stability_from": "employer"}, (1, "employer")),
+        # The employer's stays when the posting says nothing, and yields to a new signal.
+        ("employer", {}, (-1, "employer")),
+        ("employer", {"stability_from": "employer"}, (-1, "employer")),
+        ("employer", {"stability": 1, "stability_from": "posting"}, (1, "posting")),
+        # Stored before its origin was kept, it may be the employer's: only an answer about the
+        # employer clears it.
+        ("", {}, (-1, "")),
+        ("", {"stability_from": "employer"}, (0, "")),
+        ("", {"stability": -1, "stability_from": "posting"}, (-1, "posting")),
+    ],
+)
+def test_a_rescan_corrects_stability_by_where_it_came_from(tmp_path, stored_from, again, want):
+    stored = {"stability": -1, "stability_from": stored_from}
+    row = rescanned(tmp_path, stored, {**again, **READ})
+    assert (row["stability"], row["stability_from"]) == want
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda db: db.update(1, balance="-1", stability="Temporary"),
+        lambda db: db.update(1, status="applied"),
+        lambda db: db.update(1, notes="Talked to a recruiter"),
+    ],
+)
+def test_a_rescan_never_clears_edited_scores_or_a_started_jobs(tmp_path, edit):
+    stored = {"balance": -2, "stability": 1, "stability_from": "posting"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", **stored)], "2026-11-14")
+        edit(db)
+        before = db.list()[0]
+        db.add([make("ML Engineer", **READ)], "2026-11-15")
+        assert db.list()[0] == before
+
+
+def test_a_v19_database_gains_the_stability_from_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", stability=-1)], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 19: before the origin was kept
+    conn.execute("ALTER TABLE jobs DROP COLUMN stability_from")
+    conn.execute("UPDATE schema_version SET version = 19")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["stability_from"] == ""  # read before the upgrade: unknown
+        db.add([make("ML Engineer", **READ)], "2026-11-15")
+        assert db.list()[0]["stability"] == -1
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "stability_from" in columns(path)
+
+
 # --- position: the order the person dragged the ui's rows into (JobDB.set_order) ---
 
 
@@ -1767,6 +1863,28 @@ def test_update_corrects_scanned_fields_and_their_duplicate_keys(tmp_path):
         ):
             with pytest.raises(DBError, match="Can't edit"):
                 db.update(row["id"], **bad)
+
+
+def test_a_survey_title_is_a_category_the_account_may_pick_and_it_ranks_with_it(tmp_path):
+    titles = ("Financial Analyst", "Accountant")
+    prefs = Prefs(rank=("fde",), titles=titles)
+    with JobDB(tmp_path / "jobs.db") as db:
+        jobs = [
+            make("Analyst", url="https://acme/1", category="Similar"),
+            make("ML Engineer", url="https://acme/2", category="FDE"),
+        ]
+        db.add(jobs, "2026-11-14")
+        analyst = next(r for r in db.list() if r["title"] == "Analyst")
+        with pytest.raises(DBError, match="category"):
+            db.update(analyst["id"], category="Accountant")  # no survey titles given
+        db.edit(analyst["id"], "2026-11-15", titles=titles, category="accountant")
+        row = db.get(analyst["id"])
+        assert (row["category"], row["edited"]) == ("Accountant", ["category"])
+        # It ranks with that title: ahead of every AI category, behind the first title.
+        assert category_priority(row["category"], titles) == 1
+        assert [r["title"] for r in rank_rows(db.list(), prefs)] == ["Analyst", "ML Engineer"]
+        db.update(analyst["id"], titles=titles, category="FDE")  # the AI categories still are
+        assert db.get(analyst["id"])["category"] == "FDE"
 
 
 def test_a_rescan_never_undoes_a_correction(tmp_path):
@@ -2100,3 +2218,46 @@ def test_v16_database_migrates_to_v17_with_stage_and_interview_tables(tmp_path):
     assert "stage" in columns(path)
     tables = {r[0] for r in raw(path, "SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"upcoming_interviews", "interview_logs"} <= tables
+
+
+def test_a_v18_database_gains_the_posting_folder_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 18: before posting folders were recorded
+    conn.execute("ALTER TABLE jobs DROP COLUMN posting_folder")
+    conn.execute("UPDATE schema_version SET version = 18")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.get(1)["posting_folder"] == ""
+        db.set_posting_folder(1, "1_Acme_MLEngineer")
+        assert db.get(1)["posting_folder"] == "1_Acme_MLEngineer"
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert list(tmp_path.glob("jobs-*-v18.db"))
+
+
+MONTH_NAMES = (
+    "January February March April May June July August September October November December"
+).split()
+
+
+def test_parse_date_reads_every_english_month_full_or_shortened():
+    for number, name in enumerate(MONTH_NAMES, 1):
+        for month in (name, name[:3], f"{name[:3]}.", name.upper()):
+            assert parse_date(f"{month} 2nd, 2026") == date(2026, number, 2), month
+
+
+def test_parse_date_reads_english_months_whatever_the_machine_s_locale():
+    before = locale.setlocale(locale.LC_TIME)
+    try:
+        for name in ("de_DE.UTF-8", "de_DE", "German_Germany"):
+            with suppress(locale.Error):
+                locale.setlocale(locale.LC_TIME, name)
+                break
+        else:
+            pytest.skip("no German locale installed")
+        assert parse_date("March 3, 2027") == date(2027, 3, 3)
+        assert parse_date("Oct. 1st, 2026") == date(2026, 10, 1)
+    finally:
+        locale.setlocale(locale.LC_TIME, before)

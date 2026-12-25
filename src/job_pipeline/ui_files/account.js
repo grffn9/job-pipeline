@@ -18,6 +18,7 @@ const aiState = {
   deviceLogin: null,
   deviceTimer: null,
 };
+let sendsMail = false; // whether this server emails codes (/api/auth/me)
 
 async function api(path, body) {
   const opts =
@@ -86,6 +87,39 @@ function showCode(what, code, hash) {
   $("#code-value").textContent = code;
   $("#code-link").textContent = `${location.origin}/signin#${hash}=${encodeURIComponent(code)}`;
   $("#code-box").hidden = false;
+  $("#mail-done").hidden = true;
+}
+
+// Make an invite or reset code for email ("invite" or "reset") and show it, or have the server
+// mail its link; a mail that fails shows a code to hand over instead.
+async function giveCode(kind, email, mail) {
+  const data = await act(() => api(`/api/users/${kind}`, mail ? { email, mail } : { email }));
+  if (!data) return false;
+  if (data.mailed) {
+    $("#code-box").hidden = true;
+    $("#mail-done").textContent = `Emailed ${kind === "invite" ? "an invite" : "a reset link"} to ${email}.`;
+    $("#mail-done").hidden = false;
+    return true;
+  }
+  showCode(`${kind === "invite" ? "Invite" : "Reset"} code for ${email}:`, data.code, kind);
+  if (data.mail_error) showError(`${data.mail_error} Send them the code below yourself.`);
+  return true;
+}
+
+function showVerified(verified) {
+  $("#verify").hidden = !sendsMail;
+  $("#verify-send").hidden = verified;
+  $("#verify-status").textContent = verified
+    ? "Your email is verified."
+    : "Your email isn't verified, so the sign-in page can't email you a link if you forget your password.";
+}
+
+// Finish a mailed verification link (/account#verify=CODE).
+async function finishVerifying() {
+  const code = /^#verify=([\w-]+)$/.exec(location.hash)?.[1];
+  if (!code) return;
+  window.history.replaceState(null, "", location.pathname);
+  if (await act(() => api("/api/auth/verify", { code }))) showVerified(true);
 }
 
 async function act(work) {
@@ -105,10 +139,12 @@ function personActions(user) {
   const reset = el("button", {
     type: "button",
     textContent: "Reset password",
-    onclick: async () => {
-      const data = await act(() => api("/api/users/reset", { email: user.email }));
-      if (data) showCode(`Reset code for ${user.email}:`, data.code, "reset");
-    },
+    onclick: () => giveCode("reset", user.email, false),
+  });
+  const mail = sendsMail && el("button", {
+    type: "button",
+    textContent: "Email reset link",
+    onclick: () => giveCode("reset", user.email, true),
   });
   const toggle = el("button", {
     type: "button",
@@ -127,7 +163,7 @@ function personActions(user) {
       act(() => api("/api/users/remove", { email: user.email }));
     },
   });
-  return [reset, toggle, remove];
+  return [reset, mail, toggle, remove].filter(Boolean);
 }
 
 function showPeople(data) {
@@ -141,7 +177,7 @@ function showPeople(data) {
         el("td", { textContent: u.email }),
         el("td", { textContent: when(u.last_sign_in) }),
         el("td", { textContent: u.disabled ? "Turned off" : "Active" }),
-        el("td", { className: "people-actions" }, ...personActions(u)),
+        el("td", {}, el("div", { className: "people-actions" }, ...personActions(u))),
       ),
     ),
   );
@@ -166,7 +202,8 @@ function showPeople(data) {
 // --- Your AI: connect, validate, switch, and remove providers ---
 
 function providerUses(p) {
-  if (p.packets) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.packets && p.web) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.packets) return "Builds application packets and runs setup drafts and AI-checked scans, without web search.";
   if (p.web) return "Runs every AI step except building application packets.";
   return "Runs setup drafts and AI-checked scans, without web search or application packets.";
 }
@@ -175,26 +212,52 @@ function dollars(usd) {
   return `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 }
 
-function showAiCap(view) {
-  const cap = view.cap || {};
-  $("#ai-cap-form").hidden = !view.saved;
-  $("#ai-cap-error").hidden = true;
-  const none = Boolean(cap.own) && cap.monthly_usd === null;
+// The monthly cap on a connected provider's key, on its card: the account's own amount, none, or
+// the server's default for it.
+function capForm(p) {
+  const { own, monthly_usd: usd, default: listed } = p.cap;
+  const none = own && usd === null;
+  const what = `Apply, AI-checked scans and setup drafts on your ${p.label} key`;
   let status;
-  if (none) {
-    status = "No cap: AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
-  } else if (cap.own) {
-    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
-  } else if (cap.default != null) {
-    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
-  } else {
-    status = "This server sets no cap on your AI. Set one to pause its scans and drafts at an amount each month.";
-  }
-  $("#ai-cap-status").textContent = status;
-  $("#ai-cap-none").checked = none;
-  $("#ai-cap-input").disabled = none;
-  const amount = cap.own ? cap.monthly_usd : cap.default;
-  $("#ai-cap-input").value = amount == null ? "" : String(amount);
+  if (none) status = `No cap: ${what} stop only at ${p.label}'s own limits.`;
+  else if (own) status = `${what} pause for the month at ${dollars(usd)} spent.`;
+  else if (listed != null) status = `${what} pause for the month at ${dollars(listed)} spent, this server's default.`;
+  else status = `No cap is set on your ${p.label} key. Set one to pause Apply, scans and drafts at an amount each month.`;
+  const amount = own ? usd : listed;
+  const input = el("input", {
+    type: "number",
+    className: "ai-cap-input",
+    min: "0.01",
+    max: "100000",
+    step: "0.01",
+    inputMode: "decimal",
+    disabled: none,
+    value: amount == null ? "" : String(amount),
+    "aria-label": `Monthly cap on ${p.label} in US dollars`,
+  });
+  const box = el("input", {
+    type: "checkbox",
+    className: "ai-cap-box",
+    checked: none,
+    "aria-label": `No cap on ${p.label}`,
+  });
+  box.addEventListener("change", () => (input.disabled = box.checked));
+  return el(
+    "form",
+    {
+      className: "ai-key-form ai-cap-form",
+      noValidate: true,
+      onsubmit: (e) => {
+        e.preventDefault();
+        saveAiCap(p, box.checked ? null : input.value);
+      },
+    },
+    el("span", { className: "ai-key-label", textContent: "Monthly spending cap" }),
+    el("p", { className: "muted small ai-cap-status", textContent: status }),
+    el("span", {}, "$ ", input),
+    el("label", { className: "ai-cap-none" }, box, " No cap"),
+    el("button", { type: "submit", textContent: "Save cap" }),
+  );
 }
 
 function showAiKey(view) {
@@ -208,13 +271,12 @@ function showAiKey(view) {
   if (!providers.some((p) => p.connected)) {
     status += " Connect a provider to use your own AI account.";
   } else if (view.agent === false) {
-    status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
+    status += ` To build application packets too, connect ${view.builders || "Claude, Anthropic, OpenRouter or GitHub Copilot"}.`;
   }
   $("#ai-key-status").textContent = status;
   aiState.view = view;
   renderProviders();
   aiError(view.error || "");
-  showAiCap(view);
 }
 
 function terminalLine(line) {
@@ -404,6 +466,7 @@ function providerCard(p) {
     action,
     action && keyForm && !p.connected ? el("p", { className: "muted small ai-or", textContent: "or paste a key" }) : null,
     keyForm,
+    p.connected && p.cap ? capForm(p) : null,
   );
 }
 
@@ -608,29 +671,15 @@ async function cancelClaude() {
   renderProviders();
 }
 
-async function saveAiCap(e) {
-  e.preventDefault();
-  const error = $("#ai-cap-error");
-  error.hidden = true;
-  let monthly = null;
-  if (!$("#ai-cap-none").checked) {
-    monthly = Number($("#ai-cap-input").value);
-    if (!$("#ai-cap-input").value.trim() || !(monthly > 0)) {
-      error.textContent = "Type a monthly amount in US dollars, or tick No cap";
-      error.hidden = false;
-      return;
-    }
+// typed: the amount in the box, or null for no cap.
+async function saveAiCap(p, typed) {
+  const monthly = typed === null ? null : Number(typed);
+  if (monthly !== null && !(monthly > 0)) {
+    aiError(`Type a monthly amount in US dollars for ${p.label}, or tick No cap`);
+    return;
   }
-  $("#ai-cap-save").disabled = true;
-  try {
-    showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
-    aiNotice(monthly === null ? "Removed the cap on your AI" : `Capped your AI at ${dollars(monthly)} a month per provider`);
-  } catch (err) {
-    error.textContent = err.message;
-    error.hidden = false;
-  } finally {
-    $("#ai-cap-save").disabled = false;
-  }
+  const done = monthly === null ? `Removed the cap on ${p.label}` : `Capped ${p.label} at ${dollars(monthly)} a month`;
+  await aiKeyChanged(() => api("/api/ai-key/cap", { monthly_usd: monthly, provider: p.id }), done);
 }
 
 function wire() {
@@ -655,17 +704,21 @@ function wire() {
   });
   $("#invite-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const email = $("#invite-email").value.trim();
-    const data = await act(() => api("/api/users/invite", { email }));
-    if (data) {
-      showCode(`Invite code for ${email}:`, data.code, "invite");
-      $("#invite-email").value = "";
+    if (await giveCode("invite", $("#invite-email").value.trim(), false)) $("#invite-email").value = "";
+  });
+  $("#invite-mail").addEventListener("click", async () => {
+    if (await giveCode("invite", $("#invite-email").value.trim(), true)) $("#invite-email").value = "";
+  });
+  $("#verify-send").addEventListener("click", async () => {
+    const button = $("#verify-send");
+    button.disabled = true;
+    if (await act(() => api("/api/auth/verify/send", {}))) {
+      $("#verify-status").textContent =
+        "A verification link is on its way to your email. It works once, for 24 hours.";
     }
+    button.disabled = false;
   });
-  $("#ai-cap-none").addEventListener("change", () => {
-    $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
-  });
-  $("#ai-cap-form").addEventListener("submit", saveAiCap);
+  $("#script-note").hidden = true; // the forms work from here on
 }
 
 async function start() {
@@ -674,6 +727,10 @@ async function start() {
     const me = await api("/api/auth/me");
     $("#me-name").textContent = me.user.name || "";
     $("#me-email").textContent = me.user.email || "";
+    sendsMail = me.mail === true;
+    showVerified(me.verified === true);
+    $("#invite-mail").hidden = !sendsMail;
+    await finishVerifying();
     try {
       showAiKey(await api("/api/ai-key"));
       await finishSignIn();

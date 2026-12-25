@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import gzip
 import threading
-import urllib.request
 from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -33,6 +32,15 @@ _TOO_MANY = {  # past http.client's limit of 100 of each; valid replies apart fr
 }
 
 
+_NOT_JSON = {
+    "html": b"<html>Down for maintenance</html>",
+    "empty": b"",
+    "cut-off": b'{"jobs": [1,',
+    "not-text": b'{"jobs": "\xff"}',
+    "too-deep": b"[" * 200_000,
+}
+
+
 class _Short(bytes):
     """A body cut off mid-send: Content-Length promises more, then the connection closes."""
 
@@ -55,7 +63,7 @@ class Site:
 
 
 @pytest.fixture
-def site(monkeypatch):
+def site(monkeypatch, localhost_is_public):
     class Handler(BaseHTTPRequestHandler):
         def _reply(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
@@ -87,9 +95,7 @@ def site(monkeypatch):
         target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
     thread.start()
-    # Skip any proxy on the developer's machine, and don't wait out retry backoff.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    monkeypatch.setattr(urllib.request, "urlopen", opener.open)
+    # Don't wait out retry backoff.
     monkeypatch.setattr("job_pipeline.http.time.sleep", lambda _: None)
     yield server.site
     server.shutdown()
@@ -241,3 +247,17 @@ def test_a_hang_up_before_any_reply_is_still_retried(site):
 
     assert get_text(site.url) == "<p>page</p>"
     assert len(site.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "ask", [get_json, lambda url: post_json(url, {"q": "ai"})], ids=["get", "post"]
+)
+@pytest.mark.parametrize("reply", _NOT_JSON.values(), ids=_NOT_JSON.keys())
+def test_a_reply_that_is_not_json_raises_fetch_error_without_retrying(site, ask, reply):
+    site.replies = [(reply, None)]
+
+    with pytest.raises(FetchError, match="isn't valid JSON") as caught:
+        ask(site.url)
+    assert site.url in str(caught.value)
+    assert "maintenance" not in str(caught.value)  # server bytes stay out of logs and terminals
+    assert len(site.requests) == 1

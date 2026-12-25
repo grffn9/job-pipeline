@@ -35,7 +35,7 @@ def test_parse_reads_backend_and_optional_model(spec, model, want):
 
 
 @pytest.mark.parametrize(
-    "spec", ["gemini", "codex", "", "copilot,claude", "claude:opus,copilot", "Claude"]
+    "spec", ["gemini-cli", "codex,claude", "", "copilot,claude", "claude:opus,copilot", "Claude"]
 )
 def test_parse_rejects_anything_but_one_claude_or_copilot(spec):
     with pytest.raises(LLMError, match="apply runs claude or copilot"):
@@ -109,7 +109,7 @@ def test_shell_allow_runs_uv_only_in_the_form_the_run_note_asks_for():
 
 
 @pytest.mark.parametrize("build", [agent.headless_argv, lambda s: agent.interactive_argv(s, "Go.")])
-@pytest.mark.parametrize("backend", agent.AGENT_BACKENDS)
+@pytest.mark.parametrize("backend", ["claude", "copilot"])
 def test_a_missing_cli_is_an_llm_error(monkeypatch, build, backend):
     monkeypatch.setattr(agent.shutil, "which", lambda name: None)
     with pytest.raises(LLMError, match=f"'{backend}' CLI not found on PATH"):
@@ -122,7 +122,7 @@ def test_headless_claude_runs_print_mode_with_only_folder_tools(on_path, windows
         "/bin/claude",
         "-p",
         "--output-format",
-        "text",
+        "json",
         "--no-session-persistence",
         "--restricted",
         "--strict-mcp-config",
@@ -558,6 +558,45 @@ def test_run_headless_captures_a_failing_exit_and_stderr(tmp_path, packet):
     assert res.err.strip() == "no resume.md"
 
 
+# What Claude Code prints with --output-format json (the reply and what the run cost).
+RESULT = """
+    import json, sys
+    sys.stdin.read()
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": "Wrote resume.docx.", "total_cost_usd": 0.4125,
+                      "usage": {"input_tokens": 10, "output_tokens": 20}}))
+"""
+
+
+def test_run_headless_asked_for_json_answers_with_the_reply_and_its_cost(tmp_path, packet):
+    argv = [*script(tmp_path, "claude.py", RESULT), "-p", "--output-format", "json"]
+    res = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=60)
+    assert (res.returncode, res.out, res.cost) == (0, "Wrote resume.docx.", 0.4125)
+    assert '"total_cost_usd"' in (tmp_path / "logs" / "agent.out.log").read_text("utf-8")
+    # Not asked for JSON (another agent, or text): the output as it is, cost unknown.
+    res = agent.run_headless(script(tmp_path, "claude.py", RESULT), "Go.", packet, tmp_path, 60)
+    assert res.out.startswith('{"type": "result"') and res.cost is None
+
+
+@pytest.mark.parametrize(
+    "out, reply, cost",
+    [
+        ('{"type": "result", "result": "Done.", "total_cost_usd": 1.5}', "Done.", 1.5),
+        ('{"type": "result", "result": "Done.", "total_cost_usd": 0}', "Done.", 0.0),
+        ('{"type": "result", "is_error": true, "result": "Invalid API key"}', "Invalid API key",
+         None),
+        ('{"type": "result", "result": "x", "total_cost_usd": -1}', "x", None),
+        ('{"type": "result", "result": "x", "total_cost_usd": "lots"}', "x", None),
+        ('{"type": "result", "result": "x", "total_cost_usd": true}', "x", None),
+        ('{"answer": 1}', '{"answer": 1}', None),
+        ("half done", "half done", None),
+        ("", "", None),
+    ],
+)  # fmt: skip
+def test_read_result_takes_the_reply_and_cost_from_claude_codes_json(out, reply, cost):
+    assert agent.read_result(out) == (reply, cost)
+
+
 REPORT_ENV = """
     import json, os
     print(json.dumps({"cwd": os.getcwd(), "db": os.environ.get("JOB_PIPELINE_DB"),
@@ -662,6 +701,24 @@ def test_run_headless_timeout_kills_the_whole_process_tree(tmp_path, packet, pid
     pids = {f.stem: int(f.read_text()) for f in pid_dir.glob("*.pid")}
     assert set(pids) == {"parent", "spawned", "grandchild"}  # the tree was up when we killed it
     assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
+
+
+def test_run_headless_calls_idle_until_the_agent_ends_or_times_out(tmp_path, packet):
+    calls = []
+
+    def idle():
+        calls.append(1)
+        time.sleep(0.05)
+
+    nap = script(tmp_path, "nap.py", "import time; time.sleep(1); print('done')")
+    res = agent.run_headless(nap, "Go.", packet, tmp_path / "logs", timeout=60, idle=idle)
+    assert (res.returncode, res.timed_out, res.out.strip()) == (0, False, "done")
+    assert len(calls) > 3
+    stuck = script(tmp_path, "stuck.py", "import time; time.sleep(60)")
+    start = time.monotonic()
+    res = agent.run_headless(stuck, "Go.", packet, tmp_path / "logs", timeout=1, idle=idle)
+    assert res.timed_out
+    assert time.monotonic() - start < 20
 
 
 @contextlib.contextmanager
@@ -1114,7 +1171,7 @@ def test_an_auth_token_that_isnt_the_accounts_openrouter_key_never_reaches_the_a
 
 def test_on_own_keys_without_anthropic_or_openrouter_no_agent_runs():
     own = {"JOB_PIPELINE_OWN_AI_KEY": "1", "OPENAI_API_KEY": "sk-own-openai"}
-    with pytest.raises(agent.LLMError, match="Claude, Anthropic, OpenRouter or GitHub Copilot"):
+    with pytest.raises(agent.LLMError, match="GitHub Copilot, OpenAI or Gemini"):
         agent.check_own_key(agent.AgentSpec("claude"), own)
 
 

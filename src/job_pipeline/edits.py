@@ -8,15 +8,19 @@ similar to, filtered out). Those last follow a correction on their own.
 
 read() turns what the person typed (text, or a list for materials and places) into the value
 the job database stores, or raises EditError saying what is wrong; spec() is how the ui draws
-a field's editor."""
+a field's editor. Both take the account's survey job titles (titles), which the category
+correction offers ahead of the AI categories (category_field)."""
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 from . import balance, benefits, culture, growth, stability
+from .addresses import is_public_url
 from .comp import parse_pay
+from .companies import is_job_board, job_board_refusal
 from .llm import MATERIALS
 from .models import CATEGORIES, STATUSES
 from .prefs import WORKPLACES
@@ -26,7 +30,6 @@ ESSAYS_TOP = 50  # more required essays than any form asks for
 CLEARANCES = ("none", "obtainable", "active", "unclear")  # match.clearance_status's verdicts
 MAX_MATERIAL = 80  # characters in one document's name
 _OPTIONAL = " (optional)"
-_WEB_LINK = re.compile(r"^https?://\S+$", re.I)
 _COUNTRY = re.compile(r"^[A-Z]{2}$")
 _LIST_SPLIT = re.compile(r"[;\n]")
 _COUNTRY_SPLIT = re.compile(r"[;,\s]+")
@@ -87,10 +90,31 @@ FIELDS: dict[str, Field] = {
 TRACKING = frozenset({"status", "submitted", "network", "interview", "notes", "learned_via"})
 
 
-def spec(key: str) -> dict | None:
+def category_field(titles: Sequence[str] = ()) -> Field:
+    """FIELDS["category"] for an account whose setup survey asked for titles (most wanted
+    first): those titles in that order, then the AI categories (models.CATEGORIES), each name
+    once (any case; the survey's spelling wins). A job given one ranks with that title, as
+    models.category_priority ranks a survey match. No titles: FIELDS["category"] itself."""
+    base = FIELDS["category"]
+    named: dict[str, str] = {}  # lowercase -> as the survey spells it, in its order
+    for title in titles:
+        if name := " ".join(str(title).split()):
+            named.setdefault(name.lower(), name)
+    if not named:
+        return base
+    rest = [p for p in base.options if p[0] and p[0].lower() not in named]
+    return replace(base, options=(("", ""), *((n, n) for n in named.values()), *rest))
+
+
+def _field(key: str, titles: Sequence[str]) -> Field | None:
+    return category_field(titles) if key == "category" else FIELDS.get(key)
+
+
+def spec(key: str, titles: Sequence[str] = ()) -> dict | None:
     """How the ui edits key: {"kind", "options"?} (a choice's options as shown, "" first);
-    None for a field that isn't edited this way (and status, which has its own picker)."""
-    f = FIELDS.get(key)
+    None for a field that isn't edited this way (and status, which has its own picker).
+    titles: the account's survey job titles, which category offers first (category_field)."""
+    f = _field(key, titles)
     if f is None or f.kind == "status":
         return None
     kind = {"countries": "list", "link": "text", "pay": "text"}.get(f.kind, f.kind)
@@ -110,10 +134,11 @@ def spec(key: str) -> dict | None:
     return out
 
 
-def read(key: str, value: object):
+def read(key: str, value: object, titles: Sequence[str] = ()):
     """value, as the person typed it for key, as the job database stores it. EditError if it
-    can't be (a blank title, a date that isn't one, a score off its scale, ...)."""
-    f = FIELDS.get(key)
+    can't be (a blank title, a date that isn't one, a score off its scale, ...). titles: the
+    account's survey job titles, which category also accepts (category_field)."""
+    f = _field(key, titles)
     if f is None:
         raise EditError(f"Can't edit {key}")
     if f.kind in ("multi", "list", "countries") and isinstance(value, list):
@@ -148,8 +173,14 @@ def _date(key: str, f: Field, value: str) -> str | None:
 
 
 def _link(key: str, f: Field, value: str) -> str:
-    if value and not _WEB_LINK.match(value):
+    from .apply import is_web_link  # apply reads the job database, which reads this module
+
+    if value and not is_web_link(value):
         raise EditError(f"Not a web link for {key}: start it with https://")
+    if is_job_board(value):
+        raise EditError(job_board_refusal(value))
+    if value and not is_public_url(value):
+        raise EditError(f"The link for {key} must be to a public site")
     return value
 
 
@@ -157,7 +188,7 @@ def _pay(key: str, f: Field, value: str) -> dict | None:
     if not value:
         return None
     # parse_pay wants a pay word before a bare range, as a posting has; the person means pay.
-    found = parse_pay(value) or parse_pay(f"pay {value}")
+    found = parse_pay(value, typed=True) or parse_pay(f"pay {value}", typed=True)
     if not found:
         raise EditError(f"Couldn't read a pay range from {value!r}: try $120,000–$150,000/year")
     pay = found[0].to_dict()

@@ -13,6 +13,7 @@ dependencies = [
     "openpyxl>=3.1.5,<4",
     "pyjwt[crypto]>=2.10,<3",
     "pypdf>=7,<8",
+    "python-docx>=1.2,<2",
     "pyyaml>=6.0.2,<7",
     "truststore>=0.10,<1",
 ]
@@ -51,3 +52,9 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
+markers = [
+    "browser: starts a browser (Playwright); marked in tests/conftest.py",
+    "node: starts Node (a page harness or the model-backends bridge); marked in tests/conftest.py",
+    "nested_pytest: runs pytest in a subprocess; marked in tests/conftest.py",
+    "real_password_hashes: hash passwords at the real scrypt cost (tests/conftest.py makes it cheap)",
+]

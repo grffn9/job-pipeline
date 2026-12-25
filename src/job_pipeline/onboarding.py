@@ -25,15 +25,16 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from . import redact
+from .addresses import is_public_url
 from .companies import attach_sources, is_job_board
 from .file_retry import retrying
 from .location import state_code
-from .match import LEVELS, Target
+from .match import LEVELS, Target, is_variant
 from .models import Company, Job
 from .prefs import COMPANY_TYPES as COMPANY_KINDS
 from .prefs import Prefs, _place_key, workplace_key
@@ -723,6 +724,8 @@ def _companies(spec: dict, value) -> list[dict]:
         )
         if careers and is_job_board(careers):
             raise SurveyError(f"{name}: give the company's own careers site, not a job board")
+        if careers and not is_public_url(careers):
+            raise SurveyError(f"{name}'s careers site must be a public one")
         out.setdefault(
             name.lower(),
             {"name": name, "why": why, "selected": selected, "custom": custom,
@@ -1009,6 +1012,7 @@ def titles_for(fields: list[str], drafted: Mapping[str, list[str]]) -> dict[str,
 
 
 TITLES_PER_FIELD = 10  # AI-drafted titles kept for one field
+VARIANTS_PER_TITLE = 10  # ways to write one title, the drafted ones and the person's own
 
 
 def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
@@ -1019,6 +1023,24 @@ def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
         if isinstance(t, str) and (title := " ".join(t.split())):
             out.setdefault(title.lower(), title)
     return tuple(out.values())
+
+
+def answered_title(answers: Mapping[str, object], title: object) -> str:
+    """title as the survey answer spells it (any case); SurveyError if it isn't one of them."""
+    wanted = " ".join(title.split()).lower() if isinstance(title, str) else ""
+    for answered in titles_answered(answers):
+        if answered.lower() == wanted:
+            return answered
+    raise SurveyError("that isn't one of your job titles")
+
+
+def _variants_key(variants: Mapping[str, object], title: str) -> str:
+    """The key title's variants are kept under (any case, as target_for_answers reads them)."""
+    return next((t for t in variants if t.lower() == title.lower()), title)
+
+
+def _listed(variants: object) -> list[str]:
+    return [v for v in variants if isinstance(v, str)] if isinstance(variants, list) else []
 
 
 def target_for_answers(
@@ -1051,7 +1073,7 @@ _MAGIC = {
     ".odt": b"PK\x03\x04",
     ".pdf": b"%PDF",
     ".doc": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
-    ".rtf": b"{\rtf",
+    ".rtf": rb"{\rtf",
     ".pptx": b"PK\x03\x04",
     ".png": b"\x89PNG\r\n\x1a\n",
     ".jpg": b"\xff\xd8\xff",
@@ -1326,6 +1348,25 @@ class Onboarding:
             self._write(answers)
             return self._shown(answers)
 
+    def uploaded(self, step_id: str) -> tuple[Path, str] | None:
+        """The file saved for an upload step and the name the person uploaded it as; None for a
+        step with no upload, a skipped one or a question that takes no file. Only save_file's
+        own name in this folder: any other path in answers.json is never followed."""
+        spec = _BY_ID.get(step_id)
+        if spec is None or spec["kind"] != "file":
+            return None
+        with self._lock:
+            saved = self._read()["answers"].get(step_id)
+        if not isinstance(saved, dict):
+            return None
+        stored, name = saved.get("file"), saved.get("name")
+        if stored not in [f"{step_id}{ext}" for ext in spec["accept"]]:
+            return None
+        path = self.folder / stored
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path, name if isinstance(name, str) and name else stored
+
     def skip(self, step_id: str) -> dict:
         """Skip an optional upload (None: use a standard style), dropping any file it had. A
         cover letter skipped already keeps the style drafted for it, if any: drop_letter_draft
@@ -1365,16 +1406,31 @@ class Onboarding:
             self._write(data)
             return self._shown(data)
 
-    def save_commute(self, place: str, tiers: dict | None = None, error: str = "") -> dict:
-        """Keep the commute tiers drafted around place (or why drafting them failed)."""
+    def save_commute(
+        self,
+        place: str,
+        tiers: dict | None = None,
+        error: str = "",
+        current_only: bool = False,
+    ) -> dict:
+        """Keep the commute tiers drafted around place, or why drafting them failed, beside
+        the tiers an earlier draft gave the same home.
+        current_only: change nothing when place is no longer the answered home, which the
+        person may have corrected while the draft ran."""
         with self._lock:
             data = self._read()
+            if current_only and home(data["answers"]) != place:
+                return self._shown(data)
+            earlier = data["commute"] or {}
+            if error and _place_key(str(earlier.get("home", ""))) == _place_key(place):
+                tiers = tiers or earlier.get("tiers")
             data["commute"] = {"home": place, "tiers": tiers, "error": error}
             self._write(data)
             return self._shown(data)
 
     def commute(self) -> dict | None:
-        """The last commute draft: {"home", "tiers", "error"}, or None."""
+        """The last commute draft: {"home", "tiers", "error"}, or None. With both tiers and an
+        error, drafting them again failed and the tiers are the earlier ones."""
         with self._lock:
             return self._read()["commute"]
 
@@ -1392,17 +1448,62 @@ class Onboarding:
         with self._lock:
             return self._read()["title_variants"]
 
-    def save_title_variants(self, drafted: Mapping[str, list[str]]) -> dict:
-        """Keep AI-drafted variants of the survey's job titles (match.Target.variants)."""
+    def save_title_variants(self, drafted: Mapping[str, list[str]], new_only: bool = False) -> dict:
+        """Keep AI-drafted variants of the survey's job titles (match.Target.variants), each
+        replacing that title's list. new_only: leave a title that has a list by now, which the
+        person may have edited while the draft ran."""
         with self._lock:
             data = self._read()
-            data["title_variants"].update({t: list(vs) for t, vs in drafted.items()})
+            kept = data["title_variants"]
+            for title, variants in drafted.items():
+                key = _variants_key(kept, title)
+                if not (new_only and key in kept):
+                    kept[key] = list(variants)
             self._write(data)
             return self._shown(data)
 
+    def add_title_variant(self, title: object, variant: object) -> dict:
+        """Add the person's own way of writing an answered title; the view after it.
+        SurveyError, leaving everything as it was, for one match.is_variant refuses."""
+        with self._lock:
+            data = self._read()
+            title = answered_title(data["answers"], title)
+            text = _line(variant, "The other way to write it")
+            if not is_variant(text, title):
+                raise SurveyError(
+                    f"'{text}' can't stand for '{title}': use other words, not the same ones or "
+                    "only some of them, and no level (such as Senior) the title doesn't have"
+                )
+            key = _variants_key(data["title_variants"], title)
+            listed = _listed(data["title_variants"].get(key))
+            if text.lower() not in {v.lower() for v in listed}:
+                if len(listed) >= VARIANTS_PER_TITLE:
+                    raise SurveyError(
+                        f"'{title}' has {VARIANTS_PER_TITLE} already: remove one first"
+                    )
+                data["title_variants"][key] = [*listed, text]
+                self._write(data)
+            return self._shown(data)
+
+    def remove_title_variant(self, title: object, variant: object) -> dict:
+        """Take one way of writing an answered title off its list; the view after it. One not
+        there (removed in another tab) is no error."""
+        with self._lock:
+            data = self._read()
+            title = answered_title(data["answers"], title)
+            key = _variants_key(data["title_variants"], title)
+            if key in data["title_variants"]:
+                gone = str(variant).lower()
+                listed = _listed(data["title_variants"][key])
+                data["title_variants"][key] = [v for v in listed if v.lower() != gone]
+                self._write(data)
+            return self._shown(data)
+
     def synced(self) -> dict:
-        """What the survey last wrote into prefs.yaml and the applicant profile:
-        {"prefs": {key: value}, "applicant": {dotted key: value}} (from_survey.sync)."""
+        """What the survey itself wrote into prefs.yaml and the applicant profile, never a value
+        the person wrote: {"wrote": {"prefs": {key: value}, "applicant": {key: value}}}, keys
+        dotted when nested (from_survey.sync). Earlier versions saved both files' values without
+        "wrote", the person's own among them."""
         with self._lock:
             return self._read()["synced"]
 
@@ -1501,8 +1602,11 @@ class Onboarding:
                     continue
                 shutil.copyfile(path, dest / stored)
                 files.append({"name": f.get("name") or stored, "file": stored})
-            out.append({"title": item.get("title", ""), "description": item.get("description", ""),
-                        "links": item.get("links") or [], "files": files})  # fmt: skip
+            entry = {"title": item.get("title", ""), "description": item.get("description", ""),
+                     "links": item.get("links") or [], "files": files}  # fmt: skip
+            if item.get("skills"):
+                entry["skills"] = item["skills"]
+            out.append(entry)
         return out
 
     def copy_sources(self, dest: Path) -> dict[str, str | None]:
@@ -1513,7 +1617,8 @@ class Onboarding:
         their attachment-<hex>.<ext> names, and the answers the prompts can use as
         setup-answers.json (with no resume upload, the personal and education answers too; its
         "experiences" each {"title", "description", "links", "files":
-        [{"name", "file"}]}, file named relative to dest). The names written: {"resume",
+        [{"name", "file"}]}, file named relative to dest, and "skills" when it lists any, which
+        apply.run_note explains to the agent). The names written: {"resume",
         "letter"}. OnboardingError, nothing written, with neither a resume upload nor saved
         experiences to write a resume from."""
         with self._lock:
@@ -1675,8 +1780,32 @@ def skills_answered(answers: dict) -> list[str]:
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---
 
-Fetch = Callable[[str], dict]  # company -> {"state", "jobs", "source", "message"}
+# company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out"
+Fetch = Callable[[str], dict]
 PULL_STATES = ("done", "skipped", "failed")
+# The jobs a scan left out for their link, as a pull's outcome keeps them: at most this many
+# per company, each title, link and reason cut to these lengths (an Add job's own limits).
+LEFT_OUT_LIMIT = 100
+LEFT_OUT_TEXT = {"title": 300, "url": 2000, "reason": 100}
+
+
+def left_out(value: object) -> list[dict]:
+    """The jobs a scan left out for their link (scan.Result.link_left_out) as the page is
+    given them: each {"title", "url", "reason"} as text, cut to LEFT_OUT_TEXT and at most
+    LEFT_OUT_LIMIT of them; anything that isn't one (a hand-edited file's) is left out."""
+    out: list[dict] = []
+    for item in value if isinstance(value, list) else ():
+        if not isinstance(item, dict):
+            continue
+        row = {
+            k: " ".join(item[k].split())[:n] if isinstance(item.get(k), str) else ""
+            for k, n in LEFT_OUT_TEXT.items()
+        }
+        if row["reason"] and (row["title"] or row["url"]):
+            out.append(row)
+        if len(out) == LEFT_OUT_LIMIT:
+            break
+    return out
 
 
 def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
@@ -1704,13 +1833,17 @@ def board_scanner(
     scan: Callable[[Company], object],
     save: Callable[[list[Job]], object],
     find: Fetch | None = None,
+    saving: Callable[[str], AbstractContextManager[bool]] = lambda company: nullcontext(True),
 ) -> Fetch:
     """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
     either skipping a company with none), scan it (scan(company) answers like
-    scan.scan_company: .matches and .error), and save the matches. sources may be a function
-    that reads sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the
-    row then says what was found. The company keeps its sources.yaml name, as a scan of the
-    checklist would. A scan's error is that company's failure; one that raises fails too."""
+    scan.scan_company: .matches, .error and .link_left_out(), the jobs its link kept out, which
+    the outcome's left_out lists), and save the matches. sources may be a function that reads
+    sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the row then
+    says what was found. The company keeps its sources.yaml name, as a scan of the checklist
+    would. A scan's error is that company's failure; one that raises fails too. The matches are
+    saved within saving(company) (CompanyBook.saving), and not at all when it gives False: the
+    company was removed while it was scanned."""
 
     def on_file() -> Mapping[str, Mapping]:
         return sources() if callable(sources) else sources
@@ -1731,28 +1864,40 @@ def board_scanner(
         if error:
             return {"state": "failed", "source": found["source"], "jobs": None, "message": error}
         matches = list(getattr(result, "matches", None) or [])
-        save(matches)
+        with saving(company) as listed:
+            if not listed:
+                return {"state": "skipped", "source": found["source"], "jobs": None,
+                        "message": "no longer on your list"}  # fmt: skip
+            save(matches)
         message = _jobs(len(matches))
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
-        return {"state": "done", "source": found["source"], "jobs": len(matches),
+        done = {"state": "done", "source": found["source"], "jobs": len(matches),
                 "message": message}  # fmt: skip
+        dropped = getattr(result, "link_left_out", None)
+        if kept_out := left_out(dropped() if callable(dropped) else []):
+            done["left_out"] = kept_out
+        return done
 
     return pull
 
 
 def outcome(result: object) -> dict:
-    """A fetch's answer in the shape the page shows; anything else is the fetch failing."""
+    """A fetch's answer in the shape the page shows, with left_out only when it left jobs out
+    for their link; anything else is the fetch failing."""
     if not isinstance(result, dict):
         return {"state": "failed", "message": "the pull returned nothing usable"}
     state = result.get("state", "done")
     jobs = result.get("jobs")
-    return {
+    out = {
         "state": state if state in PULL_STATES else "done",
         "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
         "source": str(result["source"]) if result.get("source") else None,
         "message": redact.paths(str(result.get("message") or "")),
     }
+    if kept_out := left_out(result.get("left_out")):
+        out["left_out"] = kept_out
+    return out
 
 
 def fetch_once(fetch: Fetch, company: str) -> dict:
@@ -1778,11 +1923,19 @@ class Pull:
     """Pulls the approved companies' jobs in the background, one company at a time, so the
     page can show each one's progress. Asking again for the same companies carries on; a new
     list starts over, and the old pull stops after the company it is on. on_done(company,
-    outcome) is told each company's outcome as it finishes (the Companies tab keeps them)."""
+    outcome) is told each company's outcome as it finishes (the Companies tab keeps them).
+    wanted(company) is asked as each one's turn comes: one removed or unticked since the pull
+    started is skipped, on_done isn't told, and the pull then counts as one of the others."""
 
-    def __init__(self, fetch: Fetch, on_done: Callable[[str, dict], object] | None = None):
+    def __init__(
+        self,
+        fetch: Fetch,
+        on_done: Callable[[str, dict], object] | None = None,
+        wanted: Callable[[str], bool] | None = None,
+    ):
         self._fetch = fetch
         self._on_done = on_done
+        self._wanted = wanted
         self._lock = threading.Condition()
         self._run: dict | None = None
         self._generation = 0
@@ -1809,11 +1962,24 @@ class Pull:
             worker.start()
             return self._view()
 
+    def _still_wanted(self, company: str) -> bool:
+        try:
+            return self._wanted is None or self._wanted(company)
+        except Exception:  # noqa: BLE001 - the list can't be read: pull it as asked
+            logging.getLogger(__name__).exception("couldn't check %s is still wanted", company)
+            return True
+
     def _work(self, generation: int, run: dict) -> None:
         for company in run["companies"]:
+            wanted = self._still_wanted(company["name"])
             with self._lock:
                 if generation != self._generation:
                     return  # a newer pull replaced this one
+                if not wanted:
+                    company |= {"state": "skipped", "message": "no longer checked"}
+                    # asked for again once it is ticked, the pull starts over
+                    run["key"] = [n for n in run["key"] if n != company["name"]]
+                    continue
                 company["state"] = "running"
             result = fetch_once(self._fetch, company["name"])
             with self._lock:

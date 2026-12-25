@@ -10,8 +10,13 @@
 (() => {
   const PULL_POLL = 1200;
   const COMMUTE_POLL = 3000;
+  const MISSIONS_PATH = "/api/onboarding/missions"; // GET how rating the jobs against new causes stands
+  const MISSIONS_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
+  const VARIANTS_PATH = "/api/onboarding/variants"; // GET them; POST .../add, /remove or /draft
+  const VARIANTS_POLL = 3000;
+  const UPLOAD_PATH = "/api/onboarding/files/"; // + the upload step's id: POST its file, GET it back
   const LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"; // GET it; POST .../remove discards it
   const LETTER_DRAFT_NAME = "cover_letter.docx"; // onboarding.LETTER_DRAFT
   const DRAFTED = "Skipped: every letter follows the style drafted for you";
@@ -31,8 +36,9 @@
     index: 0, // the screen shown: a step's index, or steps.length for the profile page
     editing: null, // the step whose answer is open for editing on the profile page
     labelId: "survey-q", // the id of the heading that names the shown question
-    screen: null, // the shown question's {body, value(), valid(), save()?}
+    screen: null, // the shown question's {body, value(), valid(), save()?, refused()?}
     busy: false,
+    pickTimer: null, // submits the shown question a moment after its one choice is picked
     pull: null,
     pullBox: null,
     pullTimer: null,
@@ -40,6 +46,17 @@
     commute: null, // the commute tiers around the saved home: {state, home, sizes, error}
     commuteBox: null,
     commuteTimer: null,
+    commuteAsked: 0, // counts the requests about it: only the latest one's answer is shown
+    missions: null, // rating the stored jobs against new causes: {state, rated}
+    missionsSeen: 0, // counts its answers: a poll asked before the last one is out of date
+    missionsTimer: null,
+    variants: {}, // the other ways each job title is written: {title: [variant]}
+    variantsDrafting: false, // the AI is drafting some in the background
+    variantsBusy: "", // the title whose list the AI is drafting again
+    variantsAdding: "", // the title a variant is being typed for
+    variantsError: null, // {title, message}: why the last change to a title's list failed
+    variantsBox: null,
+    variantsTimer: null,
     draftError: "", // why discarding the drafted cover letter style failed
   };
 
@@ -66,7 +83,47 @@
       next: "next" in view ? view.next : survey.next,
       letterDrafted: !!view.letter_drafted,
     });
+    applyVariants(view);
+    if (view.mission_rating) sawMissions(view.mission_rating);
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs opens
+  }
+
+  // Read the jobs table again, in the background: more jobs were saved, or the answers it is
+  // ranked by changed.
+  function reloadJobs() {
+    if (window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+  }
+
+  // Newer word of the rating of stored jobs against new causes: once it ends with new scores the
+  // jobs table is read again. While it runs, on any screen or tab, look again until it ends.
+  function sawMissions(rating) {
+    const before = survey.missions;
+    survey.missions = rating;
+    survey.missionsSeen += 1;
+    if (before && before.state === "running" && rating.state === "done" && rating.rated) reloadJobs();
+    pollMissions();
+  }
+
+  function pollMissions() {
+    clearTimeout(survey.missionsTimer);
+    if (survey.missions.state !== "running") return;
+    survey.missionsTimer = setTimeout(async () => {
+      const seen = survey.missionsSeen;
+      let view = null;
+      try {
+        view = await api(MISSIONS_PATH);
+      } catch {
+        // the server may be restarting; try again next time
+      }
+      if (seen !== survey.missionsSeen) return; // causes saved meanwhile started their own wait
+      if (view) sawMissions(view.mission_rating);
+      else pollMissions();
+    }, MISSIONS_POLL);
+  }
+
+  function applyVariants(view) {
+    survey.variants = view.title_variants || survey.variants;
+    if ("variants_drafting" in view) survey.variantsDrafting = view.variants_drafting;
   }
 
   // Send a file's bytes to path (an upload step's, or an experience's attachments); its answer.
@@ -101,6 +158,7 @@
   // node's children become kids, leaving out the null ones (replaceChildren would print "null").
   const fill = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined));
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const oneLine = (text) => text.replace(/\s+/g, " ").trim();
   const hostOf = (url) => {
     try {
       return new URL(url).host;
@@ -215,7 +273,12 @@
     let showAll = false;
     let drafting = false; // asking an AI for titles in fields with no built-in list
     let draftError = "";
+    let typed = ""; // what the box holds, not added yet: saved with the picks
     const has = (x) => chosen.some((c) => same(c, x));
+    const withTyped = () => {
+      const value = oneLine(typed);
+      return value && !has(value) ? [...chosen, value] : chosen;
+    };
     const box = el("div", { class: "multi" });
     // An ordered step (the job titles) keeps its picks in the person's order, most wanted first.
     const orderBox = el("div", { class: "pick-order" });
@@ -277,11 +340,10 @@
       refreshNext();
     }
 
-    function add(input) {
-      const value = input.value.replace(/\s+/g, " ").trim();
-      if (!value) return;
-      if (!has(value)) chosen.push(value);
-      input.value = "";
+    function add() {
+      if (!oneLine(typed)) return;
+      chosen = withTyped();
+      typed = "";
       draw();
       $("#survey-custom").focus();
     }
@@ -315,16 +377,21 @@
               type: "text",
               id: "survey-custom",
               maxlength: 100,
+              value: typed,
               placeholder: step.id === "titles" ? "Add a job title" : "Add your own",
               "aria-label": step.id === "titles" ? "Add a job title" : "Add your own",
+              oninput: (e) => {
+                typed = e.target.value;
+                refreshNext();
+              },
               onkeydown: (e) => {
                 if (e.key === "Enter") {
                   e.preventDefault(); // Enter adds it; Next moves on
-                  add(e.target);
+                  add();
                 }
               },
             }),
-            el("button", { type: "button", text: "Add", onclick: () => add($("#survey-custom")) }),
+            el("button", { type: "button", text: "Add", onclick: add }),
           )
         : null;
       const status = drafting
@@ -348,7 +415,7 @@
 
     if (undrafted().length) setTimeout(draftTitles, 0); // a field the person added: ask the AI
     else draw();
-    return { body: box, value: () => chosen, valid: () => chosen.length >= (step.min || 0) };
+    return { body: box, value: withTyped, valid: () => withTyped().length >= (step.min || 0) };
   }
 
   function singleScreen(step, answer) {
@@ -370,7 +437,9 @@
               b.setAttribute("aria-checked", String(b.dataset.value === chosen));
             }
             refreshNext();
-            setTimeout(submitStep, 180); // one pick answers it: on to the next screen
+            // One pick answers it: on to the next screen. A second pick starts the wait again.
+            clearTimeout(survey.pickTimer);
+            survey.pickTimer = setTimeout(submitStep, 180);
           },
         }),
       ),
@@ -406,6 +475,13 @@
       return Object.keys(now).some((k) => JSON.stringify(was[k]) !== JSON.stringify(now[k]));
     };
     const picked = () => list.filter((c) => c.selected).length;
+    let typed = ""; // what the Add a company box holds, not added yet: saved with the list
+    const withTyped = () => {
+      const name = oneLine(typed);
+      if (!name) return list;
+      if (!list.some((c) => same(c.name, name))) return [...list, { name, why: "", selected: true, custom: true }];
+      return list.map((c) => (same(c.name, name) ? { ...c, selected: true } : c));
+    };
 
     const suggest = () => follow(api("/api/onboarding/companies", { count: asked }));
 
@@ -445,13 +521,10 @@
       }
     }
 
-    function add(input) {
-      const name = input.value.replace(/\s+/g, " ").trim();
-      if (!name) return;
-      const old = list.find((c) => same(c.name, name));
-      if (old) old.selected = true;
-      else list.push({ name, why: "", selected: true, custom: true });
-      input.value = "";
+    function add() {
+      if (!oneLine(typed)) return;
+      list = withTyped();
+      typed = "";
       draw();
       refreshNext();
       $("#survey-company").focus();
@@ -626,16 +699,21 @@
             type: "text",
             id: "survey-company",
             maxlength: 100,
+            value: typed,
             placeholder: "Add a company",
             "aria-label": "Add a company",
+            oninput: (e) => {
+              typed = e.target.value;
+              refreshNext();
+            },
             onkeydown: (e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                add(e.target);
+                add();
               }
             },
           }),
-          el("button", { type: "button", text: "Add", onclick: () => add($("#survey-company")) }),
+          el("button", { type: "button", text: "Add", onclick: add }),
         ),
       );
     }
@@ -649,8 +727,8 @@
       .catch(() => {});
     return {
       body: box,
-      value: () => list,
-      valid: () => !loading && picked() > 0,
+      value: withTyped,
+      valid: () => !loading && withTyped().some((c) => c.selected),
     };
   }
 
@@ -671,7 +749,7 @@
       draw();
       refreshNext();
       try {
-        applyView(await uploadFile(`/api/onboarding/files/${encodeURIComponent(step.id)}`, file));
+        applyView(await uploadFile(`${UPLOAD_PATH}${encodeURIComponent(step.id)}`, file));
       } catch (e) {
         showStepError(`Couldn't upload ${file.name}: ${e.message}`);
       }
@@ -736,7 +814,7 @@
   // show it), starting with one, with more added below. A file is uploaded when it is picked
   // (attachments) and joins the answer when the experiences are saved.
   function experiencesScreen(step, answer) {
-    const blank = () => ({ title: "", description: "", links: [], files: [], skills: [], skillsDraft: "" });
+    const blank = () => ({ title: "", description: "", links: [], files: [], skills: [], skillsDraft: "", linkDraft: "" });
     const copy = (x) => ({
       title: typeof x.title === "string" ? x.title : "",
       description: typeof x.description === "string" ? x.description : "",
@@ -746,15 +824,21 @@
       // estimating"): only text typed into the skills box is split at its commas.
       skills: Array.isArray(x.skills) ? x.skills.filter((s) => typeof s === "string" && s.trim()) : [],
       skillsDraft: "",
+      linkDraft: "",
     });
     // A card left empty is not an experience: work history is optional.
     const blankItem = (x) =>
-      !x.title.trim() && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim();
+      !x.title.trim() && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim() && !x.linkDraft.trim();
     const skillsIn = (text) => text.split(",").map((t) => t.trim()).filter(Boolean);
     const withSkills = (have, text) => {
       const out = [...have];
       for (const t of skillsIn(text)) if (!out.some((s) => same(s, t))) out.push(t);
       return out;
+    };
+    const badLink = (x) => Boolean(x.linkDraft.trim()) && !WEB_URL.test(x.linkDraft.trim());
+    const withLink = (x) => {
+      const text = x.linkDraft.trim();
+      return text && !x.links.some((l) => same(l, text)) ? [...x.links, text] : x.links;
     };
     const items = Array.isArray(answer) ? answer.filter((x) => x && typeof x === "object").map(copy) : [];
     if (!items.length) items.push(blank());
@@ -801,7 +885,7 @@
         },
       });
       about.value = item.description;
-      const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
+      const problem = el("span", { class: "field-error", hidden: !item.linkError, text: "Start the link with https://" });
       const link = el("input", {
         type: "url",
         id: id("link"),
@@ -809,8 +893,11 @@
         placeholder: step.link_placeholder || "https://your-work-or-portfolio.com",
         "aria-label": `A link for experience ${n}`,
         disabled: item.links.length >= linksLimit,
-        oninput: () => {
+        oninput: (e) => {
+          item.linkDraft = e.target.value;
+          item.linkError = false;
           problem.hidden = true;
+          refreshNext();
         },
         onkeydown: (e) => {
           if (e.key === "Enter") {
@@ -819,14 +906,16 @@
           }
         },
       });
+      link.value = item.linkDraft;
       function addLink() {
-        const text = link.value.trim();
-        if (!text) return;
-        if (!WEB_URL.test(text)) {
+        if (!item.linkDraft.trim()) return;
+        if (badLink(item)) {
+          item.linkError = true;
           problem.hidden = false;
           return;
         }
-        if (!item.links.some((l) => same(l, text))) item.links.push(text);
+        item.links = withLink(item);
+        item.linkDraft = "";
         redraw(`#${id("link")}`);
       }
       const skill = el("input", {
@@ -1008,7 +1097,7 @@
       body: box,
       value: () =>
         items.filter((x) => !blankItem(x)).map((x) => {
-          const entry = { title: x.title.trim(), description: x.description.trim(), links: x.links, files: x.files };
+          const entry = { title: x.title.trim(), description: x.description.trim(), links: withLink(x), files: x.files };
           const skills = withSkills(x.skills, x.skillsDraft || ""); // a skill typed but not added counts
           if (skills.length) entry.skills = skills;
           return entry;
@@ -1016,7 +1105,16 @@
       valid: () =>
         !uploading &&
         items.length >= (step.min ?? 1) &&
-        items.every((x) => blankItem(x) || (x.title.trim() && x.description.trim() && x.description.length <= max)),
+        // A bad link leaves Next on, so that pressing it says what is wrong (refused).
+        items.every((x) => blankItem(x) || badLink(x) || (x.title.trim() && x.description.trim() && x.description.length <= max)),
+      // Whether a link typed but not added can't be saved: shows each one's error.
+      refused: () => {
+        const bad = items.filter(badLink);
+        if (!bad.length) return false;
+        for (const x of bad) x.linkError = true;
+        redraw(`#exp-${items.indexOf(bad[0])}-link`);
+        return true;
+      },
     };
   }
 
@@ -1310,7 +1408,7 @@
     const jobs = pulledJobs(pull);
     const more = survey.pulledJobs !== null && jobs > survey.pulledJobs;
     survey.pulledJobs = jobs;
-    if (more && window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+    if (more) reloadJobs();
   }
 
   // Poll a running pull until it ends, on any screen or tab: its panel is redrawn while it is
@@ -1370,6 +1468,7 @@
     const c = survey.commute;
     const home = (c && c.home) || "";
     const nearby = `only ${home} counts as nearby`;
+    const sizes = tierSizes(c && c.sizes); // "" without tiers for this home
     const button = (text, cls) =>
       el("button", { type: "button", class: cls, text, onclick: redraftCommute });
     let shown = null; // nothing before a home is saved
@@ -1380,13 +1479,21 @@
         { class: "survey-note", role: "status" },
         el("span", { class: "spinner", "aria-hidden": "true" }),
         ` Drafting commute tiers around ${home}: the towns near enough to commute to. ` +
-          `Until they're ready, ${nearby}.`,
+          `Until they're ready, ${sizes ? "the earlier tiers are still used" : nearby}.`,
+      );
+    else if (c.state === "ready" && c.error)
+      shown = el(
+        "div",
+        { class: "survey-warn", role: "alert" },
+        el("p", { text: `Couldn't draft commute tiers around ${home} again: ${c.error}` }),
+        el("p", { class: "muted", text: `The earlier tiers are still used: ${sizes}.` }),
+        button("Try again"),
       );
     else if (c.state === "ready")
       shown = el(
         "p",
         { class: "survey-note" },
-        `Commute tiers around ${home} are ready: ${tierSizes(c.sizes)}. Jobs nearer you rank first. `,
+        `Commute tiers around ${home} are ready: ${sizes}. Jobs nearer you rank first. `,
         button("Draft again", "link"),
       );
     else if (c.state === "failed")
@@ -1412,42 +1519,52 @@
     fill(box, shown);
   }
 
+  // Ask the server about the commute tiers (with a body: to draft them again) and show its
+  // answer, or what failed(error) makes of a failed request, unless something newer was asked
+  // meanwhile. Tiers that became ready since the last answer rank the jobs, so the Jobs tab
+  // reloads; the first answer only sets where they stand, as in sawPull, and ready with an
+  // error means a redraft failed and the tiers are the earlier ones.
+  async function askCommute(failed, body) {
+    clearTimeout(survey.commuteTimer);
+    const asked = ++survey.commuteAsked;
+    const before = survey.commute;
+    let now;
+    try {
+      now = await api("/api/onboarding/commute", body);
+    } catch (e) {
+      now = failed(e);
+    }
+    if (asked !== survey.commuteAsked) return;
+    survey.commute = now;
+    const wasReady = before && before.state === "ready" && before.home === now.home;
+    if (before && now.state === "ready" && !now.error && !wasReady) reloadJobs();
+    drawCommute();
+    pollCommute();
+  }
+
+  // Poll a running draft until it ends, on any screen or tab: its panel is redrawn while it is
+  // shown, and the Jobs tab is ranked by the tiers once they are ready.
   function pollCommute() {
     clearTimeout(survey.commuteTimer);
     if (!survey.commute || survey.commute.state !== "drafting") return;
-    survey.commuteTimer = setTimeout(async () => {
-      if (!survey.commuteBox || !survey.commuteBox.isConnected) return; // left the screen
-      try {
-        survey.commute = await api("/api/onboarding/commute");
-      } catch {
-        // the server may be restarting; try again next time
-      }
-      drawCommute();
-      pollCommute();
-    }, COMMUTE_POLL);
+    // After a failed request the server may be restarting: try again next time.
+    survey.commuteTimer = setTimeout(() => askCommute(() => survey.commute), COMMUTE_POLL);
   }
 
-  async function showCommute() {
-    try {
-      survey.commute = await api("/api/onboarding/commute");
-    } catch (e) {
-      survey.commute = { state: "error", home: "", error: e.message };
-    }
-    drawCommute();
-    pollCommute();
+  function showCommute() {
+    return askCommute((e) =>
+      survey.commute && survey.commute.state === "drafting"
+        ? survey.commute // still being waited for: the next poll asks again
+        : { state: "error", home: "", error: e.message },
+    );
   }
 
   async function redraftCommute() {
     const before = survey.commute || {};
     survey.commute = { ...before, state: "drafting", error: "" };
     drawCommute();
-    try {
-      survey.commute = await api("/api/onboarding/commute", {});
-    } catch (e) {
-      survey.commute = { ...before, state: "failed", error: e.message };
-    }
-    drawCommute();
-    pollCommute();
+    const state = before.state === "ready" ? "ready" : "failed"; // tiers it had are still there
+    await askCommute((e) => ({ ...before, state, error: e.message }), {});
   }
 
   // --- the summary ---
@@ -1468,6 +1585,137 @@
   const quiet = (text) => el("span", { class: "summary-empty", text });
   const optionLabel = (step, x) => (step.options.find((o) => o.value === x) || { label: x }).label;
   const selectedCompanies = () => (survey.answers.companies || []).filter((c) => c.selected);
+
+  // --- the other ways each job title is written, which scans match too ---
+
+  function variantsPanel() {
+    survey.variantsBox = el("div", { class: "variants" });
+    drawVariants();
+    pollVariants();
+    return survey.variantsBox;
+  }
+
+  // title's list, or undefined for a title nothing was drafted or added for (any case, as the
+  // scan reads them).
+  function variantsOf(title) {
+    const key = Object.keys(survey.variants).find((t) => same(t, title));
+    return key !== undefined && Array.isArray(survey.variants[key]) ? survey.variants[key] : undefined;
+  }
+
+  function drawVariants() {
+    if (!survey.variantsBox) return;
+    fill(
+      survey.variantsBox,
+      el("p", { class: "muted", text: "Scans also match these other ways to write each title:" }),
+      ...(survey.answers.titles || []).map(variantsRow),
+    );
+  }
+
+  function variantsRow(title) {
+    const listed = variantsOf(title);
+    const drafting = survey.variantsBusy === title || (survey.variantsDrafting && !listed);
+    const error = survey.variantsError;
+    const link = (text, label, onclick, extra = {}) =>
+      el("button", { type: "button", class: "link", text, "aria-label": label, onclick, disabled: !!survey.variantsBusy, ...extra });
+    return el(
+      "div",
+      { class: "variants-row" },
+      el("strong", { text: title }),
+      (listed || []).map((v) =>
+        el("span", { class: "variant" }, el("span", { text: v }), link("×", `Remove ${v} from ${title}`, () => changeVariants("remove", title, v))),
+      ),
+      drafting
+        ? el("span", { class: "muted", role: "status", text: "Drafting…" })
+        : listed && listed.length
+          ? null
+          : quiet(listed ? "None" : "Not drafted yet"),
+      survey.variantsAdding === title
+        ? addVariantForm(title)
+        : link("Add", `Add another way to write ${title}`, () => {
+            survey.variantsAdding = title;
+            drawVariants();
+            $("#variant-new").focus();
+          }),
+      drafting
+        ? null
+        : link(listed ? "Draft again" : "Draft", `Draft other ways to write ${title}${listed ? " again" : ""}`, () => changeVariants("draft", title), {
+            title: listed ? "Ask the AI again: its list replaces this one, what you added included" : "Ask the AI for them",
+          }),
+      error && error.title === title ? el("span", { class: "survey-warn", role: "alert", text: error.message }) : null,
+    );
+  }
+
+  function addVariantForm(title) {
+    const input = el("input", { id: "variant-new", type: "text", maxlength: "100", "aria-label": `Another way to write ${title}` });
+    const add = () => {
+      if (input.value.trim()) changeVariants("add", title, input.value);
+    };
+    return el(
+      "form",
+      {
+        class: "variant-add",
+        onsubmit: (e) => {
+          e.preventDefault();
+          add();
+        },
+      },
+      input,
+      el("button", { type: "submit", text: "Save", "aria-label": `Save another way to write ${title}` }),
+      el("button", {
+        type: "button",
+        class: "link",
+        text: "Cancel",
+        "aria-label": `Cancel adding to ${title}`,
+        onclick: () => {
+          survey.variantsAdding = "";
+          survey.variantsError = null;
+          drawVariants();
+        },
+      }),
+    );
+  }
+
+  // Add or remove one of title's variants, or have the AI draft its list again. A refused add
+  // keeps what was typed.
+  async function changeVariants(action, title, variant) {
+    if (survey.variantsBusy) return;
+    survey.variantsError = null;
+    if (action === "draft") {
+      survey.variantsBusy = title;
+      drawVariants();
+    }
+    let typed = "";
+    try {
+      applyVariants(await api(`${VARIANTS_PATH}/${action}`, action === "draft" ? { title } : { title, variant }));
+      if (action === "add") survey.variantsAdding = "";
+    } catch (e) {
+      survey.variantsError = { title, message: `Couldn't change this list: ${e.message}` };
+      if (action === "add") typed = variant;
+    }
+    survey.variantsBusy = "";
+    drawVariants();
+    const input = $("#variant-new");
+    if (typed && input) {
+      input.value = typed;
+      input.focus();
+    }
+  }
+
+  // While the AI drafts in the background (after the titles are saved), look again until it's done.
+  function pollVariants() {
+    clearTimeout(survey.variantsTimer);
+    if (!survey.variantsDrafting) return;
+    survey.variantsTimer = setTimeout(async () => {
+      if (!survey.variantsBox || !survey.variantsBox.isConnected) return; // left the page
+      try {
+        applyVariants(await api(VARIANTS_PATH));
+      } catch {
+        // the server may be restarting; try again next time
+      }
+      if (!survey.variantsAdding) drawVariants(); // never under someone typing
+      pollVariants();
+    }, VARIANTS_POLL);
+  }
 
   // The cover letter style an earlier build drafted for a skipped letter, which every letter
   // follows: a download of it, and a button that discards it so letters use the standard style.
@@ -1527,6 +1775,12 @@
             { class: "summary-file" },
             el("span", { class: "summary-file-name", text: v.name }),
             el("span", { class: "muted", text: bytes(v.size) }),
+            el("a", {
+              href: `${UPLOAD_PATH}${encodeURIComponent(step.id)}`,
+              download: v.name,
+              "aria-label": `Download ${v.name}`,
+              text: "Download",
+            }),
           );
         }
         return keepsDraft(step) ? letterDraftView() : quiet("Skipped: we'll use a standard style");
@@ -1681,7 +1935,7 @@
       "div",
       { class: answered(step) ? "" : "missing" },
       el("dt", { text: step.label }),
-      el("dd", {}, answerView(step)),
+      el("dd", {}, answerView(step), step.id === "titles" && answered(step) ? variantsPanel() : null),
       el("button", {
         type: "button",
         class: "link",
@@ -1740,7 +1994,7 @@
     survey.busy = true;
     try {
       applyView(await api("/api/onboarding/use-answers", {}));
-      if (window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+      reloadJobs();
     } catch (e) {
       survey.profileSync = { ...(survey.profileSync || {}), error: `Couldn't use your answers: ${e.message}` };
     }
@@ -1885,9 +2139,11 @@
     $("#setup-count").textContent = survey.complete || !total ? "" : `${done}/${total}`;
     const progress = $("#survey-progress");
     if (progress) progress.hidden = atProfile; // no question count on the profile page
-    clearTimeout(survey.commuteTimer); // a running pull's poll carries on: it feeds the Jobs tab
-    survey.pullBox = null;
+    clearTimeout(survey.pickTimer); // a pick only ever submits the screen it was made on
+    survey.pullBox = null; // a running pull's or commute draft's poll carries on: it feeds the Jobs tab
     survey.commuteBox = null;
+    clearTimeout(survey.variantsTimer);
+    survey.variantsBox = null;
     $("#survey-stage").replaceChildren(atProfile ? profileCard() : questionCard(survey.steps[survey.index]));
     refreshNext();
     const target = (focus && $(focus)) || $("#survey-q");
@@ -1922,8 +2178,10 @@
   }
 
   async function submitStep() {
+    clearTimeout(survey.pickTimer); // this sends the pick itself
     const step = currentStep();
     if (!step || !survey.screen || survey.busy || !survey.screen.valid()) return;
+    if (survey.screen.refused && survey.screen.refused()) return;
     survey.busy = true;
     refreshNext();
     showStepError("");
@@ -1935,11 +2193,12 @@
       applyView(view);
       if (survey.complete && !survey.editing && window.jobPipeline) {
         // The last question set the profile up and the company list is saved, so the server
-        // can now run the real scan. It continues in the background. The jobs view is read
-        // again for the answers now saved (Download my data has something to take).
+        // can now run the real scan. It continues in the background.
         window.jobPipeline.scanSelected().catch(() => {});
-        if (window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
       }
+      // The jobs view is read again for the answers now saved: a new ranking, and Download my
+      // data has something to take.
+      if (survey.complete) reloadJobs();
       survey.busy = false;
       if (survey.editing) closeEditor();
       else advance();
@@ -1951,11 +2210,13 @@
   }
 
   async function skipStep() {
+    clearTimeout(survey.pickTimer);
     const step = currentStep();
     if (!step || survey.busy) return;
     survey.busy = true;
     try {
       applyView(await api("/api/onboarding/skip", { step: step.id }));
+      if (survey.complete) reloadJobs();
       survey.busy = false;
       if (survey.editing) closeEditor();
       else advance();

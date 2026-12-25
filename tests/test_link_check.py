@@ -8,8 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from job_pipeline import http, link_check
+from job_pipeline.db import ENTERED_MANUAL
 from job_pipeline.link_check import CLOSED, MISSING, OTHER_PAGE, UNREADABLE, problem
 from job_pipeline.models import Job
+from job_pipeline.sources import ashby, registry
 
 POSTING = """<html><head><title>{0} - Acme Careers</title></head>
 <body><h1>{0}</h1><p>Build things.</p></body></html>"""
@@ -27,7 +29,7 @@ class Site:
 
 
 @pytest.fixture
-def site(monkeypatch):
+def site(monkeypatch, localhost_is_public):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             served.asked.append(self.path)
@@ -45,7 +47,6 @@ def site(monkeypatch):
             pass
 
     monkeypatch.setattr(http.time, "sleep", lambda s: None)
-    monkeypatch.setattr(link_check, "is_public_url", lambda url: True)  # localhost isn't
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     served = Site(f"http://127.0.0.1:{server.server_port}")
     threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
@@ -269,6 +270,139 @@ def test_a_posting_its_board_still_lists_is_kept_though_its_page_cant_be_read(
     got = link_check.check_saved(rows, {"ACME": entry}, pace=no_pace())
     assert [(c.id, c.problem) for c in got] == [(1, ""), (2, UNREADABLE)]
     assert asked == [(1, entry), (2, entry)]
+
+
+def test_a_page_that_only_embeds_the_posting_is_good_only_while_the_board_has_it(
+    site, checking, monkeypatch
+):
+    """Saronic's own page answers 200 for any id, and never names the job itself."""
+    live, gone = "700077aa", "700078aa"
+    page = "/careers/joblistings?ashby_jid="
+    site.pages[page + live] = site.pages[page + gone] = (200, "<title>Open Roles</title>")
+
+    def reply(url, body):
+        posting_id = body["variables"]["jobPostingId"]
+        found = {"id": posting_id, "title": "ML Engineer", "descriptionHtml": "<p>Build.</p>"}
+        return {"data": {"jobPosting": found if posting_id == live else None}}
+
+    monkeypatch.setattr(ashby, "post_json", reply)
+    entry = {"source": "ashby", "org": "acme", "job_link": site.url + page + "{id}"}
+    rows = [
+        saved(site, i, page + id_, source="ashby", job_id=f"ashby:acme:{id_}")
+        for i, id_ in enumerate((live, gone), 1)
+    ]
+    got = link_check.check_saved(rows, {"Acme": entry}, pace=no_pace())
+    assert [(c.id, c.problem) for c in got] == [(1, ""), (2, OTHER_PAGE)]
+
+
+def test_a_hand_added_company_site_link_is_good_only_while_ashby_lists_it(
+    site, checking, monkeypatch
+):
+    """The person's link is all that ties the job to its board: it has no board id stored."""
+    live, gone = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2", "0b6f3f5e-58a1-4c39-a2c4-9d2c7a1e5f00"
+    page = "/careers/joblistings?ashby_jid="
+    site.pages[page + live] = site.pages[page + gone] = (200, "<title>Open Roles</title>")
+
+    def reply(url, body):
+        assert body["variables"]["organizationHostedJobsPageName"] == "acme"
+        posting_id = body["variables"]["jobPostingId"]
+        found = {"id": posting_id, "title": "ML Engineer", "descriptionHtml": "<p>Build.</p>"}
+        return {"data": {"jobPosting": found if posting_id == live else None}}
+
+    monkeypatch.setattr(ashby, "post_json", reply)
+    entry = {"source": "ashby", "org": "acme", "job_link": site.url + page + "{id}"}
+    rows = [
+        saved(site, i, page + id_, source="manual", job_id="", entered=ENTERED_MANUAL)
+        for i, id_ in enumerate((live, gone), 1)
+    ]
+    got = link_check.check_saved(rows, {"Acme": entry}, pace=no_pace())
+    assert [(c.id, c.problem) for c in got] == [(1, ""), (2, OTHER_PAGE)]
+
+
+# Every board that can be asked about a saved job: its sources.yaml entry and the job's id there.
+BOARDS = {
+    "amazon": ({}, "amazon:700077"),
+    "ashby": ({"org": "acme"}, "ashby:acme:700077"),
+    "eightfold": ({"base": "https://acme.example", "domain": "acme.com"}, "ef:acme.com:700077"),
+    "greenhouse": ({"board": "acme"}, "gh:acme:700077"),
+    "lever": ({"site": "acme"}, "lever:acme:700077"),
+    "oracle_hcm": ({"host": "acme.example", "site": "CX_1"}, "ohcm:acme:700077"),
+    "smartrecruiters": ({"company": "acme"}, "sr:acme:700077"),
+    "workable": ({"account": "acme"}, "workable:acme:700077"),
+    "workday": (
+        {"host": "acme.wd5.myworkdayjobs.com", "tenant": "acme", "site": "careers"},
+        "wd:acme:/job/700077",
+    ),
+}
+ASKED_FOR_ONE = sorted(set(BOARDS) - {"amazon"})  # Amazon's postings are only in its search
+SCRIPTED = "<title>Careers</title>"  # a page that names its job only once its scripts run
+
+
+def check_on_board(site, monkeypatch, source, reply):
+    """The check of one job saved from source, whose board gives every request this reply."""
+
+    def request(url, *args, **kwargs):
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(http, "_request", request)
+    params, job_id = BOARDS[source]
+    row = saved(site, 1, "/jobs/700077", source=source, job_id=job_id)
+    entry = {"source": source, **params}
+    [checked] = link_check.check_saved([row], {"Acme": entry}, pace=no_pace())
+    return checked
+
+
+def test_every_source_has_a_board_to_check():
+    assert set(BOARDS) == set(registry())
+
+
+@pytest.mark.parametrize("source", sorted(BOARDS))
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(http.FetchError("HTTP 429", 429), id="429"),
+        pytest.param(http.FetchError("HTTP 503", 503), id="503"),
+        pytest.param(http.FetchError("Could not reach it"), id="no answer"),
+        pytest.param(b"<html>Down for maintenance</html>", id="not JSON"),
+    ],
+)
+def test_a_link_is_not_dead_when_its_board_couldnt_be_asked(
+    site, checking, monkeypatch, source, reply
+):
+    site.pages["/jobs/700077"] = (200, SCRIPTED)
+    checked = check_on_board(site, monkeypatch, source, reply)
+    assert (checked.problem, checked.dead) == (UNREADABLE, False)
+
+
+@pytest.mark.parametrize("source", ASKED_FOR_ONE)
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_link_is_dead_when_its_board_says_the_posting_is_gone(
+    site, checking, monkeypatch, source, status
+):
+    site.pages["/jobs/700077"] = (200, SCRIPTED)
+    gone = http.FetchError(f"HTTP {status}", status)
+    checked = check_on_board(site, monkeypatch, source, gone)
+    assert (checked.problem, checked.dead) == (OTHER_PAGE, True)
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        ((200, POSTING.format("ML Engineer")), ""),
+        ((200, POSTING.format("ML Engineer") + "This job is no longer available."), UNREADABLE),
+        ((404, "gone"), MISSING),
+        ((410, "gone"), MISSING),
+    ],
+)
+def test_the_page_speaks_for_itself_when_the_board_couldnt_be_asked(
+    site, checking, monkeypatch, page, found
+):
+    """Only a missing page is proof enough without the board: it knows better than a phrase."""
+    site.pages["/jobs/700077"] = page
+    down = http.FetchError("HTTP 503", 503)
+    assert check_on_board(site, monkeypatch, "greenhouse", down).problem == found
 
 
 def test_check_saved_paces_each_request_to_a_site(site, checking):

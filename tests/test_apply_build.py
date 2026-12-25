@@ -5,11 +5,13 @@ prompts: the agent is a FakeRunner, the posting is a canned Posting, and everyth
 tmp_path.
 """
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import zipfile
 from dataclasses import dataclass, field
 from datetime import date
@@ -17,10 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, apply, posting
+from job_pipeline import agent, apply, cli, codex_agent, gemini_agent, posting
 from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
-from job_pipeline.db import DBError, JobDB
+from job_pipeline.agent_spend import AgentSpend
+from job_pipeline.ai_usage import Ledger
+from job_pipeline.db import DBError, JobDB, started
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding
@@ -175,6 +179,7 @@ class Env:
         row=None,
         survey=None,
         person="",
+        agent="claude",
         **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
@@ -190,7 +195,7 @@ class Env:
                 survey=survey,
                 person=person,
                 prompts_dir=prompts_dir,
-                opts=apply.Options(AgentSpec("claude"), **opts),
+                opts=apply.Options(AgentSpec(agent), **opts),
                 runner=runner,
                 today=date(2026, 11, 20),
             )
@@ -691,6 +696,102 @@ def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
     assert (env.folder() / apply.ANSWERS).is_file()
 
 
+FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
+
+
+def saved_read(env, *fields, **kw):
+    """Keep a browser read of job #1's form, as the review does; the folder it is in."""
+    from job_pipeline import agent_fill
+
+    folder = env.tmp / "runs" / "forms"
+    agent_fill.save_form(folder / "1.json", list(fields), **{"url": FORM_URL, **kw})
+    return folder
+
+
+def test_agent_fill_uses_the_reviews_browser_read_and_says_so(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: pytest.fail("read again"))
+    folder = saved_read(env, Field("Why Acme?", "long", True, "q_essay", "Share your motivations"))
+    env.posting = Posting("", None, "page")  # the page the board gives has no text
+    kept = agent_fill.load_form(folder / "1.json")
+    agent_fill.save_form(folder / "1.json", kept, url=FORM_URL, text=POSTING)
+    out, _ = env.build(agent_fill=True, essays=True, browser_forms=folder)
+    assert out.status == "built", out.message
+    assert "application form not read" not in "\n".join(out.flags)
+    assert "## 1. Why Acme?" in (env.folder() / apply.ANSWERS).read_text(encoding="utf-8")
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    asks = notes.split("## Questions the application asks")[1]
+    assert "The form as the browser read it on 20" in asks and "used again for this build" in asks
+
+
+def test_a_rule_on_using_ai_the_saved_read_found_stops_the_build(env, monkeypatch):
+    folder = saved_read(env, Field("Resume", "file", True, "resume"), rule=BAN)
+    env.posting = Posting(POSTING, None, "page")
+    out, runner = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+
+
+def test_agent_fill_reads_the_form_when_the_saved_read_is_another_pages(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(url)
+        return [Field("First Name", "short", True, "first_name")], "Apply here.", None
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    folder = saved_read(env, Field("Resume", "file", True, "resume"), url="https://beta/jobs/1")
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "built" and reads == [FORM_URL]
+    assert "used again" not in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
+def test_agent_fill_reads_the_form_on_the_fill_steps_browser_profile(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(kw)
+        return [Field("First Name", "short", True, "first_name")], "Apply here.", None
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    env.posting = Posting(POSTING, None, "page")
+    profile = env.tmp / "profiles" / "pat" / "browser-profile"
+    out, _ = env.build(agent_fill=True, browser_channel="msedge", browser_profile=profile)
+    assert out.status == "built"
+    [kw] = reads
+    assert (kw["browser_channel"], kw["user_data_dir"]) == ("msedge", profile)
+
+
+def test_agent_fill_leaves_a_form_read_stopped_by_a_blocker_unread_for_the_fill(env, monkeypatch):
+    """The build doesn't hand a blocker over: the form stays unread, so notes.md says so and
+    the fill step after the build (cli._agent_fill) reads it again, handing it over there."""
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def stopped(url, spec, log_dir, **kw):
+        reads.append(kw)
+        return [], "", "a sign-in or account step"
+
+    monkeypatch.setattr(agent_fill, "read_form", stopped)
+    env.posting = Posting(POSTING, None, "page")
+    profile = env.tmp / "browser-profile"
+    out, _ = env.build(agent_fill=True, essays=True, browser_profile=profile)
+    assert out.status == "built" and len(reads) == 1
+    assert reads[0]["user_data_dir"] == profile
+    assert "application form read stopped: a sign-in or account step" in out.flags
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "The application form wasn't read" in notes  # what the fill step reads it again for
+    assert not (env.folder() / apply.ANSWERS).exists()
+
+
 def test_agent_fill_skips_when_read_form_finds_ai_rule(env, monkeypatch):
     from job_pipeline import agent_fill
 
@@ -1173,6 +1274,65 @@ def test_a_posting_read_from_the_link_is_refreshed_but_survives_a_dead_page(env)
     env.posting = Posting(PAGE, None, "page")
     assert env.build(rebuild=True)[0].status == "built"
     assert PAGE in path.read_text(encoding="utf-8")
+
+
+def add_pasted(env, monkeypatch, text=PASTED, title="ML Enginer"):
+    """Enter a job with `job-pipeline add` and a pasted posting; its row."""
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(env.resume))
+    monkeypatch.setenv("JOB_PIPELINE_APPLICATIONS", str(env.apps))
+    monkeypatch.setattr(agent.shutil, "which", lambda name: str(env.tmp / "bin" / name))
+    (env.tmp / "sources.yaml").write_text("{}\n", encoding="utf-8")
+    (env.tmp / "pasted.txt").write_text(text, encoding="utf-8")
+    args = ["add", "https://beta.example/jobs/2", "--company", "Beta", "--title", title,
+            "--posting-file", str(env.tmp / "pasted.txt"), "--llm", "none", "--no-apply",
+            "--db", str(env.db_path), "--sources", str(env.tmp / "sources.yaml")]  # fmt: skip
+    assert cli.main(args) == 0
+    with JobDB(env.db_path, create=False) as db:
+        return max(db.list(), key=lambda r: r["id"])
+
+
+@pytest.mark.parametrize("fix", [{"title": "ML Engineer"}, {"company": "Gamma"}])
+def test_a_pasted_posting_is_built_from_after_a_correction(env, monkeypatch, fix):
+    row = add_pasted(env, monkeypatch)
+    assert not started(row)  # a scan may still update it
+    with JobDB(env.db_path, create=False) as db:
+        db.update(row["id"], **fix)
+    env.posting = Posting("", None, "")  # the page can't be read
+    out, _ = env.build(job_id=row["id"])
+    assert out.status == "built", out.message
+    text = (env.apps / env.row(row["id"])["packet"] / "job_description.md").read_text("utf-8")
+    assert PASTED in text
+
+
+def test_a_posting_pasted_into_a_builds_stub_is_kept_after_a_correction(env):
+    env.posting = Posting("", None, "")
+    assert env.build()[0].status == "failed"
+    stub = env.folder() / "job_description.md"
+    stub.write_text(stub.read_text(encoding="utf-8") + PASTED, encoding="utf-8")
+    with JobDB(env.db_path, create=False) as db:
+        db.update(1, title="Platform Engineer")
+    assert not started(env.row())
+    out, _ = env.build()
+    assert out.status == "built", out.message
+    assert PASTED in stub.read_text(encoding="utf-8")
+
+
+def test_a_reused_id_never_picks_up_the_deleted_jobs_posting(env, monkeypatch):
+    old = add_pasted(env, monkeypatch)
+    with JobDB(env.db_path, create=False) as db:
+        db.remove_company("Beta")
+        db.add([Job("Delta", "Data Engineer", "https://delta/1")], "2026-11-20")
+        new = max(db.list(), key=lambda r: r["id"])
+        assert new["id"] == old["id"]
+        db.update(new["id"], title="Data Analyst")
+    env.posting = Posting("", None, "")
+    out, _ = env.build(job_id=new["id"])
+    assert out.status == "failed" and "paste it into" in out.message
+
+
+def test_a_saved_posting_folder_that_isnt_a_plain_name_is_ignored(env):
+    for name in ("..", "../other", "a/b"):
+        assert apply.packet_for({**env.row(), "posting_folder": name}) == "1_Acme_MLEngineer"
 
 
 # --- essay answers (--essays) ---
@@ -2069,8 +2229,105 @@ def test_a_resume_over_one_page_gets_a_second_run_to_fit_it(env, rendered):
     assert not any("page" in f for f in out.flags)
     notes = notes_of(env)
     assert "- One-page check: resume 1 page after a second run to fit it (Fake)" in notes
-    assert "### Resume (fitting it to one page)\n\nTrimmed two bullets." in notes
+    assert "### Resume (second run to fit it)\n\nTrimmed two bullets." in notes
     assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nShorter."
+
+
+def codex_runs(monkeypatch, tmp_path, *runs) -> tuple[apply.Runner, FakeRunner]:
+    """apply's own Runner on an OpenAI key, whose codex process is faked: each run plays the next
+    Run and says so in the events Codex writes."""
+    played = FakeRunner(list(runs))
+
+    def run_headless(argv, prompt, cwd, log_dir, timeout, env):
+        res = played.headless(AgentSpec("codex"), prompt, cwd, log_dir, timeout)
+        done = {"type": "item.completed", "item": {"type": "agent_message", "text": res.out}}
+        used = {"type": "turn.completed", "usage": {"input_tokens": 10**6, "output_tokens": 0}}
+        failed = {"type": "turn.failed", "error": {"message": res.err}}
+        events = [failed] if res.returncode else [done, used]
+        out, err, tokens = codex_agent.read_events("\n".join(map(json.dumps, events)))
+        return RunResult(res.returncode, False, out, err, None, tokens)
+
+    monkeypatch.setattr(agent, "headless_argv", lambda *a, **kw: ["codex"])
+    monkeypatch.setattr(agent, "run_env", lambda *a: contextlib.nullcontext({}))
+    monkeypatch.setattr(agent, "run_headless", run_headless)
+    spend = AgentSpend(Ledger(tmp_path / "ledger.jsonl"), "openai-api")
+    return apply.Runner(spend=spend), played
+
+
+def test_a_codex_build_gets_the_one_page_check_and_the_essays_as_claudes_does(
+    env, rendered, monkeypatch, tmp_path
+):
+    counts, _ = rendered
+    counts += [2, 1]
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+    fitted = Run(paragraphs=("Jane Doe", "Shorter."))
+    essays = Run(answers=answers(WHY, STORY), reply=reply)
+    runner, played = codex_runs(monkeypatch, tmp_path, Run(), fitted, essays)
+    out, _ = env.build(runner, agent="codex", essays=True)
+    assert out.status == "built", out.message
+    assert [log.name for log in played.logs] == ["resume", "resume-fit", "questions"]
+    assert "resume 1 page after a second run to fit it" in notes_of(env)
+    assert out.drafted == 2 and "answers.md has blanks to fill: [product]" in out.flags
+    assert runner.spend.ledger.spent("openai-api", 3600) == 3  # each run's million tokens in
+
+
+def gemini_runs(monkeypatch, tmp_path, *runs) -> tuple[apply.Runner, FakeRunner]:
+    """apply's own Runner on a Gemini key, whose gemini process is faked: each run plays the next
+    Run and says so in the events Gemini CLI writes."""
+    played = FakeRunner(list(runs))
+
+    def run_headless(argv, prompt, cwd, log_dir, timeout, env):
+        assert not list(cwd.glob("[!.]*"))  # it starts in a folder of its own
+        packet = log_dir.parent.parent
+        res = played.headless(AgentSpec("gemini"), prompt, packet, log_dir, timeout)
+        stats = {"input_tokens": 10**6, "output_tokens": 0, "total_tokens": 10**6}
+        ended = {"type": "result", "status": "success", "stats": stats}
+        if res.returncode:
+            ended |= {"status": "error", "error": {"message": res.err}, "stats": {}}
+        events = [{"type": "message", "role": "assistant", "content": res.out}, ended]
+        out = "\n".join(map(json.dumps, events))
+        return RunResult(res.returncode, False, out, "")
+
+    monkeypatch.setattr(gemini_agent, "check", lambda: None)
+    monkeypatch.setattr(agent, "run_headless", run_headless)
+    monkeypatch.setattr(agent, "agent_uv_cache", lambda: tmp_path / "cache" / "agent-uv")
+    spend = AgentSpend(Ledger(tmp_path / "ledger.jsonl"), "gemini-api")
+    return apply.Runner(spend=spend), played
+
+
+def test_a_gemini_build_gets_the_one_page_check_and_the_essays_as_claudes_does(
+    env, rendered, monkeypatch, tmp_path
+):
+    counts, _ = rendered
+    counts += [2, 1]
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+    fitted = Run(paragraphs=("Jane Doe", "Shorter."))
+    essays = Run(answers=answers(WHY, STORY), reply=reply)
+    runner, played = gemini_runs(monkeypatch, tmp_path, Run(), fitted, essays)
+    out, _ = env.build(runner, agent="gemini", essays=True)
+    assert out.status == "built", out.message
+    assert [log.name for log in played.logs] == ["resume", "resume-fit", "questions"]
+    assert "resume 1 page after a second run to fit it" in notes_of(env)
+    assert out.drafted == 2 and "answers.md has blanks to fill: [product]" in out.flags
+    assert runner.spend.ledger.spent("gemini-api", 3600) == 4.5  # each run's million tokens in
+
+
+def test_a_refused_gemini_key_points_to_the_profile(env, monkeypatch, tmp_path):
+    refused = Run(save=False, returncode=1, err="[API Error: API key not valid. Please pass it]")
+    runner, _ = gemini_runs(monkeypatch, tmp_path, refused)
+    out, _ = env.build(runner, agent="gemini")
+    assert out.status == "failed" and "Google refused your key" in out.message
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in out.message
+
+
+def test_a_refused_openai_key_points_to_the_profile(env, monkeypatch, tmp_path):
+    refused = Run(save=False, returncode=1, err="unexpected status 401 Unauthorized")
+    runner, _ = codex_runs(monkeypatch, tmp_path, refused)
+    out, _ = env.build(runner, agent="codex")
+    assert out.status == "failed" and "OpenAI refused your key" in out.message
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in out.message
 
 
 def test_a_fitting_run_keeps_the_build_runs_review_notes(env, rendered):
@@ -2201,7 +2458,7 @@ def test_essays_only_keeps_the_one_page_check_of_the_build_it_reuses(env, render
     full = build(Run(answers=answers(WHY, STORY)))
     assert full.status == "built", full.message
     expected = notes_of(env)
-    assert "### Resume (fitting it to one page)\n\nFitted." in expected
+    assert "### Resume (second run to fit it)\n\nFitted." in expected
 
     _remove_packet(env)
     assert build(Run(returncode=1, err="Error: essays broke")).status == "failed"
@@ -3105,6 +3362,29 @@ def test_more_essay_questions_are_drafted_after_the_answers_already_there(env):
     assert path.read_text(encoding="utf-8") == before
 
 
+def test_more_essay_questions_are_told_which_ones_are_already_answered(env):
+    path = essays_built(env)
+    asked = apply.answered_questions(path.read_text(encoding="utf-8"))
+    assert len(asked) == 2
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    listed, _, done = runner.prompts[0].partition("### Questions already answered")
+    assert "1. Why now?" in listed
+    assert "`answers.md`" in done and "don't repeat a story" in done
+    assert all(f"- {q}\n" in done and q not in listed for q in asked)
+
+
+def test_a_first_draft_of_the_essays_lists_no_answered_questions(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, runner = env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    assert "already answered" not in runner.prompts[1]
+    (env.folder() / "answers.md").unlink()
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    assert "already answered" not in runner.prompts[0]
+
+
 def test_a_failed_run_for_more_questions_leaves_the_answers_as_they_were(env):
     path = essays_built(env)
     before = tree(env.folder())
@@ -3191,6 +3471,7 @@ def test_an_artists_resume_is_fitted_to_two_pages_not_one(env, rendered):
     assert "runs to 3 pages. Edit it to fit on 2 pages" in runner.prompts[1]
     assert "Portfolio >" in runner.prompts[0]
     assert not any("page" in f for f in out.flags)  # two pages is within the limit
+    assert "### Resume (second run to fit it)" in notes_of(env)
 
 
 def test_an_artists_resume_still_over_two_pages_is_flagged(env, rendered):
@@ -3225,3 +3506,177 @@ def test_a_survey_build_follows_the_surveys_field_and_extras(env, rendered):
 def test_a_build_with_no_field_keeps_its_run_note_as_it_was(env):
     out, runner = env.build()
     assert "### Field conventions" not in runner.prompts[0]
+
+
+# --- pieces that aren't plain files ---
+
+
+def swapped(env, make_link, name, target):
+    """What an agent run does when it leaves a link to target where it was to save name."""
+
+    def swap():
+        path = env.folder() / name
+        path.unlink(missing_ok=True)
+        make_link(path, target)
+
+    return swap
+
+
+def test_a_build_refuses_a_link_the_run_left_as_its_document(env, make_link):
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    run = Run(save=False, during=swapped(env, make_link, RESUME, outside))
+    out, _ = env.build(FakeRunner([run]))
+    assert (out.status, out.message) == ("failed", f"the agent didn't save {RESUME}")
+
+
+def test_a_build_refuses_a_document_a_later_run_made_a_link(env, make_link):
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    runs = [Run(), Run(during=swapped(env, make_link, RESUME, outside))]
+    out, _ = env.build(FakeRunner(runs))
+    assert out.status == "failed" and RESUME in out.message
+
+
+def test_a_document_saved_through_a_linked_folder_is_not_lifted(env, make_link):
+    outside = write_docx(env.tmp / "elsewhere" / "x" / RESUME, ["Someone else"])
+
+    def link():
+        make_link(env.folder() / "applications", env.tmp / "elsewhere")
+
+    out, _ = env.build(FakeRunner([Run(save=False, during=link)]))
+    assert (out.status, out.message) == ("failed", f"the agent didn't save {RESUME}")
+    assert outside.is_file()
+
+
+def test_a_linked_piece_cant_be_revised_renamed_or_removed(env, make_link):
+    built(env)
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    swapped(env, make_link, RESUME, outside)()
+    before = outside.read_bytes()
+    out, runner = revise(env, "resume", "Shorter")
+    assert (out.status, out.message) == ("failed", "the packet has no resume to revise")
+    assert not runner.calls
+    assert remove(env, "resume").message == "the packet has no resume to remove"
+    rename(env)
+    assert (env.folder() / RESUME).is_symlink()
+    assert outside.read_bytes() == before
+
+
+def test_a_revision_that_leaves_a_link_is_undone(env, make_link):
+    built(env)
+    outside = env.tmp / "outside.docx"
+    write_docx(outside, ["Someone else"])
+    first = (env.folder() / RESUME).read_bytes()
+    run = Run(save=False, during=swapped(env, make_link, RESUME, outside))
+    out, _ = revise(env, "resume", "Shorter", FakeRunner([run]))
+    assert out.status == "failed"
+    path = env.folder() / RESUME
+    assert not path.is_symlink() and path.read_bytes() == first
+
+
+def test_adding_a_piece_replaces_a_link_in_its_place(env, make_link):
+    built(env, form=RESUME_FORM)
+    outside = write_docx(env.tmp / "outside.docx", ["Someone else"])
+    before = outside.read_bytes()
+    make_link(env.folder() / LETTER, outside)
+    out, _ = add(env, "letter")
+    assert out.status == "added", out.message
+    assert apply.plain_file(env.folder() / LETTER)
+    assert outside.read_bytes() == before
+
+
+def test_notes_and_answers_are_never_written_through_a_link(env, make_link):
+    built(env)
+    outside = env.tmp / "outside.md"
+    outside.write_text("Someone else's", encoding="utf-8")
+    swapped(env, make_link, apply.NOTES, outside)()
+    make_link(env.folder() / apply.ANSWERS, outside)
+    out, _ = add(env, "answers", "Why Acme?", FakeRunner([Run(answers=answers("Because."))]))
+    assert out.status == "added", out.message
+    assert outside.read_text(encoding="utf-8") == "Someone else's"
+    for name in (apply.NOTES, apply.ANSWERS):
+        path = env.folder() / name
+        assert apply.plain_file(path)
+        assert "Someone else" not in path.read_text(encoding="utf-8")
+
+
+def test_a_linked_posting_is_not_read_into_the_build(env, make_link):
+    env.folder().mkdir(parents=True)
+    outside = env.tmp / "outside.md"
+    outside.write_text("Someone else's text. " * 40, encoding="utf-8")
+    path = make_link(env.folder() / apply.DESCRIPTION, outside)
+    before = outside.read_bytes()
+    out, _ = env.build()
+    assert out.status == "built", out.message
+    assert apply.plain_file(path) and "Someone else" not in path.read_text(encoding="utf-8")
+    assert outside.read_bytes() == before
+
+
+# --- links in the resume sources ---
+
+
+def link_folder(make_link, link, target):
+    """A linked folder: on Windows a junction, which needs no privilege and is_symlink misses."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        make_link(link, target)
+
+
+def copied(env, links):
+    """The files in the packet's copy of the resume sources while the agent runs."""
+    copy, seen = env.folder() / "resume", set()
+
+    def look():
+        seen.update(p.relative_to(copy).as_posix() for p in copy.rglob("*") if p.is_file())
+
+    out, _ = env.build(FakeRunner([Run(during=look)]), resume_links=links)
+    assert out.status == "built", out.message
+    return seen
+
+
+@pytest.fixture
+def elsewhere(env):
+    """A folder outside the resume sources, and a plain subfolder inside them."""
+    folder = env.tmp / "elsewhere"
+    folder.mkdir()
+    (folder / "notes.md").write_text("Kept elsewhere.", encoding="utf-8")
+    (env.resume / "older").mkdir()
+    (env.resume / "older" / "2019.md").write_text("Ran the kiln.", encoding="utf-8")
+    (env.resume / "older" / "~$2019.docx").write_text("Word lock", encoding="utf-8")
+    return folder
+
+
+PLAIN = {"profile.md", "template.docx", "older/2019.md"}
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_linked_folder_in_the_resume_sources_is_copied_only_when_links_are(
+    env, make_link, elsewhere, links
+):
+    link_folder(make_link, env.resume / "linked", elsewhere)
+    assert copied(env, links) == PLAIN | ({"linked/notes.md"} if links else set())
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_linked_file_in_the_resume_sources_is_copied_only_when_links_are(
+    env, make_link, elsewhere, links
+):
+    make_link(env.resume / "linked.md", elsewhere / "notes.md")
+    assert copied(env, links) == PLAIN | ({"linked.md"} if links else set())
+
+
+def test_the_resume_folder_itself_may_be_a_link_when_links_in_it_are_left_out(
+    env, make_link, elsewhere
+):
+    kept = env.resume.rename(env.tmp / "kept")
+    link_folder(make_link, env.resume, kept)
+    assert copied(env, links=False) == PLAIN
+
+
+def test_a_missing_resume_folder_fails_the_build_when_links_are_left_out(env):
+    env.resume.rename(env.tmp / "gone")
+    out, _ = env.build(resume_links=False)
+    assert out.status == "failed" and "couldn't copy the resume sources" in out.message

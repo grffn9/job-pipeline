@@ -67,6 +67,7 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
                     url=f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}/job/{rid}",
                     location=r.get("PrimaryLocation", ""),
                     description=r.get("ShortDescriptionStr") or "",
+                    summary_only=True,  # until details() reads the full text
                     source="oracle_hcm",
                     job_id=f"ohcm:{site}:{rid}",
                     extra_locations=extra,
@@ -89,7 +90,9 @@ def describe(job: Job, params: dict) -> str:
     )
     try:
         items = get_json(url).get("items") or [{}]
-    except FetchError:
+    except FetchError as e:
+        if not e.gone:
+            raise
         return ""
     it = items[0]
     return "\n".join(
@@ -104,8 +107,12 @@ def describe(job: Job, params: dict) -> str:
 
 def details(job: Job, params: dict) -> None:
     """The list's short description hides pay and clearance text; use the full one."""
-    if full := describe(job, params).strip():
-        job.description = full
+    try:
+        full = describe(job, params).strip()
+    except FetchError:
+        return
+    if full:
+        job.description, job.summary_only = full, False
 
 
 def _parse_url(host: str, path: list[str]) -> tuple[dict, list[str]] | None:

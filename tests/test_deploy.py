@@ -2,13 +2,19 @@
 
 Docker's default seccomp profile refuses the user namespaces and mounts bubblewrap needs, so the
 `app` service runs under the repo's own profile: Docker's default plus those syscalls.
+
+The image also keeps the browser agent's pinned Playwright MCP and a Chromium it can start, so
+the review can read forms in a browser on each account's own profile.
 """
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 import yaml
+
+from job_pipeline import agent_fill
 
 REPO = Path(__file__).resolve().parent.parent
 # What bubblewrap calls to build the sandbox: a new user (and pid, net, mount) namespace, then
@@ -126,3 +132,68 @@ def test_deploy_doc_describes_the_build():
     doc = (REPO / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
     for needed in ("npm ci", "dev/model-backends", "self-check", "soffice"):
         assert needed in doc
+
+
+# ---------------------------------------------------------------- the review's browser reads
+
+
+@pytest.fixture(scope="module")
+def dockerfile():
+    return (REPO / "Dockerfile").read_text(encoding="utf-8")
+
+
+def _arg(dockerfile: str, name: str) -> str:
+    [value] = re.findall(rf"^ARG {name}=(\S+)$", dockerfile, re.MULTILINE)
+    return value
+
+
+def test_the_image_installs_the_pinned_playwright_mcp(dockerfile):
+    # the release agent_fill runs, so the image and a local npx run the same one
+    assert _arg(dockerfile, "PLAYWRIGHT_MCP_VERSION") == agent_fill.PLAYWRIGHT_MCP_VERSION
+    assert 'npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}"' in dockerfile
+
+
+def test_the_image_keeps_a_chromium_appuser_can_start(dockerfile):
+    root, appuser = dockerfile.split("\nUSER appuser\n")
+    # its system libraries, installed as root by the pinned release's own playwright-core
+    assert "playwright-core/cli.js" in root and "install-deps chromium" in root
+    # the browser itself in appuser's own cache, started once so a missing library fails the build
+    assert "playwright-mcp install-browser --no-shell chromium" in appuser
+    assert "--dump-dom about:blank" in appuser
+    # and the agent asks for that browser
+    assert re.search(r"^\s+JOB_PIPELINE_BROWSER=chromium\b", appuser, re.MULTILINE)
+
+
+def test_the_image_never_downloads_playwright_mcp_at_run_time():
+    installed = {
+        "claude": "/usr/local/bin/claude",
+        "playwright-mcp": "/usr/local/bin/playwright-mcp",
+    }
+    server = agent_fill.mcp_config("chromium", environ={}, which=installed.get)
+    assert server["mcpServers"]["playwright"]["command"] == "playwright-mcp"
+    assert "npx" not in json.dumps(server)
+    # and with no npx in the image, the server still offers the reads
+    assert agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "on"}, installed.get) is None
+
+
+def test_compose_turns_the_browser_reads_on_with_chromiums_sandbox(app):
+    env = app["environment"]
+    assert env[agent_fill.BROWSER_AGENT_VAR] == "${JOB_PIPELINE_BROWSER_AGENT:-on}"
+    assert env[agent_fill.BROWSER_SANDBOX_VAR] == "${JOB_PIPELINE_BROWSER_SANDBOX:-on}"
+
+
+def test_no_browser_profile_is_shared_between_accounts(app, dockerfile):
+    # each account's runs get their own (accounts.AccountPaths.environ); one set for the whole
+    # server would put every account's reads on the same cookies and sign-ins
+    assert "JOB_PIPELINE_BROWSER_PROFILE" not in app["environment"]
+    assert "JOB_PIPELINE_BROWSER_PROFILE" not in dockerfile
+
+
+def test_the_image_installs_a_pinned_codex_for_accounts_on_openai(dockerfile):
+    assert re.fullmatch(r"\d+\.\d+\.\d+", _arg(dockerfile, "CODEX_CLI_VERSION"))
+    assert '"@openai/codex@${CODEX_CLI_VERSION}"' in dockerfile
+
+
+def test_the_image_installs_a_pinned_gemini_cli_for_accounts_on_gemini(dockerfile):
+    assert re.fullmatch(r"\d+\.\d+\.\d+", _arg(dockerfile, "GEMINI_CLI_VERSION"))
+    assert '"@google/gemini-cli@${GEMINI_CLI_VERSION}"' in dockerfile

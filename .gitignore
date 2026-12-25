@@ -23,6 +23,9 @@ wheels/
 # Scan output: per-run JSON reports and log backups
 runs/
 
+# Lock files beside sources.yaml and companies.md (file_lock.py)
+.*.lock
+
 # The job database holds your applications: keep it out of git
 *.db
 *.db-journal
@@ -43,4 +46,4 @@ profiles/
 test-traces/
 
 # Node.js dependencies (model-backends)
-node_modules/
+node_modules

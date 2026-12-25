@@ -19,6 +19,7 @@ uv run job-pipeline update 12 --unmark pay,locations   # let scans update fields
 uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
 uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline check-links                # saved jobs whose link no longer opens the posting (removes nothing)
+uv run job-pipeline rerate-mission             # after `mission` changes in prefs.yaml: rate stored jobs against the new causes, no scan
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -31,6 +32,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline apply 12 15 --agent-fill   # the same for several jobs, in tabs of one browser
 uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced
@@ -103,11 +105,13 @@ Build application packet now? [Y/n]:
 - **Posting.** It reads the link. If the page can't be read, is too short or isn't a posting
   (many career sites need JavaScript), it asks you to paste the posting and end with a line
   saying `END`. Press Enter to skip it, or use `--posting-file PATH`. A pasted posting is saved
-  as the packet's `job_description.md`, and `apply` keeps it.
+  as the packet's `job_description.md`, and `apply` keeps it, also after you correct the job's
+  title or company.
 - **Job boards.** A Greenhouse, Lever, Ashby or Workable posting link is read from that board,
   with no `sources.yaml` entry needed. Its title and location become the draft's defaults, and
-  `apply` also reads its application form for essay questions and AI rules. A company-site link with `gh_jid` in it gets the same at `apply` when
-  the company has a Greenhouse board in `sources.yaml`. Any other link, or a board that can't be
+  `apply` also reads its application form for essay questions and AI rules. A company-site link with `gh_jid` or
+  `ashby_jid` in it gets the same at `apply` when the company has a Greenhouse or Ashby board in
+  `sources.yaml`. Any other link, or a board that can't be
   read, uses the page as above.
 - **Details.** An AI step drafts the company, title, location, category, workplace, pay,
   deadline, materials and clearance, and you confirm the first four with Enter or type over them.
@@ -120,6 +124,8 @@ Build application packet now? [Y/n]:
   them 1-5, as a scan does (for the `mission` rank key). The page's Add job does this too, from
   the company and title, once the job is saved. With no causes, `--llm none` or an AI that
   couldn't answer, the job is saved unrated and ranks as neutral.
+- **Culture.** When the AI is on and the posting says nothing of its team and culture, the job
+  takes its company's score, read from the company's own pages and kept for 30 days, as in a scan.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.
@@ -157,18 +163,21 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
-| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so a rescan after they change rates the job again |
+| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so the job is rated again after they change; one ending `-no-posting` was rated from the company and title alone, and a rescan rates it from the posting |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
+| `stability_from` | where that signal came from: `posting` or `employer` (empty = no signal, or stored before this was kept) |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
+| `posting_folder` | the folder there that holds a posting saved before any build (by `add`, or a stub `apply` left for you to paste into), so correcting `title` or `company` doesn't lose it; the first build uses that folder |
 | `removed` | the day you removed the job (`remove`, or the ui's Remove button); empty while it shows. Scans leave removed jobs out |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 
 A database from an older job-pipeline is upgraded the first time a command writes to it: it
 gains the columns added since, blank or 0 until a scan or `apply` fills them (`scan --rescan`
-fills the scores of older rows). The old file is copied first to `runs/<date>/backup/` as
+fills the scores of older rows, and corrects `balance` and `stability` as
+[PREFERENCES.md](PREFERENCES.md) describes). The old file is copied first to `runs/<date>/backup/` as
 `jobs-<hash>-v<N>.db`: the database's name, a short hash of its path, and the version it had.
 Rescanning a job whose form wasn't read before fills
 `form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added, unless
@@ -179,7 +188,7 @@ the old row as it was. `job-pipeline check-links` checks each saved job's link a
 (`--company` for some of them, `--account` for a ui account's): its board is asked first whether
 it still lists the posting, then the link itself is opened, a few seconds apart on the same site
 (Workday blocks quick runs of requests). It lists the dead ones (`x`) with the reason, and those
-whose page couldn't be read (`?`, which may still be fine), and removes nothing: `remove` the
+whose page couldn't be read or whose board didn't answer (`?`, which may still be fine), and removes nothing: `remove` the
 ones you choose. Jobs you have started on are left out.
 
 ## Moving from the Excel log
@@ -214,7 +223,9 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 
 - `companies.md` — the checklist of companies, grouped by heading (or `JOB_PIPELINE_COMPANIES`).
 - `sources.yaml` — how to fetch each company: `source` plus its parameters, `ai_native`, and
-  for `source: llm` a `careers_url` and `hint`. Add a company by adding it to both; confirm the
+  for `source: llm` a `careers_url` and `hint`. An `ashby` company whose `jobs.ashbyhq.com` pages
+  are off can take a `job_link`: the link its own careers site gives a posting, with `{id}` where
+  the posting's id goes. Without one, jobs keep the link the board gives. Add a company by adding it to both; confirm the
   mapping with `job-pipeline probe`. Or `JOB_PIPELINE_SOURCES`; a relative path for either is
   relative to the project, and a missing copy there starts as a copy of the project's own file.
 - `prefs.yaml` — your home, commute tiers, filters, rank order and apply prompts (optional, see

@@ -1,11 +1,12 @@
 import json
+import re
 
 import pytest
 
-from job_pipeline import link_check, llm, match, rank, scan
+from job_pipeline import http, link_check, llm, match, rank, scan
 from job_pipeline.comp import Pay
 from job_pipeline.company_book import CompanyBook
-from job_pipeline.http import html_to_text
+from job_pipeline.http import FetchError, html_to_text
 from job_pipeline.models import Company, Job
 from job_pipeline.prefs import Prefs, parse_prefs
 from job_pipeline.sources import Source
@@ -27,8 +28,65 @@ class FakeBackend:
 def test_extract_json_tolerates_prose_and_fences():
     assert llm.extract_json('Sure! ```json\n[{"a": 1}]\n``` done') == [{"a": 1}]
     assert llm.extract_json('result: {"x": [1, 2]} trailing') == {"x": [1, 2]}
+    code = {"answer": 'Run:\n```json\n{"a": 1}\n```\nor ```{}``` inline.'}  # fences in a value
+    for reply in ("%s", "\n%s\n", "```json\n%s\n```", "Sure! ```\n%s\n``` done"):
+        assert llm.extract_json(reply % json.dumps(code)) == code
     with pytest.raises(llm.LLMError):
         llm.extract_json("no json here")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "From the careers site [1], these are open: %s",
+        "[1] Acme's careers page lists: %s",
+        "Per the board [[2]](https://acme.example/jobs) [1, 3]: %s",
+        "From [Acme careers](https://acme.example/jobs), these are open: %s",
+        "[Acme careers](https://acme.example/jobs) lists: %s",
+        "From [2026](https://acme.example/a[1]) and [](https://acme.example): %s",
+        "[Note: see [1] and [the board]] %s",
+        "From [Acme](https://acme.example) [1]:\n```json\n%s\n```",
+        "[Acme](https://acme.example) lists:\n```json\n%s\n```\nSource: [1]",
+        "%s\n\nSources: [1] [Acme](https://acme.example)",
+        "```json\n%s\n```\n[1]: https://acme.example",
+    ],
+)
+@pytest.mark.parametrize(
+    "answer",
+    [[{"title": "AI Engineer", "note": "see [1] or [a](b)"}], {"a": [1]}, ["AI Engineer"], []],
+)
+def test_extract_json_skips_citations_and_links(reply, answer):
+    assert llm.extract_json(reply % json.dumps(answer)) == answer
+
+
+def test_extract_json_reads_a_fence_inside_a_string_after_prose():
+    code = {"answer": 'Run:\n```json\n{"a": 1}\n```'}
+    assert llm.extract_json("Per Acme [1]: " + json.dumps(code)) == code
+
+
+@pytest.mark.parametrize(
+    "reply", ["[1]", " [1, 2]\n", "```json\n[1, 2]\n```", "Sure:\n```\n[1]\n```"]
+)
+def test_extract_json_keeps_a_list_of_numbers_that_is_the_whole_answer(reply):
+    assert llm.extract_json(reply) in ([1], [1, 2])
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        "No openings were found [1].",
+        "See [Acme careers](https://acme.example/jobs).",
+        # cut off or malformed: a part of the answer must not pass for all of it
+        '[{"id": 0}, {"id": 1',
+        'Here [1]: [{"id": 0}, {"id": 1',
+        'Here: [{"id": 0, "tags": ["a"]}, {id: 1}]',
+        'Here: {"jobs": [{"id": 0}], "more',
+    ],
+)
+def test_extract_json_raises_without_a_whole_answer(reply):
+    with pytest.raises(llm.LLMError):
+        llm.extract_json(reply)
 
 
 def test_classify_keeps_matching_early_career_roles():
@@ -133,6 +191,31 @@ def test_scan_company_reports_config_errors(monkeypatch):
     assert "missing ['board']" in res.error
     res = scan.scan_company(Company("Acme", source="llm", params={"careers_url": "x"}), None)
     assert "needs an LLM" in res.error
+
+
+def test_a_posting_whose_reply_is_not_json_keeps_the_companys_others(monkeypatch):
+    postings = {"1": "Associate AI Engineer", "2": "Junior Machine Learning Engineer"}
+
+    def reply(url, *args, **kwargs):
+        pid = url.rsplit("/", 1)[-1]
+        if pid == "1":
+            return b"<html>Down for maintenance</html>"
+        if pid == "2":
+            return json.dumps({"jobAd": {"sections": {"job": {"text": "Build models"}}}}).encode()
+        content = [{"id": i, "name": title} for i, title in postings.items()]
+        return json.dumps({"totalFound": len(content), "content": content}).encode()
+
+    monkeypatch.setattr(http, "_request", reply)
+
+    res = scan.scan_company(
+        Company("Acme", source="smartrecruiters", params={"company": "acme"}), backend=None
+    )
+
+    assert not res.error
+    assert {j.title: j.description for j in res.matches} == {
+        "Associate AI Engineer": "",
+        "Junior Machine Learning Engineer": "Build models",
+    }
 
 
 class Stub:
@@ -724,6 +807,25 @@ def describe_some(places):
         return "Build ML systems."
 
     return describe
+
+
+def test_a_posting_that_cant_be_described_doesnt_stop_the_scan(monkeypatch):
+    def describe(job, params):
+        if job.url == "https://x/0":
+            raise FetchError("HTTP 503", 503)
+        return "Build ML systems."
+
+    postings = [
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting("AI Engineer", "Austin, TX"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, describe=describe))
+    res = scan.scan_company(ACME, None)
+    assert res.error == ""
+    assert {j.title: j.description for j in res.matches} == {
+        "Machine Learning Engineer": "",
+        "AI Engineer": "Build ML systems.",
+    }
 
 
 def test_the_best_located_posting_is_described_and_kept(monkeypatch):
@@ -1406,6 +1508,44 @@ def test_a_scan_without_the_ai_reads_job_security_from_the_posting_alone(monkeyp
     }
 
 
+PUBLIC = Prefs(employer_types=(("acme", "public"),))
+
+
+@pytest.mark.parametrize("ai", [True, False])
+def test_a_public_companys_postings_with_no_signal_are_stable(monkeypatch, ai):
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY))
+    backend = TaskBackend({"classify": ALL_MATCH, "stability": {"stability": "risky"}})
+    res = scan.scan_company(ACME, backend if ai else None, PUBLIC)  # None: --llm none
+    assert res.error == ""
+    assert {j.title: j.stability for j in res.matches} == {
+        "AI Engineer (Contract)": -1,  # the posting's own signal still wins
+        "ML Engineer": 1,
+        "FDE": 1,
+        "AI Researcher": 1,
+    }
+    assert "stability" not in backend.tasks  # settled without the AI
+
+
+def test_a_public_kind_wins_over_a_judgement_kept_before_it_was_known(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_stability("Acme", -1)
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:3]))
+    (j,) = scan.scan_company(ACME, None, PUBLIC, culture_book=book).matches
+    assert j.stability == 1
+
+
+def test_any_other_kind_is_only_a_hint_to_the_ai(monkeypatch):
+    prefs = Prefs(employer_types=(("Acme", "startup"),))
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:3]))
+    (j,) = scan.scan_company(ACME, None, prefs).matches
+    assert j.stability == 0  # a startup isn't risky without the AI
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    (j,) = scan.scan_company(ACME, backend, prefs).matches
+    assert j.stability == 1
+    prompt = backend.prompts[backend.tasks.index("stability")]
+    assert re.search(r"<(kind-[0-9a-f]{16})>\nstartup\n</\1>", prompt)
+
+
 def test_a_promoted_posting_reuses_the_companys_judgement(monkeypatch):
     postings = [
         posting("AI Engineer", "Boston, MA", "An active TS/SCI clearance is required."),
@@ -1418,9 +1558,57 @@ def test_a_promoted_posting_reuses_the_companys_judgement(monkeypatch):
     assert backend.tasks.count("stability") == 1
 
 
-def test_rescan_fills_stored_rows_with_no_job_security_and_never_replaces_one(
-    tmp_path, monkeypatch
-):
+def kept_stability_scan(monkeypatch, book, judged):
+    """One scan of one posting that gives no job security signal, keeping the judgement in
+    book: its signal and how often the AI was asked."""
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "x")]))
+    backend = TaskBackend({"classify": [MATCH], "stability": judged})
+    (j,) = scan.scan_company(ACME, backend, culture_book=book).matches
+    return j.stability, backend.tasks.count("stability")
+
+
+def test_a_kept_stability_judgement_is_reused_until_it_is_stale(monkeypatch, tmp_path):
+    clock = Clock()
+    book = CompanyBook(tmp_path, clock=clock)
+    assert kept_stability_scan(monkeypatch, book, {"stability": "risky"}) == (-1, 1)
+    clock.now += 29 * DAY
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (-1, 0)  # not asked
+    clock.now += 2 * DAY  # 31 days since it was made: asked again, and the new answer kept
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (1, 1)
+    assert kept_stability_scan(monkeypatch, book, {"stability": "risky"}) == (1, 0)
+
+
+@pytest.mark.parametrize("answer", [{"stability": "unknown"}, {"stability": "maybe"}, []])
+def test_an_unknown_or_failed_stability_judgement_is_asked_again(monkeypatch, tmp_path, answer):
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_stability_scan(monkeypatch, book, answer) == (0, 1)
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (1, 1)
+
+
+def test_a_failed_stability_call_keeps_nothing(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    kept_stability_scan(monkeypatch, book, [])
+    assert not (tmp_path / "companies.json").exists()
+
+
+def test_without_the_ai_no_stability_judgement_is_kept_or_read(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_stability("Acme", 1)
+    before = (tmp_path / "companies.json").read_text(encoding="utf-8")
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "x")]))
+    (j,) = scan.scan_company(ACME, None, culture_book=book).matches
+    assert j.stability == 0
+    assert (tmp_path / "companies.json").read_text(encoding="utf-8") == before
+
+
+def test_an_unreadable_company_book_still_lets_the_ai_judge(monkeypatch, tmp_path):
+    (tmp_path / "companies.json").write_text("not json", encoding="utf-8")
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (1, 1)
+    assert (tmp_path / "companies.json").read_text(encoding="utf-8") == "not json"
+
+
+def test_rescan_fills_or_corrects_stored_job_security_from_the_employer(tmp_path, monkeypatch):
     from job_pipeline.db import JobDB
 
     monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:]))
@@ -1432,7 +1620,56 @@ def test_rescan_fills_stored_rows_with_no_job_security_and_never_replaces_one(
         db.add(stored, "2026-11-01")
         backend = TaskBackend({"classify": ALL_MATCH[:2], "stability": {"stability": "stable"}})
         db.add(scan.scan_company(ACME, backend).matches, "2026-11-27")
-        assert {r["title"]: r["stability"] for r in db.list()} == {"FDE": 1, "AI Researcher": -1}
+        assert {r["title"]: r["stability"] for r in db.list()} == {"FDE": 1, "AI Researcher": 1}
+
+
+NEGATED = "No weekend work. There are no contract positions."
+
+
+def rescan_row(tmp_path, monkeypatch, job, backend=None, **source):
+    """The stored row after its scores were wrong (-1 each) and a rescan found job again."""
+    from job_pipeline.db import JobDB
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        wrong = {"balance": -1, "stability": -1, "stability_from": "posting"}
+        db.add([Job("Acme", job["title"], "https://x/0", **wrong)], "2026-11-01")
+        monkeypatch.setattr(scan, "registry", fake_source([job], **source))
+        res = scan.scan_company(ACME, backend)
+        assert res.error == "" and len(res.matches) == 1
+        db.add(res.matches, "2026-11-27")
+        (row,) = db.list()
+        return row["balance"], row["stability"]
+
+
+def test_a_rescan_clears_scores_the_postings_text_no_longer_supports(tmp_path, monkeypatch):
+    job = posting("AI Engineer", "Boston, MA", NEGATED)
+    assert rescan_row(tmp_path, monkeypatch, job) == (0, 0)
+
+
+def test_a_rescan_uses_the_employers_judgement_in_place_of_a_cleared_signal(tmp_path, monkeypatch):
+    job = posting("AI Engineer", "Boston, MA", NEGATED)
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    assert rescan_row(tmp_path, monkeypatch, job, backend) == (0, 1)
+
+
+def test_a_rescan_that_cant_read_the_posting_leaves_its_scores(tmp_path, monkeypatch):
+    def describe(job, params):
+        raise FetchError("HTTP 503")
+
+    job = posting("AI Engineer", "Boston, MA", "")
+    assert rescan_row(tmp_path, monkeypatch, job, describe=describe) == (-1, -1)
+
+
+def test_a_rescan_that_read_only_a_summary_leaves_its_scores(tmp_path, monkeypatch):
+    job = posting("AI Engineer", "Boston, MA", "Build agents.", summary_only=True)
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    assert rescan_row(tmp_path, monkeypatch, job, backend) == (-1, -1)
+
+
+def test_a_job_found_by_browsing_was_read_only_as_a_summary():
+    found = [{"title": "AI Engineer", "url": "https://acme.test/1", "summary": "Build agents."}]
+    (job,) = llm.scan_site("Acme", "https://acme.test", TaskBackend({"scan_site": found}))
+    assert job.summary_only
 
 
 # --- links that don't open their posting ---
@@ -1460,6 +1697,9 @@ def test_a_job_whose_link_is_dead_is_left_out_with_the_reason(monkeypatch):
     assert [(j.url, why) for j, why in res.filtered] == [("https://x/0", link_check.MISSING)]
     assert calls["details"] == ["AI Engineer"]  # nothing more is looked up for the dead one
     assert sorted(asked) == [("https://x/0", True), ("https://x/1", True)]  # its board lists both
+    assert res.link_left_out() == [
+        {"title": "Machine Learning Engineer", "url": "https://x/0", "reason": "link leads nowhere"}
+    ]
 
 
 def test_only_the_jobs_a_scan_would_add_have_their_links_checked(monkeypatch):
@@ -1500,6 +1740,24 @@ def test_a_dead_link_gives_its_place_to_the_next_posting_of_its_group(monkeypatc
     assert (job.url, job.category, job.extra_locations) == ("https://x/2", "ML Engineer", [])
     assert job.variants == []  # no dead link comes back as another posting of the job
     assert [j.url for j, _ in res.filtered] == ["https://x/0", "https://x/1"]
+    assert res.link_left_out() == []  # the job itself is saved, from its working link
+
+
+def test_only_jobs_left_out_for_their_link_are_listed_as_left_out():
+    res = scan.Result(ACME)
+    res.filtered = [
+        (Job("Acme", "AI Engineer", "https://x/1", location="Toronto, ON"), "no location in US"),
+        (Job("Acme", "FDE, Defense", "https://x/2"), scan.ACTIVE_CLEARANCE),
+        (Job("Acme", "ML Engineer", "https://x/3"), link_check.UNREADABLE),
+        (Job("Acme", "Old Role", "https://x/4"), link_check.CLOSED),
+        (Job("Acme", "Old Role", "https://x/4"), link_check.CLOSED),
+        (Job("Acme", "Moved Role", "https://x/5"), link_check.OTHER_PAGE),
+    ]
+    res.replaced = {"https://x/5"}
+    assert res.link_left_out() == [
+        {"title": "ML Engineer", "url": "https://x/3", "reason": "link couldn't be checked"},
+        {"title": "Old Role", "url": "https://x/4", "reason": "posting has closed"},
+    ]
 
 
 def test_a_dead_link_never_turns_the_clearance_filter_on(monkeypatch):
@@ -1528,3 +1786,4 @@ def test_a_posting_promoted_for_clearance_needs_a_working_link_too(monkeypatch):
         ("https://x/0", scan.ACTIVE_CLEARANCE),
         ("https://x/1", link_check.MISSING),
     ]
+    assert res.link_left_out() == []  # its group's job is saved from https://x/2

@@ -698,3 +698,180 @@ def test_judge_onsite_mark_leaves_commute_ranking_unchanged():
 def test_judge_every_workplace_wanted_is_no_filter():
     every = Prefs(workplace=frozenset({"remote", "hybrid", "onsite"}))
     assert judge(["Boston, MA"], every, workplace="onsite").keep
+
+
+# Towns whose own name ends in a state, province or country name.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Port Washington, NY", ("Port Washington", "NY", "US")),
+        ("Fort Washington, Pennsylvania, United States", ("Fort Washington", "PA", "US")),
+        ("Port Washington NY", ("Port Washington", "NY", "US")),
+        ("Port Washington, NY USA", ("Port Washington", "NY", "US")),
+        ("US, NY, Port Washington", ("Port Washington", "NY", "US")),
+        ("US-NY-Port Washington", ("Port Washington", "NY", "US")),
+        ("USA NY Port Washington", ("Port Washington", "NY", "US")),
+        ("Fort Washington, PA", ("Fort Washington", "PA", "US")),
+        ("West New York, NJ", ("West New York", "NJ", "US")),
+        ("West New York New Jersey United States", ("West New York", "NJ", "US")),
+        ("North Wales, PA", ("North Wales", "PA", "US")),
+        ("North Wales PA", ("North Wales", "PA", "US")),
+        ("New Britain, CT", ("New Britain", "CT", "US")),
+        ("New Britain Connecticut", ("New Britain", "CT", "US")),
+        # Not in the known-town list: the state beside the name is enough.
+        ("Mount Washington, KY", ("Mount Washington", "KY", "US")),
+        ("Mount Washington Kentucky", ("Mount Washington", "KY", "US")),
+        ("USA KY Mount Washington", ("Mount Washington", "KY", "US")),
+        ("Little Canada, MN", ("Little Canada", "MN", "US")),
+        ("Little Canada MN", ("Little Canada", "MN", "US")),
+        ("East Berlin, PA", ("East Berlin", "PA", "US")),
+        # With no state beside it, a known town keeps its whole name and stays unplaced.
+        ("Port Washington", ("Port Washington", "", "")),
+        ("New Britain", ("New Britain", "", "")),
+        ("West New York, United States", ("West New York", "", "US")),
+    ],
+)
+def test_parse_town_ending_in_a_state_or_country_name(text, expected):
+    assert where(text) == [expected]
+
+
+# A state or country written after the city is still one, whatever stands beside it.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("MA USA", ("", "MA", "US")),
+        ("Jersey City New Jersey, United States", ("Jersey City", "NJ", "US")),
+        ("Burlington Massachusetts, MA", ("Burlington", "MA", "US")),
+        ("US, MA, Burlington Massachusetts", ("Burlington", "MA", "US")),
+        ("Burlington USA, MA", ("Burlington", "MA", "US")),
+        ("Boston Massachusetts, New York", ("Boston", "MA", "US")),
+        ("Burlington Massachusetts, New York, NY", ("Burlington", "MA", "US")),
+        ("Kitchener Ontario, CA", ("Kitchener", "CA", "US")),
+        ("IN, Mysore India", ("Mysore", "", "IN")),
+        ("Toronto Canada, CA", ("Toronto", "", "CA")),
+    ],
+)
+def test_parse_still_peels_a_state_or_country_after_the_city(text, expected):
+    assert where(text) == [expected]
+
+
+def test_parse_town_ending_in_a_state_name_shares_an_alternatives_state():
+    assert where("Port Washington or Hempstead, NY") == [
+        ("Port Washington", "NY", "US"),
+        ("Hempstead", "NY", "US"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "location,bucket",
+    [
+        ("Port Washington, NY", "tier:Near"),
+        ("Remote, NY", "remote"),
+        ("Remote, WA", "dropped"),
+        ("Port Washington, WI", "other"),
+        ("Port Washington", "unknown"),  # New York's or Wisconsin's
+    ],
+)
+def test_judge_tier_town_ending_in_a_state_name(location, bucket):
+    prefs = Prefs(
+        commute=(("Near", ("Port Washington, NY",)),),
+        remote_from=frozenset({"US"}),
+        filter_countries=frozenset({"US"}),
+    )
+    assert judge([location], prefs).bucket == bucket
+
+
+# "New York" is a state after a town, though it is a well-known city too.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Albany, New York", ("Albany", "NY", "US")),
+        ("Albany, New York, United States", ("Albany", "NY", "US")),
+        ("US, Albany, New York", ("Albany", "NY", "US")),
+        ("Albany New York USA", ("Albany", "NY", "US")),
+        ("ALBANY, NEW YORK", ("ALBANY", "NY", "US")),
+        ("Port Washington, New York", ("Port Washington", "NY", "US")),
+        ("Poland, New York", ("Poland", "NY", "US")),
+    ],
+)
+def test_parse_new_york_after_a_town_is_its_state(text, expected):
+    assert where(text) == [expected]
+
+
+# In a list with a well-known city or another place's state or country, it is the city.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("New York, NY", ("New York", "NY", "US")),
+        ("New York, New York, USA", ("New York", "NY", "US")),
+        ("Boston, New York", ("Boston", "MA", "US")),
+        ("Boston, Cambridge, New York", ("Boston", "MA", "US")),
+        ("Boston Massachusetts, New York", ("Boston", "MA", "US")),
+        ("London, New York", ("London", "", "GB")),
+        ("London, United Kingdom, New York", ("London", "", "GB")),
+        ("Hoboken, New York, New Jersey", ("Hoboken", "NJ", "US")),
+        ("Hoboken, New York, Boston", ("Hoboken", "", "")),
+    ],
+)
+def test_parse_new_york_in_a_list_of_places_is_not_a_state(text, expected):
+    assert where(text) == [expected]
+
+
+# Boards that write the state first: "US, New York, <town>".
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("US, New York, Albany", ("Albany", "NY", "US")),
+        ("US-New York-Albany", ("Albany", "NY", "US")),
+        ("United States - New York - Albany", ("Albany", "NY", "US")),
+        ("US, New York, Port Washington", ("Port Washington", "NY", "US")),
+        # Not a town after it, or another place's city or state: it is the city.
+        ("US, New York, New York", ("New York", "NY", "US")),
+        ("US-New York-New York", ("New York", "NY", "US")),
+        ("US, New York", ("New York", "NY", "US")),
+        ("US, New York, NY", ("New York", "NY", "US")),
+        ("US, New York, HQ", ("New York", "NY", "US")),
+        ("US, New York, 100 Main Street", ("New York", "NY", "US")),
+        ("US, New York, Boston", ("New York", "NY", "US")),
+        ("US, New York, London", ("New York", "NY", "US")),
+        ("US, New York, Hoboken, Stamford", ("New York", "NY", "US")),
+        ("New York, Albany", ("New York", "NY", "US")),
+    ],
+)
+def test_parse_new_york_between_the_country_and_a_town_is_its_state(text, expected):
+    assert where(text) == [expected]
+
+
+# With the US given, a foreign city's name before "New York" is a New York town's.
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Rome, New York, United States", ("Rome", "NY", "US")),
+        ("Geneva, New York, USA", ("Geneva", "NY", "US")),
+        ("US, Rome, New York", ("Rome", "NY", "US")),
+        ("Rome, New York", ("Rome", "", "IT")),
+        ("Boston, New York, USA", ("Boston", "MA", "US")),
+    ],
+)
+def test_parse_new_york_town_named_like_a_foreign_city(text, expected):
+    assert where(text) == [expected]
+
+
+def test_parse_new_york_state_is_shared_by_alternatives():
+    assert where("Albany or Buffalo, New York") == [
+        ("Albany", "NY", "US"),
+        ("Buffalo", "NY", "US"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "location,bucket",
+    [
+        ("Port Washington, New York", "tier:Near"),
+        ("Port Washington, New York, United States", "tier:Near"),
+        ("Port Washington, Wisconsin", "other"),
+    ],
+)
+def test_judge_tier_town_with_new_york_spelled_out(location, bucket):
+    prefs = Prefs(commute=(("Near", ("Port Washington, NY",)),))
+    assert judge([location], prefs).bucket == bucket

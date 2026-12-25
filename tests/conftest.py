@@ -1,10 +1,29 @@
+import contextlib
+import inspect
 import io
+import os
 import re
+import socket
+import socketserver
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, agent, ai_adapters, cli, link_check, llm, model_backends, pages
+from job_pipeline import (
+    accounts,
+    agent,
+    ai_adapters,
+    cli,
+    codex_agent,
+    gemini_agent,
+    link_check,
+    llm,
+    model_backends,
+    pages,
+    plans_agent,
+)
+from job_pipeline.auth import users
 
 
 @pytest.fixture(autouse=True)
@@ -36,10 +55,12 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_PROMPTS_DIR",
         "PROMPTS_DIR",
         "JOB_PIPELINE_RESUME_DIR",
+        "JOB_PIPELINE_RESUME_LINKS",
         "JOB_PIPELINE_APPLICATIONS",
         "JOB_PIPELINE_APPLICANT",
         "JOB_PIPELINE_BROWSER",
         "JOB_PIPELINE_BROWSER_PROFILE",
+        "JOB_PIPELINE_BROWSER_SANDBOX",
         "JOB_PIPELINE_PROFILES",
         "JOB_PIPELINE_RUNS",
         "JOB_PIPELINE_ONBOARDING",
@@ -50,6 +71,13 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_OWN_AI_CAP",
         "AUTH_PROVIDER",
         "SIGN_UP",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_SECURITY",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+        "APP_URL",
         "OWNER_EMAIL",
         "AI_PROFILE_URL",
         "AI_PROFILE_TOKEN",
@@ -65,6 +93,39 @@ def no_sandbox_probe(monkeypatch):
     """Don't run bubblewrap before a faked agent run on Linux: tests fake the programs on PATH,
     so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
     monkeypatch.setattr(agent, "LINUX", False)
+
+
+@pytest.fixture
+def plans_here(no_sandbox_probe, monkeypatch):
+    """A server that can run the packet agent on the owner's plans; elsewhere none can, with
+    LINUX off above. Nothing is sandboxed: tests fake what would run."""
+    monkeypatch.setattr(plans_agent, "unavailable", lambda environ=None: "")
+
+
+@pytest.fixture(autouse=True)
+def no_codex(monkeypatch):
+    """A server without the Codex CLI, whatever this machine has installed; `codex_here` is one
+    that can run it."""
+    monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "it isn't installed")
+
+
+@pytest.fixture
+def codex_here(no_codex, monkeypatch):
+    """A server that can run the Codex agent (no CLI is run: tests fake what would)."""
+    monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "")
+
+
+@pytest.fixture(autouse=True)
+def no_gemini(monkeypatch):
+    """A server without Gemini CLI, whatever this machine has installed; `gemini_here` is one that
+    can run it."""
+    monkeypatch.setattr(gemini_agent, "unavailable", lambda environ=None: "it isn't installed")
+
+
+@pytest.fixture
+def gemini_here(no_gemini, monkeypatch):
+    """A server that can run Gemini CLI as the packet agent (tests fake what would run)."""
+    monkeypatch.setattr(gemini_agent, "unavailable", lambda environ=None: "")
 
 
 @pytest.fixture(autouse=True)
@@ -86,14 +147,7 @@ def no_real_ai(monkeypatch):
         monkeypatch.setitem(ai_adapters.ADAPTERS, name, refuse)
     for name in list(ai_adapters.DECIDERS):
         monkeypatch.setitem(ai_adapters.DECIDERS, name, refuse_decision)
-    for var in (
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "JOB_PIPELINE_AI_MODELS",
-        "JOB_PIPELINE_AI_LEDGER",
-    ):
+    for var in (*llm.API_KEY_VARS, "JOB_PIPELINE_AI_MODELS", "JOB_PIPELINE_AI_LEDGER"):
         monkeypatch.delenv(var, raising=False)
     # model-backends would reach the real providers from Node, past the fakes above: these tests
     # run the direct path a server without Node or model-backends takes. Tests of the
@@ -106,6 +160,38 @@ def links_open(monkeypatch):
     """Have every job's link open its posting, so no scan or discovery test asks the made-up
     sites its jobs link to. A test of dead links fakes link_check.problem itself."""
     monkeypatch.setattr(link_check, "problem", lambda job, *, listed=False: "")
+
+
+@pytest.fixture
+def no_proxy(monkeypatch):
+    """The HTTP helpers without any proxy the developer's machine has."""
+    from job_pipeline import http
+
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    http._opener.cache_clear()
+    yield
+    http._opener.cache_clear()
+
+
+@pytest.fixture
+def localhost_is_public(monkeypatch, no_proxy):
+    """Let the HTTP helpers and the link check ask a test's own server on localhost, which
+    they refuse (addresses.py)."""
+    from job_pipeline import addresses
+
+    monkeypatch.setattr(addresses, "is_public_ip", lambda ip: ip == "127.0.0.1")
+    monkeypatch.setattr(addresses, "is_public_url", lambda url: True)
+    monkeypatch.setattr(link_check, "is_public_url", lambda url: True)
+
+
+@pytest.fixture
+def local_site_is_public(monkeypatch, no_proxy):
+    """Let the browser agent's browser open a test's own server on this computer, under either of
+    its names, which browser_proxy refuses."""
+    from job_pipeline import addresses
+
+    monkeypatch.setattr(addresses, "is_public_ip", lambda ip: ip in ("127.0.0.1", "::1"))
+    monkeypatch.setattr(addresses, "is_public_url", lambda url: True)
 
 
 @pytest.fixture
@@ -175,6 +261,54 @@ def fake_bridge(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def cheap_password_hashes(request, monkeypatch):
+    """Hash passwords at a token scrypt cost: at the real one (about 50 ms a hash) the sign-in
+    tests spent most of their time hashing. A hash still records its cost, so checking it works
+    the same. Tests marked real_password_hashes keep the real cost."""
+    if not request.node.get_closest_marker("real_password_hashes"):
+        monkeypatch.setattr(users, "SCRYPT_N", 2**4)
+
+
+@pytest.fixture(autouse=True)
+def prompt_server_shutdown(monkeypatch):
+    """Have a test server's shutdown() wake its serve_forever loop instead of waiting out the
+    loop's poll interval (up to 0.5 s; the ui tests' 0.05 s, over 500 of them, was 25 s): it
+    sets the loop's stop flag as shutdown() does, then connects once so the loop's wait ends."""
+    real = socketserver.BaseServer.shutdown
+
+    def shutdown(self):
+        address = getattr(self, "server_address", None)
+        if getattr(self, "address_family", None) not in (socket.AF_INET, socket.AF_INET6):
+            return real(self)
+        self._BaseServer__shutdown_request = True  # what shutdown() itself sets first
+        host, port = address[0], address[1]
+        host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+        with contextlib.suppress(OSError), socket.create_connection((host, port), timeout=1):
+            pass
+        return real(self)
+
+    monkeypatch.setattr(socketserver.BaseServer, "shutdown", shutdown)
+
+
+@pytest.fixture(autouse=True)
+def unsynced_databases(monkeypatch):
+    """Open every SQLite database with synchronous=OFF: tests' databases are thrown away, so
+    they needn't wait for each commit to reach the disk (a third of the database-heavy tests'
+    time on Linux, more where syncing is slower, as on Windows). Locking, transactions and
+    errors work as before: one the pragma meets (a file that isn't a database, a database
+    locked mid-change) is left for the code under test to meet."""
+    real = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        with contextlib.suppress(sqlite3.Error):  # a file that isn't a database fails later
+            conn.execute("PRAGMA synchronous=OFF")
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+
+@pytest.fixture(autouse=True)
 def no_real_exporters(monkeypatch):
     """Keep every test from starting LibreOffice or Word: with no exporter the one-page check
     is skipped, as on a machine without one. A test that wants the check fakes pages.EXPORTERS."""
@@ -183,16 +317,81 @@ def no_real_exporters(monkeypatch):
 
 BROWSER_TIMEOUT = 180  # seconds one browser test may take, setup and teardown included
 BROWSER_FIXTURES = {"browser", "page"}
+NESTED_PYTEST_HELPERS = {"_run_isolated_pytest"}  # test_ui.py's: runs pytest in a subprocess
 
 
+@pytest.hookimpl(tryfirst=True)  # before -m picks tests by the markers added here
 def pytest_collection_modifyitems(items):
     """Give each browser test a time limit (pytest-timeout), so a Playwright action or wait
     that never returns, as a native drag in headless Chrome on macOS did, fails that test
     instead of hanging the suite. Playwright's own timeouts don't cover a wedged browser. On
-    Windows, which has no SIGALRM, the limit ends the run with each thread's stack instead."""
+    Windows, which has no SIGALRM, the limit ends the run with each thread's stack instead.
+
+    Also mark the kinds of slow test, so `-m "not browser and not node and not nested_pytest"`
+    runs the quick rest (see AGENTS.md): browser, a test that starts a browser (Playwright);
+    node, one that starts Node (the page harnesses, the real model-backends bridge);
+    nested_pytest, one that runs pytest itself in a subprocess."""
     for item in items:
         if BROWSER_FIXTURES & set(item.fixturenames) and not item.get_closest_marker("timeout"):
             item.add_marker(pytest.mark.timeout(BROWSER_TIMEOUT))
+        if _starts_a_browser(item):
+            item.add_marker(pytest.mark.browser)
+        if item.path.name.endswith("_js.py") or "model_backends_on" in item.fixturenames:
+            item.add_marker(pytest.mark.node)
+        if _runs_pytest(getattr(item, "function", None)):
+            item.add_marker(pytest.mark.nested_pytest)
+
+
+def _starts_a_browser(item) -> bool:
+    if item.path.name.endswith("_browser.py"):
+        return True
+    defs = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", {})
+    for name in BROWSER_FIXTURES & set(item.fixturenames):
+        func = defs[name][-1].func if defs.get(name) else None
+        if func is not None and "playwright" in _code_text(func):
+            return True
+    return False
+
+
+def _code_text(func) -> str:
+    try:
+        return inspect.getsource(func)
+    except (OSError, TypeError):
+        return ""
+
+
+def _runs_pytest(func, depth: int = 2) -> bool:
+    """Whether func calls a NESTED_PYTEST_HELPERS helper, itself or through a function of its
+    module that it calls (as one test that runs two others does)."""
+    code = getattr(func, "__code__", None)
+    if code is None:
+        return False
+    if NESTED_PYTEST_HELPERS & set(code.co_names):
+        return True
+    if depth <= 1:
+        return False
+    names = func.__globals__
+    return any(
+        _runs_pytest(names.get(n), depth - 1) for n in code.co_names if callable(names.get(n))
+    )
+
+
+def _fail_if_required(report) -> None:
+    """Turn a browser test's skip into a failure where REQUIRE_BROWSER is set, as CI's browser
+    job sets it: a browser that doesn't start there must not pass for tests that ran."""
+    if os.environ.get("REQUIRE_BROWSER"):
+        why = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"REQUIRE_BROWSER is set, but this was skipped: {why}"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    """A browser test file that skips itself whole (no Playwright) has no tests to mark."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.skipped and collector.path.name.endswith("_browser.py"):
+        _fail_if_required(report)
 
 
 TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"
@@ -203,8 +402,25 @@ def pytest_runtest_makereport(item, call):
     """When a browser test fails, save its Playwright trace and print where it went."""
     outcome = yield
     report = outcome.get_result()
+    if report.skipped and item.get_closest_marker("browser"):
+        _fail_if_required(report)
     tracer = getattr(item, "browser_tracer", None)
     if call.when in ("setup", "call") and report.failed and tracer is not None:
         name = re.sub(r"[^\w.-]+", "_", item.nodeid)
         for path in tracer.save(TRACE_DIR / name):
             report.sections.append(("Playwright trace", f"{path}  (view: playwright show-trace)"))
+
+
+@pytest.fixture
+def make_link():
+    """make_link(link, target): a symbolic link, or a skip where this account can't make one
+    (Windows without the privilege)."""
+
+    def make(link: Path, target: Path) -> Path:
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks can't be made here")
+        return link
+
+    return make

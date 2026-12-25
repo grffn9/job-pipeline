@@ -3,12 +3,15 @@
 //   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>" | "wait", ...],
 //    fake_timers?: bool, connected?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
-// path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again.
+// path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again;
+// {"fails": message} refuses the request with that error; {"held": view} answers view only at a
+// "release" action.
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, and "set:<id>=<value>" types value into the input with that id.
 // With fake_timers, a timer with a delay waits for a "wait" action,
-// which runs every timer pending then (one poll round); without, timers are real. The output's
+// which runs every timer pending then (one poll round), or a "timer" action, which runs only the
+// oldest one, as two set a moment apart fire; without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
 // each labelled button, `links` each link's text, href and download name, `sliders` each
 // slider, `numbers` each number input, `inputs` each text/url input's value by id, `summary`,
@@ -70,6 +73,14 @@ class Node {
     };
     return [this, ...(up(root, []) || []).reverse()].find((n) => n.tag === tag) || null;
   }
+  // Only the "[attr=value]" selectors the script uses.
+  querySelectorAll(sel) {
+    const [, attr, value] = sel.match(/^\[([\w-]+)=([\w-]+)\]$/);
+    return [...this.walk()].filter((n) => n !== this && n.attrs[attr] === value);
+  }
+  get dataset() {
+    return { value: this.attrs["data-value"] };
+  }
   *walk() {
     yield this;
     for (const c of this.children) if (c instanceof Node) yield* c.walk();
@@ -124,6 +135,7 @@ async function main() {
     : setTimeout;
   const cancel = fakeTimers ? (id) => (pending.delete(id) ? undefined : clearTimeout(id)) : clearTimeout;
   const served = {};
+  const held = []; // requests waiting for a "release" action
   const calls = [];
   const posted = [];
   let scans = 0;
@@ -138,11 +150,17 @@ async function main() {
       const n = (served[found] = (served[found] || 0) + 1);
       view = view.sequence[Math.min(n, view.sequence.length) - 1];
     }
+    if (view && view.held) {
+      await new Promise((r) => held.push(r));
+      view = view.held;
+    }
     return { ok: true, json: async () => view };
   };
   const api = async (path, body) => {
     const resp = await fetch(path, body === undefined ? {} : { method: "POST", body });
-    return resp.json();
+    const view = await resp.json();
+    if (view && view.fails) throw new Error(view.fails);
+    return view;
   };
   let reloads = 0;
   const progress = [];
@@ -168,6 +186,12 @@ async function main() {
       const due = [...pending.values()];
       pending.clear();
       for (const fn of due) fn();
+    } else if (action === "release") {
+      for (const answer of held.splice(0)) answer();
+    } else if (action === "timer") {
+      const [id, fn] = [...pending][0] || [];
+      pending.delete(id);
+      if (fn) fn();
     } else if (action === "submit") {
       const form = [...root.walk()].find((n) => n.tag === "form");
       for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });

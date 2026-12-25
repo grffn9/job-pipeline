@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 from test_packet_api import GENERATED_REPLY, FakeAI, _assert_no_paths, _setup_user
 
-from job_pipeline import ai_adapters, ai_usage, packet_api, router
+from job_pipeline import ai_adapters, ai_usage, apply, packet_api, router
+from job_pipeline.onboarding import Onboarding
 from job_pipeline.router import BackendSpec, Router
 
 SENTINEL = "ZEBRA-SENTINEL-4471"
@@ -546,6 +547,115 @@ def test_a_question_the_model_skipped_is_reported_not_written_blank(tmp_path):
     assert body["questions"] == ["First?"] and body["unanswered"] == ["Second?"]
 
 
+# answers.md as apply writes it: a heading, word limits, a longer fence round a draft with code
+APPLY_ANSWERS = """# Essay answers: AI Engineer at Acme
+
+Drafts for the application form's required essay questions.
+
+## 1. How did you move from /v1/users/list to /v2/users/list?
+
+Help text: 200 words max
+
+````text
+I moved it from /v1/users/list to /v2/users/list:
+
+```python
+get("/v2/users/list")
+```
+
+## 7. is a line of this draft
+
+Nobody noticed.
+````
+
+Length: 14 words (limit 200)
+
+## 4. Why Acme?
+
+```text
+It fits \u2014 caf\u00e9.
+```
+
+Length: 4 words"""
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("ending", ["", "\n", "\n\n  \n"])
+def test_adding_a_question_leaves_every_byte_of_the_earlier_answers(tmp_path, newline, ending):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    answers = seed_packet(tmp_path, folder, job_id) / "answers.md"
+    before = (APPLY_ANSWERS + ending).replace("\n", newline).encode()
+    answers.write_bytes(before)
+
+    ai = questions_ai(("Why now?", "Run:\n```sh\nmake\n```\nDone."))
+    asked = ["Why now?", "How did you move from /v1/users/list to /v2/users/list"]
+    status, body = ask(folder, job_id, ai, asked)
+
+    assert status == HTTPStatus.OK, body
+    after = answers.read_bytes()
+    assert after.startswith(before)
+    added = after[len(before) :].decode().replace(newline, "\n").lstrip("\n")
+    assert added == (
+        "## 5. Why now?\n\n````text\nRun:\n```sh\nmake\n```\nDone.\n````\n\nLength: 5 words\n"
+    )
+    assert b"\n\r" not in after.replace(b"\r\n", b"\n") and len(ai.calls) == 1
+    assert "/v1/users/list" not in ai.calls[0]["prompt"]  # answered already
+    assert [i["number"] for i in body["answers"]["items"]] == [1, 4, 5]
+    assert body["answers"]["items"][2]["answer"] == "Run:\n```sh\nmake\n```\nDone."
+
+
+def test_bytes_that_are_not_utf8_in_an_earlier_answer_are_kept(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    answers = seed_packet(tmp_path, folder, job_id) / "answers.md"
+    before = b"## 1. Why Acme?\n\n```text\ncaf\xe9\n```\n"
+    answers.write_bytes(before)
+    status, _ = ask(folder, job_id, questions_ai(("Why now?", "Because.")), ["Why now?"])
+    assert status == HTTPStatus.OK and answers.read_bytes().startswith(before)
+
+
+def test_a_question_left_without_a_draft_is_answered_in_its_place(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    answers = seed_packet(tmp_path, folder, job_id) / "answers.md"
+    head = b"# Essay answers\n\n"
+    tail = (
+        b"## 2. Mine?\n\nWords I typed in with no fence.\n\n"
+        b"## 3. Why now?\n\n```text\nNow.\n```\n\nLength: 1 words (limit 9)\n"
+    )
+    undrafted = f"## 1. Why Acme?\n\nHelp text: Be brief\n\n{apply.NO_DRAFT}\n\n".encode()
+    answers.write_bytes(head + undrafted + tail)
+
+    status, body = ask(folder, job_id, questions_ai(("Why Acme?", "It fits.")), ["Why Acme?"])
+
+    assert status == HTTPStatus.OK and body["unanswered"] == []
+    assert body["questions"] == ["Why Acme?", "Mine?", "Why now?"]
+    filled = (
+        b"## 1. Why Acme?\nHelp text: Be brief\n\n```text\nIt fits.\n```\n\nLength: 2 words\n\n"
+    )
+    assert answers.read_bytes() == head + filled + tail
+
+
+def test_an_undrafted_question_the_model_skips_stays_in_the_file(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    answers = seed_packet(tmp_path, folder, job_id) / "answers.md"
+    before = f"## 1. Why Acme?\n\n{apply.NO_DRAFT}\n".encode()
+    answers.write_bytes(before)
+    ai = FakeAI(json.dumps({"answers": [{"number": 2, "answer": "Because."}]}))
+    status, body = ask(folder, job_id, ai, ["Why now?"])
+    assert status == HTTPStatus.OK and body["unanswered"] == ["Why Acme?"]
+    assert answers.read_bytes().startswith(before)
+    assert b"## 2. Why now?" in answers.read_bytes()
+
+
+def test_a_question_added_after_an_unclosed_fence_is_still_read(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    answers = seed_packet(tmp_path, folder, job_id) / "answers.md"
+    before = b"## 1. Why Acme?\n\n````text\nIt fits."
+    answers.write_bytes(before)
+    status, body = ask(folder, job_id, questions_ai(("Why now?", "Because.")), ["Why now?"])
+    assert status == HTTPStatus.OK and answers.read_bytes().startswith(before)
+    assert [i["answer"] for i in body["answers"]["items"]] == ["It fits.", "Because."]
+
+
 def test_questions_can_be_answered_from_an_upload_the_user_picked(tmp_path):
     folder, job_id = _setup_user(tmp_path, "alice")
     upload_id = make_upload(folder, tmp_path)
@@ -603,3 +713,16 @@ def test_a_tailor_run_keeps_the_answers_the_packet_already_has(tmp_path):
 def test_the_endpoints_list_the_new_routes():
     for path in ("upload", "tailor", "questions"):
         assert ("POST", f"/api/review/{path}") in packet_api.ENDPOINTS
+
+
+def test_generating_from_the_profile_reads_the_surveys_uploaded_pdf(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    Onboarding(folder / "onboarding").save_file(
+        "resume", "mine.pdf", pdf_bytes("Threw pots at Kiln House.")
+    )
+    ai = FakeAI()
+    status, _ = packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=ai, ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.OK
+    assert "Threw pots at Kiln House." in ai.calls[0]["prompt"]

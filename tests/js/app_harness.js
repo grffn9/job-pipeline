@@ -30,8 +30,11 @@
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
-// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {removeLink: id}
-// presses Remove on that job in the Check links dialog. setup
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {tickRemoved: id}
+// ticks it there (for {press: "restore-selected"}), {removeLink: id}
+// presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
+// on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
+// `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
 // key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
@@ -46,7 +49,8 @@
 // also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
 // shown items' text, off: the disabled ones' text, prevented: whether the right-click or key
 // kept the browser's own menu away, focused: the focused element's role, opens: how many
-// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference) and `storage`
+// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference),
+// `selectedColumn` (the highlighted cell's place among the columns shown, from 0) and `storage`
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
@@ -67,12 +71,14 @@
 // form asking for them, the picked piece, the details box's text, what the form check found and
 // the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
+// `frameLoads` the src of each frame put in the page, once each time: a browser loads it then,
 // `reviewApprove` the Approve button (shown, disabled) and the approval line, `reviewZip` the
 // archive link's href and whether it is disabled, `packetPreview` the plain-text preview,
 // {approve}/{packetRevise: notes} press Approve / send a packet revision,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
-// `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// `sheets` the review's drawn Word pages, each as its texts joined with "|", and `pageImages`
+// the images drawn on them ({src, alt, width, height}).
 // setup `call: [name, ...args]` calls that function of the page's once it has settled, and
 // the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 // Interview Prep: {openTab: name} presses that tab's button ("interviews"), {interviewStage: job
@@ -147,6 +153,7 @@ class Node {
       kid.parent?.children.splice(kid.parent.children.indexOf(kid), 1);
       kid.parent = this;
       this.children.push(kid);
+      if (kid.tag === "iframe") frameLoads.push(kid.attrs.src);
     }
   }
   prepend(kid) {
@@ -159,6 +166,14 @@ class Node {
   replaceChildren(...kids) {
     this.children = [];
     this.append(...kids);
+  }
+  remove() {
+    this.parent?.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
+  insertBefore(kid, before) {
+    this.append(kid);
+    if (before) this.children.splice(this.children.indexOf(before), 0, this.children.pop());
   }
   contains(other) {
     for (let n = other; n; n = n.parent) if (n === this) return true;
@@ -207,6 +222,7 @@ class Node {
 
 const topLayer = [];
 const markup = [];
+const frameLoads = [];
 function dropFromTop(n) {
   const at = topLayer.indexOf(n);
   if (at >= 0) topLayer.splice(at, 1);
@@ -576,6 +592,15 @@ async function main() {
       [...card.walk()].find((n) => n.tag === "input").value = action.text;
       [...card.walk()].find((n) => n.tag === "form").fire("submit");
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiCap) {
+      // the cap form on a provider's card: type an amount or (amount: null) tick No cap, and save
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiCap);
+      const form = [...card.walk()].find((n) => n.tag === "form" && n.className.includes("ai-cap-form"));
+      const [amount, none] = [...form.walk()].filter((n) => n.tag === "input");
+      if (action.amount === null) none.checked = true;
+      else amount.value = action.amount;
+      form.fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.aiButton) {
       // a button on a provider's card: its sign-in, or Disconnect
       const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiButton);
@@ -772,10 +797,16 @@ async function main() {
       box.fire("change");
     } else if (action.restoreRemoved) {
       node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
+    } else if (action.tickRemoved) {
+      const box = node("removed-list").querySelector(`input[data-id="${action.tickRemoved}"]`);
+      box.checked = true;
+      box.fire("change");
     } else if (action.removeLink) {
       const where = ["links-dead", "links-unchecked"].map((id) => node(id));
       const button = where.map((n) => n.querySelector(`button[data-id="${action.removeLink}"]`)).find(Boolean);
       button.fire("click");
+    } else if (action.addLeftOut !== undefined) {
+      node("left-out-groups").querySelector(`button[aria-label="Add ${action.addLeftOut} anyway"]`).fire("click");
     } else if (action.openTab) {
       tabs.find((b) => b.dataset.tab === action.openTab).fire("click");
       for (let i = 0; i < 10; i++) await tick();
@@ -817,12 +848,14 @@ async function main() {
   const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const correctedCells = [];
   const cells = {};
+  let selectedColumn = null;
   for (const tr of body.children) {
     if (tr.dataset.id === undefined) continue;
     const texts = (cells[tr.dataset.id] = {});
     for (const td of tr.children) {
       const cls = td.className.split(" ");
       const key = cls.find((c) => c.startsWith("c-"));
+      if (cls.includes("sel")) selectedColumn = Number(td.attrs["data-col"]);
       if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
       if (!cls.includes("corrected")) continue;
       const colCls = cls.find((c) => c.startsWith("c-")) || "";
@@ -872,6 +905,14 @@ async function main() {
       correctedCells,
       cells,
       cellRef: node("cell-ref").textContent,
+      selectedColumn,
+      review: {
+        title: node("review-title").textContent,
+        request: node("review-request").value,
+        notes: node("packet-revise-notes").value,
+        details: node("review-add-details").value,
+        error: node("review-error").hidden ? "" : node("review-error").textContent,
+      },
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
         checked: Boolean(node("review-with-pdfs").checked),
@@ -881,6 +922,10 @@ async function main() {
         shown: !node("review-approve").hidden,
         disabled: Boolean(node("review-approve").disabled),
         status: node("review-approval").textContent,
+      },
+      packetRevise: {
+        disabled: Boolean(node("packet-revise-submit").disabled),
+        error: node("packet-revise-error").hidden ? "" : node("packet-revise-error").textContent,
       },
       reviewZip: {
         href: node("review-zip").attrs.href || "",
@@ -917,6 +962,7 @@ async function main() {
         shown: !node("review-add").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
         label: node("review-add-details-label").textContent,
+        placeholder: node("review-add-details").getAttribute("placeholder"),
         disabled: Boolean(node("review-add-submit").disabled),
         suggested: node("review-add-piece")
           .children.filter((n) => n.tag === "option" && n.dataset.suggested !== undefined)
@@ -932,12 +978,17 @@ async function main() {
         },
       },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
+      addJob: { company: node("add-company").value, title: node("add-title").value, url: node("add-url").value },
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
       sheets: [...node("review-preview").walk()]
         .filter((n) => n.className.split(" ").includes("doc-sheet"))
         .map((sheet) => [...sheet.walk()].filter((k) => k.textContent && k.tag !== "#text").map((k) => k.textContent).join("|")),
+      pageImages: [...node("review-preview").walk()]
+        .filter((n) => n.tag === "img")
+        .map((n) => ({ src: n.attrs.src, alt: n.attrs.alt, width: n.style.width, height: n.style.height })),
       frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
+      frameLoads,
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
@@ -956,6 +1007,17 @@ async function main() {
             id: n.dataset.provider,
             buttons: [...n.walk()].filter((k) => k.tag === "button").map((k) => k.textContent),
           })),
+        // each capped provider's amount box and status line
+        caps: Object.fromEntries(
+          [...node("ai-providers").walk()]
+            .filter((n) => n.tag === "form" && n.className.includes("ai-cap-form"))
+            .map((form) => {
+              const all = [...form.walk()];
+              const [amount, none] = all.filter((n) => n.tag === "input");
+              const status = all.find((n) => n.className.includes("ai-cap-status")).textContent;
+              return [form.parent.dataset.provider, { amount: amount.value, none: none.checked, status }];
+            }),
+        ),
       },
       called: call ? context[call[0]](...call.slice(1)) : null,
       markup,

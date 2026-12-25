@@ -1,6 +1,7 @@
 """A person's AI from their profile in the portal (central_ai), asked of a fake ai-profiles
 server on this computer: no test reaches a real one, or a real provider."""
 
+import contextlib
 import json
 import logging
 import os
@@ -264,23 +265,33 @@ def test_one_persons_requests_wait_for_the_answer_already_on_its_way(service, pr
 
 
 def test_a_reply_that_trickles_in_is_given_up_on(clock):
+    given_up = threading.Event()
     with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(10)
 
         def trickle():
             conn, _ = listener.accept()
-            with conn:
+            # The client may close the connection first: its abandoned request has a timeout too.
+            with conn, contextlib.suppress(ConnectionError):
                 conn.recv(9999)
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
                 for _ in range(8):  # each well inside the limit, together far past it
-                    time.sleep(0.3)
+                    if given_up.wait(0.3):
+                        return
                     conn.sendall(b" ")
 
-        threading.Thread(target=trickle, daemon=True).start()
+        server = threading.Thread(target=trickle, daemon=True)
+        server.start()
         url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         started = time.monotonic()
-        with pytest.raises(central_ai.ProfileUnreachable):
-            central_ai.Profiles(url, TOKEN, timeout=0.5, clock=clock).of(EMAIL)
-        assert time.monotonic() - started < 1.5
+        try:
+            with pytest.raises(central_ai.ProfileUnreachable):
+                central_ai.Profiles(url, TOKEN, timeout=0.5, clock=clock).of(EMAIL)
+            assert time.monotonic() - started < 1.5
+        finally:
+            given_up.set()
+            server.join(15)
+        assert not server.is_alive()
 
 
 # --- an account whose AI is in its profile ---
@@ -712,7 +723,7 @@ def test_a_malformed_plans_entry_is_left_out(service, profiles, entry):
     assert profiles.of(EMAIL) == central_ai.Profile({"openai": PROFILE_OPENAI}, None)
 
 
-def test_the_owners_plans_are_their_own_ai_but_never_build_packets(service, ada):
+def test_the_owners_plans_are_their_own_ai(service, ada):
     service.answer(PLANS, preferred="plans")
     assert ada.saved() and ada.providers() == ["plans"]
     assert ada.own_env() == {"AI_PLANS_KEY": PLANS_KEY}
@@ -734,8 +745,9 @@ def ai_plans(monkeypatch):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             server.asked.append((self.path, self.headers, json.loads(body)))
-            reply = json.dumps(server.reply).encode()
-            self.send_response(server.status)
+            unknown = server.asked[-1][2]["model"] in server.unknown_models
+            reply = json.dumps({"error": {}} if unknown else server.reply).encode()
+            self.send_response(404 if unknown else server.status)
             for name, value in server.headers.items():
                 self.send_header(name, value)
             self.send_header("Content-Type", "application/json")
@@ -748,6 +760,7 @@ def ai_plans(monkeypatch):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.asked, server.status, server.headers = [], 200, {}
+    server.unknown_models = set()
     server.reply = {
         "choices": [{"message": {"role": "assistant", "content": ANSWER}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 12, "completion_tokens": 5},
@@ -763,7 +776,7 @@ def ai_plans(monkeypatch):
 def test_a_tool_free_task_runs_on_ai_plans_with_the_token(service, ada, ai_plans):
     service.answer(PLANS)
     backend = llm.user_backend(ada.path.parent, credential=ada)
-    assert [b.id for b in backend.backends] == ["plans"]
+    assert [b.id for b in backend.backends] == ["plans", "plans-web"]
     assert backend.run("Which of these titles fit?", task="classify") == ANSWER
     ((path, headers, body),) = ai_plans.asked
     assert path == "/v1/chat/completions"
@@ -811,18 +824,51 @@ def test_on_model_backends_ai_plans_is_an_openai_backend_bound_to_the_person(
     assert sent["user"]["keys"] == {"AI_PLANS_KEY": PLANS_KEY, "OPENAI_API_KEY": PROFILE_OPENAI}
 
 
-def test_tasks_that_search_the_web_never_go_to_ai_plans(service, ada, ai_plans):
+RECALLED = {"suggest_companies", "draft_commute", "find_board"}
+
+
+def test_web_tasks_go_to_the_plans_that_search(service, ada, ai_plans):
     service.answer(PLANS)
     backend = llm.user_backend(ada.path.parent, credential=ada)
     for name, task in backend.tasks.items():
+        wanted = ["plans"]
         if task.web:
-            assert backend.ranked(name) == []
-            with pytest.raises(llm.LLMError, match="no AI model"):
-                backend.run("Find companies like these", task=name)
-        else:
-            assert [b.id for b in backend.ranked(name)] == ["plans"]
-    assert backend.ranked("classify", web=True) == []  # asked to search on a plain task
-    assert ai_plans.asked == []
+            wanted = ["plans-web", "plans"] if name in RECALLED else ["plans-web"]
+        assert [b.id for b in backend.ranked(name)] == wanted
+    assert backend.run("Scan this site", task="scan_site") == ANSWER
+    ((_, headers, body),) = ai_plans.asked
+    assert body["model"] == "plans-web" and headers["Authorization"] == f"Bearer {PLANS_KEY}"
+    assert body["messages"][0]["content"] == "Scan this site"
+    assert "plugins" not in body  # OpenRouter's, not ai-plans'
+
+
+def test_on_model_backends_the_plans_search_without_openrouters_plugin(
+    service, ada, fake_bridge, monkeypatch
+):
+    fake_bridge.handlers["run"] = lambda **kw: {"text": ANSWER}
+    service.answer(PLANS)
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "openai", ai_adapters.run_openai)
+    llm.user_backend(ada.path.parent, credential=ada).run("Scan this site", task="scan_site")
+    (sent,) = fake_bridge.sent("run")
+    (plans,) = sent["connections"]["backends"]
+    assert plans["model"] == "plans-web" and "extraBody" not in plans
+
+
+def test_plans_that_cant_search_still_suggest_companies_of_every_kind(service, ada, ai_plans):
+    ai_plans.unknown_models = {"plans-web"}  # an ai-plans from before it had web search
+    service.answer(PLANS)
+    ai_plans.reply["choices"][0]["message"]["content"] = (
+        '[{"name": "Globex", "why": "hires analysts", "careers": "https://globex.com/careers"}]'
+    )
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    kinds = [("large", "Large companies", 5), ("startup", "Startups", 5)]
+    found = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=kinds)
+    assert [c["name"] for c in found] == ["Globex"]
+    recalled = [body for _, _, body in ai_plans.asked if body["model"] == "plans"]
+    assert len(recalled) == 2
+    for body in recalled:
+        assert body["messages"][0]["content"].startswith(router.NO_WEB_NOTE)
+        assert not {"tools", "plugins", "web_search_options"} & set(body)
 
 
 def test_the_profiles_preferred_provider_comes_first(service, ada):
@@ -834,7 +880,8 @@ def test_the_profiles_preferred_provider_comes_first(service, ada):
     first = llm.user_backend(ada.path.parent, credential=ada).ranked("classify")[0]
     assert first.id == "plans"
     web = llm.user_backend(ada.path.parent, credential=ada).ranked("suggest_companies")
-    assert web and all(b.id != "plans" for b in web)  # preferred or not
+    # preferred or not, the plans can't search: they come after every model that can
+    assert len(web) > 1 and [b.id for b in web].index("plans") == len(web) - 1
 
 
 def test_nothing_uses_ai_plans_without_the_persons_token(service, ada, monkeypatch):
@@ -876,7 +923,8 @@ def test_the_page_calls_the_plans_your_plans_and_never_shows_the_token(service, 
     assert status == 200 and PLANS_KEY not in json.dumps(view)
     (plans,) = [p for p in view["providers"] if p["connected"]]
     assert (plans["id"], plans["label"], plans["methods"]) == ("plans", "Your plans", [])
-    assert not plans["packets"] and not plans["web"]
+    assert not plans["packets"] and plans["web"]
+    assert "This server can't build packets with it: its scripts run only in" in plans["note"]
     assert view["active_provider"] == "plans" and view["ai"] and not view["agent"]
 
 
@@ -886,7 +934,7 @@ def test_the_plans_dont_show_for_someone_whose_profile_has_none(service, site):
     assert "plans" not in [p["id"] for p in view["providers"]]
 
 
-def test_apply_says_the_plans_cant_build_packets(service, site):
+def test_apply_says_so_where_the_plans_agent_cant_run(service, site):
     ws = site.app.workspace_for(ADA)
     set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
     with ws.open_db(create=True) as db:
@@ -895,3 +943,45 @@ def test_apply_says_the_plans_cant_build_packets(service, site):
     service.answer(PLANS)
     status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
     assert status == 403 and "in your AI profile in the portal" in data["error"]
+
+
+def test_the_plans_build_packets_where_their_agent_can_run(service, ada, plans_here):
+    service.answer(PLANS)
+    assert ada.agent_provider() == "plans" and ada.can_run_agent()
+    env = ada.environ()
+    assert env[llm.OWN_AGENT_VAR] == "plans"
+    agent.check_own_key(agent.AgentSpec("plans"), env)
+    with pytest.raises(llm.LLMError, match="with Your plans, not claude"):
+        agent.check_own_key(agent.AgentSpec("claude"), env)
+    # the browser agent is Claude Code, which the plans can't sign in
+    assert ada.agent_provider(accounts.BROWSER_AGENTS) is None
+
+
+def test_plans_come_before_a_billed_key_unless_the_person_prefers_it(service, ada, plans_here):
+    service.answer(PLANS, ANTHROPIC)
+    assert ada.agent_provider() == "plans"
+    # reading a form in a browser still runs on the key
+    assert ada.environ(accounts.BROWSER_AGENTS)[llm.OWN_AGENT_VAR] == "anthropic"
+
+
+def test_a_preferred_key_builds_packets_though_there_are_plans(service, ada, plans_here):
+    service.answer(PLANS, ANTHROPIC, preferred="anthropic")
+    assert ada.agent_provider() == "anthropic"
+
+
+def test_where_the_plans_agent_cant_run_a_key_builds_packets_as_before(service, ada):
+    service.answer(PLANS, ANTHROPIC, preferred="plans")
+    assert ada.agent_provider() == "anthropic"
+
+
+def test_apply_starts_on_the_plans_alone(service, site, plans_here):
+    ws = site.app.workspace_for(ADA)
+    set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+    with ws.open_db(create=True) as db:
+        job = insert(db, title="Engineer")
+    ws.ai = False
+    service.answer(PLANS)
+    view = ask(site, "GET", "/api/ai-key")[1]
+    assert view["agent"] and next(p for p in view["providers"] if p["id"] == "plans")["packets"]
+    assert ask(site, "POST", "/api/apply", {"ids": [job]})[0] == 202
+    assert ws.may_run_agent() and not ws.may_read_in_browser()

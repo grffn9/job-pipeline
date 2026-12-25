@@ -16,7 +16,7 @@ from job_pipeline.db import ENTERED_MANUAL, ENTERED_SCAN, JobDB
 from job_pipeline.http import FetchError
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
-from job_pipeline.sources import Link, Source, parse_link, workable
+from job_pipeline.sources import Link, Source, amazon, parse_link, workable
 
 UUID = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
 POSTING = " ".join(["Build and ship production machine learning systems."] * 8)
@@ -97,6 +97,25 @@ STUB_PAGE = "<p>Enable JavaScript to view this job.</p>"
 )
 def test_a_board_link_names_its_board_and_job(url, source, params, job_id):
     assert parse_link(url) == Link(source, params, job_id)
+
+
+WORKDAY = "https://acme.wd5.myworkdayjobs.com"
+
+
+@pytest.mark.parametrize("site", ["Careers", "en-US/Careers"])
+@pytest.mark.parametrize("posting_path", ["job/Boston/ML-Engineer_R1", "details/ML-Engineer_R1"])
+@pytest.mark.parametrize("tail", ["", "/", "/apply", "/apply/", "/apply/applyManually?source=x"])
+def test_a_workday_apply_page_names_its_posting(site, posting_path, tail):
+    assert parse_link(f"{WORKDAY}/{site}/{posting_path}{tail}") == Link(
+        "workday",
+        {"host": "acme.wd5.myworkdayjobs.com", "tenant": "acme", "site": "Careers"},
+        f"wd:acme:/{posting_path}",
+    )
+
+
+def test_a_workday_place_named_apply_is_kept():
+    link = parse_link(f"{WORKDAY}/Careers/job/Apply/ML-Engineer_R1/apply")
+    assert link.job_id == "wd:acme:/job/Apply/ML-Engineer_R1"
 
 
 @pytest.mark.parametrize(
@@ -418,6 +437,46 @@ def test_a_company_site_link_needs_one_job_id_and_a_greenhouse_entry(url, entry)
     assert parse_link(url, entry) is None
 
 
+ASHBY_SITE = f"https://www.acme.example/careers/roles?ashby_jid={UUID}"
+ASHBY_ENTRY = {"source": "ashby", "org": "Acme%20AI"}
+JOB_LINK = "https://www.acme.example/careers/roles?ashby_jid={id}"
+
+
+@pytest.mark.parametrize("url", [ASHBY_SITE, ASHBY_SITE.replace(UUID, UUID.upper())])
+def test_a_company_site_link_uses_the_ashby_org_in_sources(url):
+    assert parse_link(url, ASHBY_ENTRY) == Link(
+        "ashby", {"org": "Acme%20AI"}, f"ashby:Acme%20AI:{UUID}"
+    )
+
+
+def test_a_hand_added_ashby_site_link_opens_the_form_the_companys_site_embeds():
+    """With job_link the board's hosted pages are off, so the plain form page is a 404."""
+    row = {"entered": ENTERED_MANUAL, "url": ASHBY_SITE, "company": "Acme"}
+    page = f"https://jobs.ashbyhq.com/acme/{UUID}/application"
+    entry = {"source": "ashby", "org": "acme"}
+    assert posting.apply_url(row, entry) == page
+    assert posting.apply_url(row, entry | {"job_link": JOB_LINK}) == f"{page}?embed=js"
+
+
+@pytest.mark.parametrize(
+    ("url", "entry"),
+    [
+        (ASHBY_SITE, None),
+        (ASHBY_SITE, ACME_ENTRY),
+        (ASHBY_SITE, {"source": "ashby"}),
+        (ASHBY_SITE, {"source": "ashby", "org": ""}),
+        (ASHBY_SITE, {"source": "ashby", "org": "../other"}),
+        (ASHBY_SITE, {"source": "ashby", "org": "acme%2Fother"}),
+        ("https://www.acme.example/careers/roles", ASHBY_ENTRY),
+        ("https://www.acme.example/careers/roles?ashby_jid=123", ASHBY_ENTRY),
+        (f"{ASHBY_SITE}x", ASHBY_ENTRY),
+        (f"{ASHBY_SITE}&ashby_jid={UUID}", ASHBY_ENTRY),
+    ],
+)
+def test_a_company_site_link_needs_one_posting_id_and_an_ashby_org(url, entry):
+    assert parse_link(url, entry) is None
+
+
 def test_a_boards_own_link_wins_over_the_board_in_sources():
     found = parse_link(GREENHOUSE, {"source": "greenhouse", "board": "someone-else"})
     assert found.params == {"board": "acme"}
@@ -428,7 +487,7 @@ def test_a_company_site_job_reaches_apply_with_its_form_read(adding, monkeypatch
         "Acme:\n  source: greenhouse\n  board: acme\n", encoding="utf-8"
     )
     adding.web.replies = {COMPANY_SITE: f"<p>{POSTING}</p>", **BOARDS[GREENHOUSE]}
-    monkeypatch.setattr(apply, "Runner", lambda private=(): FakeRunner())
+    monkeypatch.setattr(apply, "Runner", lambda private=(), spend=None: FakeRunner())
 
     code = cli.main(
         ["add", COMPANY_SITE, "--company", "Acme", "--title", "ML Engineer", "--apply",
@@ -466,25 +525,25 @@ class Drafts:
 
 
 UUID_2 = "0b6f3f5e-58a1-4c39-a2c4-9d2c7a1e5f00"
-LISTED = f"https://jobs.listed.test/acme/{UUID}"
-LISTED_2 = f"https://jobs.listed.test/acme/{UUID_2}"
-LISTED_JOBS = "https://api.listed.test/acme/jobs"
+LISTED = f"https://jobs.listed.example/acme/{UUID}"
+LISTED_2 = f"https://jobs.listed.example/acme/{UUID_2}"
+LISTED_JOBS = "https://api.listed.example/acme/jobs"
 
 
 @pytest.fixture
 def listed_board(monkeypatch):
     """A board read only through its whole listing (no describe() or read_one()), as Listings
-    is for: every real board with links now reads one posting at a time."""
+    is for (Amazon, of the real ones)."""
 
     def fetch(params, queries):
         return [
             Job("", j["title"], j["url"], location=j["location"], description=POSTING,
                 source="listed", job_id=f"listed:{params['org']}:{j['id']}")
-            for j in http.get_json(f"https://api.listed.test/{params['org']}/jobs")
+            for j in http.get_json(f"https://api.listed.example/{params['org']}/jobs")
         ]  # fmt: skip
 
     def link(host, path, query):
-        if host != "jobs.listed.test" or len(path) != 2:
+        if host != "jobs.listed.example" or len(path) != 2:
             return None
         return {"org": path[0]}, f"listed:{path[0]}:{path[1]}"
 
@@ -519,6 +578,34 @@ def test_a_batch_downloads_each_board_once(adding, monkeypatch, listed_board):
     with JobDB(adding.db, create=False) as db:
         saved = {(r["title"], r["locations"][0]) for r in db.list()}
     assert saved == {("ML Engineer", "Boston, MA"), ("AI Engineer", "Remote")}
+
+
+def test_amazon_is_the_board_read_through_its_listing():
+    """The board Listings' docstring names; one that joins or leaves it changes that too."""
+    boards = sources.registry().values()
+    assert [s.name for s in boards if not (s.read_one or s.describe)] == ["amazon"]
+
+
+def test_a_batch_of_amazon_links_searches_once(adding, monkeypatch):
+    searches = []
+
+    def search(url, params=None):
+        searches.append(url)
+        jobs = [(1234567, "ML Engineer"), (7654321, "AI Engineer")]
+        return {
+            "jobs": [
+                {"id_icims": n, "title": t, "job_path": f"/en/jobs/{n}/x", "location": "US, NY",
+                 "description": POSTING}
+                for n, t in jobs
+            ]
+        }  # fmt: skip
+
+    monkeypatch.setattr(amazon, "get_json", search)
+    links = [f"https://www.amazon.jobs/en/jobs/{n}/x" for n in (1234567, 7654321)]
+    assert add_batch(adding, monkeypatch, links, {"company": "Amazon"}) == 0
+    assert searches == ["https://www.amazon.jobs/en/search.json"]
+    with JobDB(adding.db, create=False) as db:
+        assert {r["title"] for r in db.list()} == {"ML Engineer", "AI Engineer"}
 
 
 def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch, listed_board):

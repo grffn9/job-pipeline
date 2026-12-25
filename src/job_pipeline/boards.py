@@ -10,7 +10,6 @@ companies.md under the survey's heading. Each step's outcome is the company's ro
 
 from __future__ import annotations
 
-import ipaddress
 import os
 import re
 import tempfile
@@ -23,7 +22,9 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import location, match, onboarding, posting
+from .addresses import is_public_host, is_public_url
 from .companies import add_item, is_job_board, load_sources, parse_checklist
+from .file_lock import locked
 from .file_retry import retrying
 from .llm import LLMError, one_line
 from .models import Job
@@ -35,8 +36,6 @@ VALUE_RE = re.compile(r"[A-Za-z0-9%][A-Za-z0-9._%-]*")  # a slug, tenant or site
 VALUE_LIMIT = 200  # characters in one setting
 NOTE_LIMIT = 300  # characters of the agent's note kept in the comment and on the row
 HINT_LIMIT = 600  # characters of an llm source's hint
-HOST_RE = re.compile(r"(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
-PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".test")
 
 Propose = Callable[[str, str], object]  # (company, careers link) -> the agent's answer
 
@@ -46,12 +45,6 @@ _SAVING = threading.Lock()
 
 class BoardError(ValueError):
     """The agent's answer can't be used as a sources.yaml entry."""
-
-
-def is_public_url(url: str, path_ok: bool = True) -> bool:
-    """True when url is a public http(s) URL without credentials, non-standard ports, or
-    private/local addresses."""
-    return _public_url(url, path_ok=path_ok)
 
 
 def from_url(
@@ -64,7 +57,7 @@ def from_url(
     sources.yaml entry dict. Returns None for aggregator URLs or unusable URLs (and for
     non-ATS URLs when allow_llm is False)."""
     text = str(url or "").strip()
-    if not text or not _public_url(text, path_ok=True) or is_job_board(text):
+    if not text or not is_public_url(text, path_ok=True) or is_job_board(text):
         return None
     reg = registry() if boards is None else boards
     if link := parse_link(text):
@@ -260,7 +253,7 @@ def resolve_url(
     text = posting.unwrap_redirect(raw)
 
     def resolve_direct(candidate: str, kind_override: str | None = None) -> Resolution | None:
-        if not candidate or not _public_url(candidate, path_ok=True) or is_job_board(candidate):
+        if not candidate or not is_public_url(candidate, path_ok=True) or is_job_board(candidate):
             return None
         if _host_in(_host_of(candidate), blocked_hosts):
             return None
@@ -338,8 +331,8 @@ def resolve_url(
                     matched=matched,
                 )
 
-    page_url = raw if _public_url(raw, path_ok=True) else text
-    if fetch_page is not None and _public_url(page_url, path_ok=True):
+    page_url = raw if is_public_url(raw, path_ok=True) else text
+    if fetch_page is not None and is_public_url(page_url, path_ok=True):
         try:
             html = fetch_page(page_url)
         except Exception:  # noqa: BLE001 - network failure leaves hit unresolved
@@ -361,39 +354,12 @@ def _note(value: object, limit: int = NOTE_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def _public_host(host: str) -> bool:
-    """True for a public DNS name: never an IP address, localhost or an internal name."""
-    host = host.lower().rstrip(".")
-    try:
-        ipaddress.ip_address(host.strip("[]"))
-        return False
-    except ValueError:
-        pass
-    return bool(HOST_RE.fullmatch(host)) and not host.endswith(PRIVATE_SUFFIXES)
-
-
-def _public_url(url: str, path_ok: bool) -> bool:
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        port = parts.port
-    except ValueError:
-        return False
-    if parts.scheme != "https" and not (path_ok and parts.scheme == "http"):
-        return False
-    if parts.username or parts.password or port not in (None, 443, 80):
-        return False
-    if not path_ok and (parts.path not in ("", "/") or parts.query or parts.fragment):
-        return False
-    return _public_host(host)
-
-
 def _setting(key: str, value: object) -> str:
     text = str(value).strip() if isinstance(value, (str, int)) else ""
     if key == "host":
-        ok = _public_host(text)
+        ok = is_public_host(text)
     elif key == "base":
-        ok = _public_url(text, path_ok=False)
+        ok = is_public_url(text, path_ok=False)
         text = text.rstrip("/")
     else:
         ok = bool(VALUE_RE.fullmatch(text)) and ".." not in text
@@ -413,7 +379,7 @@ def check(answer: object, boards: Mapping[str, Source]) -> tuple[dict | None, st
         return None, note
     if source == "llm":
         url = str(answer.get("careers_url") or "").strip()
-        if not url or len(url) > VALUE_LIMIT or not _public_url(url, path_ok=True):
+        if not url or len(url) > VALUE_LIMIT or not is_public_url(url, path_ok=True):
             raise BoardError("a careers site read by AI needs a public careers_url")
         if is_job_board(url):
             raise BoardError(f"{url} is a job board, not the company's own site")
@@ -549,8 +515,10 @@ class Finder:
     def _save(self, name: str, entry: dict, note: str) -> None:
         """Add the company to companies.md, then its board to sources.yaml. sources.yaml goes
         last because a find that sees the board there saves nothing: a save Windows refuses
-        partway leaves the board unsaved, so the next find saves both again."""
-        with _SAVING:
+        partway leaves the board unsaved, so the next find saves both again. Both files' locks
+        are held from the read to the write, so another process's start-up merge
+        (cli._merge_data_file) can't replace either with what it read before."""
+        with _SAVING, locked(self.sources, self.companies):
             text = _read(self.sources)
             parsed = (yaml.safe_load(text) or {}) if text else {}
             if not isinstance(parsed, dict):

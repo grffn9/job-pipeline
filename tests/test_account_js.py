@@ -110,6 +110,32 @@ def test_connect_validate_make_active_and_remove_from_the_account_page():
     assert key not in json.dumps(views)
 
 
+def test_each_provider_is_capped_on_its_own_card():
+    def capped(usd, own):
+        view = ai_view("anthropic", "openai", active="anthropic")
+        view["providers"][0]["cap"] = {"monthly_usd": None, "own": False, "default": 20}
+        view["providers"][1]["cap"] = {"monthly_usd": usd, "own": own, "default": None}
+        return view
+
+    body = {"provider": "openai"}
+    views = run_account(
+        capped(None, False),
+        [
+            post("/cap", body | {"monthly_usd": 5}, capped(5, True)),
+            post("/cap", body | {"monthly_usd": None}, capped(None, True)),
+        ],
+        [body | {"button": "Save cap", "cap": cap} for cap in ("5", None, "")],
+    )
+    initial, five, none, refused = views
+    said = [" ".join(v["providers"]["openai"]) for v in views]
+    assert any("$20 spent, this server's default" in t for t in initial["providers"]["anthropic"])
+    assert "No cap is set on your OpenAI key" in said[0] and "at $5 spent" in said[1]
+    assert "No cap: " in said[2]
+    assert five["text"][2] == "Capped OpenAI at $5 a month"
+    assert none["text"][2] == "Removed the cap on OpenAI"
+    assert "Type a monthly amount in US dollars for OpenAI" in refused["text"][1]
+
+
 def test_without_a_way_to_save_the_choice_no_provider_can_be_made_active():
     view = ai_view("anthropic", "openai", active="anthropic", can_save=False)
     (shown,) = run_account(view, [], [])

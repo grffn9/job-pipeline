@@ -33,6 +33,11 @@ TUNNEL_TOKEN=<the tunnel token>
 
 Put every allowed email in both the Access policy and `ALLOWED_EMAILS`.
 
+The app fetches Access's signing keys again once they are an hour old. While that fetch fails, it
+tries once a minute and keeps using the keys it has for at most one more hour, then refuses every
+request until a fetch works. So a key Cloudflare withdraws during such an outage may be accepted
+for up to that extra hour; restart the app to drop the keys it holds at once.
+
 The AI steps (company suggestions, job titles, commute tiers, scans) use API keys. Put at least
 one of `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` in `.env`; those two can search the web, which
 company suggestions and commute tiers need (`GEMINI_API_KEY`'s free tier can't). With `OPENROUTER_API_KEY` as well, TypeSafe Jev
@@ -65,9 +70,45 @@ whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubun
 `JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
 Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
 the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside the sandbox,
-after each document is saved; the agent's shell has no LibreOffice. Either way the agent gets
+after each document is saved; the agent's shell has no LibreOffice. The image also has OpenAI's
+Codex CLI (pinned by `CODEX_CLI_VERSION` in the Dockerfile), which builds packets for accounts on
+an OpenAI key alone, in the same kind of sandbox under the same seccomp profile; with the sandbox
+off it builds none. Google's Gemini CLI (`GEMINI_CLI_VERSION`) does the same for accounts on a
+Gemini key alone, its scripts in bubblewrap. Either way the agent gets
 only an allowlisted environment: no API keys, GitHub tokens or cloud
 credentials.
+
+The review's **Read it in a browser** (for a form its board can't serve: Workday, Oracle,
+SmartRecruiters, Eightfold) runs `job-pipeline read-form <id> --headless` in the container: the
+same locked-down browser agent, Claude Code with only Playwright MCP's browser tools, reading the
+form in a headless Chromium. Compose turns it on (`JOB_PIPELINE_BROWSER_AGENT=on`), and the
+server's start log says so: `Browser form reads: on`. Set `JOB_PIPELINE_BROWSER_AGENT=off` in
+`.env` to stop the review offering it. Each read runs on the account's own browser profile,
+`/data/profiles/<account>/browser-profile/`, never a shared one, so one account's cookies or
+sign-ins never reach another's reads. That browser opens public sites only: never the server
+itself, the compose network or the host's network (see "Agent lockdown" in [APPLY.md](APPLY.md)).
+
+The image installs `@playwright/mcp` at the version `agent_fill.PLAYWRIGHT_MCP_VERSION` names
+(the Dockerfile's `PLAYWRIGHT_MCP_VERSION`, which `tests/test_deploy.py` keeps equal to it), and
+the agent runs that `playwright-mcp` command: nothing is fetched at run time. It is pinned in the
+Dockerfile, like Claude Code, rather than in `package.json`: adding it to the lock file needs
+`npm install`, and would download Playwright for every local `npm ci` that doesn't use it. Outside
+the image, where `playwright-mcp` isn't on PATH, the agent runs `npx --yes
+@playwright/mcp@<that version>`, the same release. The build also installs the Chromium that
+release drives (Chrome for Testing, in `appuser`'s `~/.cache/ms-playwright`) and the system
+libraries it needs, and starts it once, so an image that can't run it fails to build. The
+browser adds a few hundred MB to the image.
+
+Chromium's own sandbox stays on (`JOB_PIPELINE_BROWSER_SANDBOX=on`, the compose default, which
+passes Playwright MCP `--sandbox`; on Linux it would otherwise start Chromium with
+`--no-sandbox`). It isolates the renderer that runs a career site's own scripts, and builds on the
+same user namespaces bubblewrap uses, which `deploy/seccomp.json` already lets through, so no
+other syscall or capability is added. A host that refuses unprivileged user namespaces fails
+bubblewrap's check and Chromium's start alike ("No usable sandbox"); fix the host, or set
+`JOB_PIPELINE_BROWSER_SANDBOX=off` in `.env` to run Chromium without it. Bubblewrap itself never
+wraps the browser: the agent has no shell (`--tools ""`), and Playwright MCP runs beside Claude
+Code, not inside its sandbox. Filling or submitting forms stays a local command (`apply
+--agent-fill`); the server only reads.
 
 Compose passes these to the app; nothing else in `.env` reaches it unless
 `docker-compose.yml` names it.
@@ -160,8 +201,8 @@ lists each account's runs and packets and the runs that failed.
 
 To let them connect it, put a secret in `.env` as `JOB_PIPELINE_SECRET_KEY` (print one with
 `docker compose run --rm app job-pipeline secret-key`) and restart `app`. Each account can then
-connect Anthropic, OpenAI or Gemini with an API key, or OpenRouter by signing in, in its Profile
-tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
+connect Anthropic, OpenAI, Gemini, DeepSeek, Groq, xAI or Mistral with an API key, or OpenRouter
+by signing in, in its Profile tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
 keys. OpenRouter's sign-in comes back to `https://$APP_HOSTNAME/?ai_connect=openrouter`, through
 Access like every other page load, so it needs no Access exemption. The keys are stored
 encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,
@@ -215,10 +256,27 @@ Antigravity plans through their CLIs, the portal gives your profile alone one mo
 then ChatGPT, then Antigravity). Set `AI_PLANS_URL` only if it isn't at the default,
 `http://ai-plans:8092/v1`.
 
-It takes only the tasks that need no web search and no tools: classifying, enriching and rating
-jobs, reading a pasted posting and drafting titles. Company suggestions, site scans and other web
-tasks, and the Apply agent, still need a provider that can do them. It is never the server's own
-AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
+Every AI step runs on them, building packets included. Tasks that need the web (company suggestions,
+commute tiers, finding job boards, site scans and company culture) ask for the model `plans-web`,
+which lets the plans search the web and read public pages, with no other tools. Against an
+`ai-plans` without that model, or when it fails, `plans` still answers the first three from what
+the models know, which can be out of date: check the lists; a proposed board is saved only once it
+answers with postings.
+
+Packets ask for the model `plans-turns`, which is Claude, then ChatGPT, with no tools at all:
+`ai-plans` never gets a packet, and the files and scripts are handled here ([how](APPLY.md)). That
+needs three things:
+
+- An `ai-plans` that has `plans-turns`. Against an older one a build stops and says to update it;
+  the other AI steps go on working.
+- This server's agent sandbox, as Apply's Claude agent does: `JOB_PIPELINE_AGENT_SANDBOX` on and
+  the `deploy/seccomp.json` profile. Without it the "Your plans" card says why packets can't be
+  built, and the next connected provider builds them.
+- Claude or ChatGPT signed in. Antigravity doesn't build packets.
+
+**Read it in a browser** still needs Claude, Anthropic or OpenRouter.
+
+The plans are never the server's own AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
 stays in memory and out of every CLI the app starts.
 
 Profiles work only with Cloudflare Access sign-in, which verifies each email. With
@@ -294,7 +352,8 @@ with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-i
    public hostname, not the container's address, and create your account. Until you do, every
    restart prints a new link and the old one stops working.
 4. Invite each person from **Account → People → Make an invite code** and send them the link
-   yourself; the server sends no email. **Reset password** makes a code for someone who forgot
+   yourself, or set a mail server and have the page email it (`SMTP_HOST` and the settings beside
+   it in `.env.example`; see [Email](WEB.md#email)). **Reset password** makes a code for someone who forgot
    theirs; if you forget your own, `docker compose exec app job-pipeline users reset
    you@example.com` prints one.
 
@@ -306,8 +365,8 @@ address (20 tries in 15 minutes, kept in the server's memory, so a restart forge
 most two password hashes run at once. With `APP_HOSTNAME` set the client's address is the
 `CF-Connecting-IP` header Cloudflare adds; without it, the connection's own address, so a
 made-up header changes nothing. In this mode the
-sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up and
-reset actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
+sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up,
+reset and forgotten-password actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
 route needs one, and a request with none gets 401 (a page is sent to `/signin`). To go back to
 Access, set `AUTH_PROVIDER=cloudflare`, restore the Access policy and restart: the accounts' files
 are untouched either way.

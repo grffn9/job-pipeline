@@ -50,7 +50,7 @@ async function main() {
   );
   const token = "page-token";
   elements.set('meta[name="job-pipeline-token"]', { content: token });
-  const location = { pathname: "/account", search };
+  const location = { pathname: "/account", search, hash: "" };
   const errors = [];
   const fetch = async (path, options = {}) => {
     const { method = "GET", body, headers } = options;
@@ -90,12 +90,19 @@ async function main() {
     throw new Error(elements.get("#account-error").textContent);
   }
   const views = [view()];
-  for (const { provider, button, key } of actions) {
+  for (const { provider, button, key, cap } of actions) {
     const card = providers.children.find((node) => node.attrs["data-provider"] === provider);
     const nodes = [...card.walk()];
     const control = nodes.find((node) => node.tag === "button" && node.textContent === button);
     if (!control) throw new Error(`Missing ${button} for ${provider}`);
-    if (key) {
+    if (cap !== undefined) { // the cap form: an amount, or null for No cap
+      const form = nodes.find((node) => node.tag === "form" && node.attrs.className.includes("ai-cap-form"));
+      const [amount, none] = [...form.walk()].filter((node) => node.tag === "input");
+      if (cap === null) none.attrs.checked = none.checked = true;
+      else amount.value = cap;
+      form.listeners.submit({ preventDefault() {} });
+      await settle();
+    } else if (key) {
       const input = nodes.find((node) => node.tag === "input");
       input.value = key;
       nodes.find((node) => node.tag === "form").listeners.submit({ preventDefault() {} });

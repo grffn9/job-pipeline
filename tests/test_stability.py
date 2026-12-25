@@ -80,3 +80,38 @@ def test_labels_name_each_signal():
 def test_read_takes_a_stored_value_as_its_sign_or_no_signal(stored, read):
     assert stability.read(stored) == read
     assert stability.label(stored) == {1: "Stable", -1: "Temporary", 0: ""}[read]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Supports a 5-year contract with the Navy.",
+        "Supporting a new 5 year contract with the Navy.",
+        "We have no contract positions.",
+        "No contract or temporary roles.",
+        "This is not a contract-to-hire role.",
+        "This is not a 6-month contract.",
+        "No corp-to-corp.",
+    ],
+)
+def test_negated_contract_wording_and_a_customers_contract_are_no_signal(text):
+    assert stability.score("AI Engineer", text, "Acme") == stability.NO_SIGNAL
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "6-month contract role",
+        "temp-to-hire",
+        "A 12-month contract with possible extension.",
+        "Supports a 6-month contract role on the data team.",
+        "Supporting our team on a 6-month contract.",
+        "Not only a contract role but a chance to learn.",
+        "No remote work; contract role.",
+        "No visa sponsorship, 6-month contract.",
+        "Sponsorship: No\nContract position",
+        "No contract positions at other sites. This is a temporary position.",
+    ],
+)
+def test_a_temporary_role_counts_whatever_else_is_negated(text):
+    assert stability.score("AI Engineer", text, "Acme") == stability.TEMPORARY

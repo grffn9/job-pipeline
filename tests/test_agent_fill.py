@@ -2,6 +2,8 @@
 
 import dataclasses
 import json
+from datetime import timedelta
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -29,22 +31,54 @@ def on_path(monkeypatch):
     monkeypatch.setattr(agent.shutil, "which", lambda name: f"/bin/{name}")
 
 
+@pytest.fixture
+def documents(monkeypatch, tmp_path):
+    """RESUME and LETTER as files, in tmp_path as the working folder."""
+    monkeypatch.chdir(tmp_path)
+    RESUME.parent.mkdir()
+    for doc in (RESUME, LETTER):
+        doc.write_bytes(b"docx")
+
+
 # ---------------------------------------------------------------- mcp_config
 
 
+NO_INSTALL = {"npx": "/bin/npx"}.get  # PATH with npx, but no playwright-mcp installed
+
+
 def test_mcp_config_structures_playwright_mcp_server():
-    cfg = agent_fill.mcp_config()
+    cfg = agent_fill.mcp_config(environ={}, which=NO_INSTALL)
     server = cfg["mcpServers"]["playwright"]
     assert server["command"] == "npx"
     assert "--yes" in server["args"]
-    assert "@playwright/mcp" in server["args"]
+    # the pinned release, never whatever is newest when it runs
+    assert f"@playwright/mcp@{agent_fill.PLAYWRIGHT_MCP_VERSION}" in server["args"]
     # Visible browser: does not pass --headless
     assert "--headless" not in server["args"]
+    # Chromium's sandbox: Playwright MCP's own default unless the server chose
+    assert not {"--sandbox", "--no-sandbox"} & set(server["args"])
+
+
+def test_mcp_config_runs_an_installed_playwright_mcp_without_fetching_it():
+    installed = {"playwright-mcp": "/usr/local/bin/playwright-mcp", "npx": "/bin/npx"}.get
+    cfg = agent_fill.mcp_config(browser_channel="chromium", environ={}, which=installed)
+    server = cfg["mcpServers"]["playwright"]
+    assert server["command"] == "playwright-mcp"
+    assert server["args"] == ["--browser", "chromium"]  # no npx, no download
+
+
+@pytest.mark.parametrize(
+    ("value", "flag"), [("on", "--sandbox"), (" OFF ", "--no-sandbox"), ("", None), ("x", None)]
+)
+def test_mcp_config_turns_chromiums_sandbox_on_or_off_as_the_server_says(value, flag):
+    env = {agent_fill.BROWSER_SANDBOX_VAR: value}
+    args = agent_fill.mcp_config(environ=env, which=NO_INSTALL)["mcpServers"]["playwright"]["args"]
+    assert [a for a in args if a.endswith("sandbox")] == ([flag] if flag else [])
 
 
 def test_mcp_config_includes_browser_and_user_data_dir(tmp_path):
     user_data = tmp_path / "browser-profile"
-    cfg = agent_fill.mcp_config(browser_channel="chrome", user_data_dir=user_data)
+    cfg = agent_fill.mcp_config(browser_channel="chrome", user_data_dir=user_data, environ={})
     args = cfg["mcpServers"]["playwright"]["args"]
     assert "--browser" in args
     assert args[args.index("--browser") + 1] == "chrome"
@@ -52,7 +86,69 @@ def test_mcp_config_includes_browser_and_user_data_dir(tmp_path):
     assert args[args.index("--user-data-dir") + 1] == str(user_data)
 
 
+@pytest.mark.parametrize("run", ["read", "fill"])
+def test_a_browser_the_agent_starts_goes_through_the_public_only_proxy(
+    on_path, documents, monkeypatch, tmp_path, run
+):
+    """While the agent runs, the proxy its browser was given refuses this computer."""
+    seen = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        mcp = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text("utf-8"))
+        args = mcp["mcpServers"]["playwright"]["args"]
+        config = json.loads(Path(args[args.index("--config") + 1]).read_text("utf-8"))
+        launch = config["browser"]["launchOptions"]
+        conn = HTTPConnection(launch["proxy"]["server"].removeprefix("http://"), timeout=10)
+        conn.request("GET", "http://127.0.0.1/")
+        status = conn.getresponse().status
+        conn.close()
+        seen.append((launch["proxy"]["bypass"], launch["args"], status))
+        return agent.RunResult(0, False, "[]", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    if run == "read":
+        agent_fill.read_form(url, spec, tmp_path / "logs")
+    else:
+        agent_fill.run_agent_fill(url, ADA, RESUME, None, "", spec, Path("logs"))
+    switch = "--webrtc-ip-handling-policy=disable_non_proxied_udp"
+    assert seen == [("<-loopback>", [switch], 403)]
+
+
+def test_a_page_at_an_address_that_is_not_public_is_a_blocker_of_its_own(tmp_path):
+    url = "https://example.com/apply"
+    line = "STOPPED: not at a public address"
+    for prompt in (
+        agent_fill.read_form_prompt(url),
+        agent_fill.fill_form_prompt(url, ADA, RESUME),
+    ):
+        assert f'"{line}"' in prompt and "ERR_TUNNEL_CONNECTION_FAILED" in prompt
+    assert agent_fill.parse_form_response(line)[2] == agent_fill.NOT_PUBLIC
+    assert "isn't at a public address" in agent_fill.NOT_PUBLIC
+
+
 # ---------------------------------------------------------------- agent_fill_argv
+
+
+def test_mcp_config_attaches_to_a_browser_that_is_already_open(tmp_path):
+    cfg = agent_fill.mcp_config(
+        browser_channel="chrome",
+        user_data_dir=tmp_path,
+        environ={"JOB_PIPELINE_BROWSER_SANDBOX": "on"},
+        which=lambda name: "/bin/playwright-mcp",
+        endpoint="ws://127.0.0.1:9/x",
+    )
+    server = cfg["mcpServers"]["playwright"]
+    assert server["args"] == ["--cdp-endpoint", "ws://127.0.0.1:9/x"]
+
+
+def test_fill_form_prompt_keeps_to_a_new_tab_in_a_shared_browser(tmp_path):
+    person = Applicant("Ada", "Lovelace", "ada@example.com")
+    url, resume = "https://jobs.example.com/apply", tmp_path / "r.docx"
+    prompt = agent_fill.fill_form_prompt(url, person, resume, shared=True)
+    assert 'call browser_tabs with action "new"' in prompt
+    assert "Never navigate, fill, select or close another tab" in prompt
+    assert "browser_tabs" not in agent_fill.fill_form_prompt(url, person, resume)
 
 
 def test_agent_fill_argv_requires_claude(on_path, tmp_path):
@@ -83,26 +179,25 @@ def test_agent_fill_argv_locks_down_claude(on_path, tmp_path):
     assert "--tools" in argv
     assert argv[argv.index("--tools") + 1] == ""
 
-    # browser_evaluate and run-code tools denied
+    # browser_evaluate and run-code tools denied. Claude Code matches an MCP server's tool only
+    # by its full name, mcp__<server>__<tool>; a bare browser_navigate allows nothing.
     assert "--disallowedTools" in argv
-    disallowed = argv[argv.index("--disallowedTools") + 1]
-    for denied in ("browser_evaluate", "Bash", "PowerShell", "REPL"):
-        assert denied in disallowed
+    disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert disallowed == [
+        "mcp__playwright__browser_evaluate",
+        "mcp__playwright__browser_run_code_unsafe",
+        "Bash",
+        "PowerShell",
+        "REPL",
+    ]
 
-    # Safe Playwright browser tools allowed
+    # Only the safe Playwright browser tools allowed, by the names Claude Code gives them
     assert "--allowedTools" in argv
-    allowed = argv[argv.index("--allowedTools") + 1]
-    for safe in (
-        "browser_navigate",
-        "browser_snapshot",
-        "browser_click",
-        "browser_type",
-        "browser_fill",
-        "browser_select_option",
-        "browser_check",
-        "browser_file_upload",
-    ):
-        assert safe in allowed
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    (server,) = agent_fill.mcp_config()["mcpServers"]
+    assert allowed == [f"mcp__{server}__{tool}" for tool in agent_fill.SAFE_BROWSER_TOOLS]
+    assert "mcp__playwright__browser_navigate" in allowed
+    assert not set(allowed) & set(disallowed)
 
 
 def test_agent_fill_argv_passes_model(on_path, tmp_path):
@@ -110,6 +205,65 @@ def test_agent_fill_argv_passes_model(on_path, tmp_path):
     argv = agent_fill.agent_fill_argv(agent.AgentSpec("claude", "claude-3-7-sonnet"), cfg_file)
     assert "--model" in argv
     assert argv[argv.index("--model") + 1] == "claude-3-7-sonnet"
+
+
+FILL_TOOLS = [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_hover",
+    "browser_fill_form",
+    "browser_file_upload",
+    "browser_tabs",
+    "browser_wait_for",
+    "browser_press_key",
+]
+READ_TOOLS = [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_hover",
+    "browser_tabs",
+    "browser_wait_for",
+]
+
+
+def _tool_flags(monkeypatch, run):
+    """The tools run()'s agent is allowed and denied, as its command line names them."""
+    seen = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout=None, env=None):
+        seen.append(argv)
+        return agent.RunResult(0, False, "[]", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    run()
+    (argv,) = seen
+    return [argv[argv.index(f) + 1].split(",") for f in ("--allowedTools", "--disallowedTools")]
+
+
+def test_a_read_is_allowed_only_the_tools_that_read(on_path, monkeypatch, tmp_path):
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    allowed, denied = _tool_flags(monkeypatch, lambda: agent_fill.read_form(url, spec, tmp_path))
+    assert allowed == [f"mcp__playwright__{tool}" for tool in READ_TOOLS]
+    # What only a fill may use is denied too, so no other allow rule can let it back in.
+    fill_only = {f"mcp__playwright__{tool}" for tool in set(FILL_TOOLS) - set(READ_TOOLS)}
+    assert fill_only <= set(denied)
+    assert {"mcp__playwright__browser_evaluate", "Bash"} <= set(denied)
+    assert not set(allowed) & set(denied)
+
+
+def test_a_fill_is_allowed_the_tools_that_fill(on_path, documents, monkeypatch, tmp_path):
+    person = Applicant("Ada", "Lovelace", "ada@example.com")
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    allowed, denied = _tool_flags(
+        monkeypatch,
+        lambda: agent_fill.run_agent_fill(url, person, RESUME, None, "", spec, tmp_path),
+    )
+    assert allowed == [f"mcp__playwright__{tool}" for tool in FILL_TOOLS]
+    assert not set(allowed) & set(denied)
 
 
 # ---------------------------------------------------------------- prompts
@@ -121,6 +275,7 @@ def test_read_form_prompt_instructs_reading_and_stopping_on_blocker():
     assert "JSON" in prompt
     assert "sign-in" in prompt.lower() or "login" in prompt.lower()
     assert "captcha" in prompt.lower()
+    assert "never type into a field" in prompt.lower()
 
 
 def test_fill_form_prompt_includes_profile_packet_and_safety_rules():
@@ -282,9 +437,11 @@ def test_parse_form_response_ignores_blocker_words_outside_a_stopped_line(report
     assert agent_fill.parse_form_response(report)[2] is None
 
 
-def test_run_agent_fill_succeeds_when_its_report_mentions_a_login(on_path, monkeypatch, tmp_path):
+def test_run_agent_fill_succeeds_when_its_report_mentions_a_login(
+    on_path, documents, monkeypatch, tmp_path
+):
     def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
-        out = "Filled name and email, uploaded resume. Left the login email field for you."
+        out = "Filled name and email. Left the login email field.\nRESUME STATUS: attached"
         return agent.RunResult(returncode=0, timed_out=False, out=out, err="")
 
     monkeypatch.setattr(agent, "run_headless", fake_run)
@@ -347,7 +504,7 @@ def test_read_form_detects_blocker(on_path, monkeypatch, tmp_path):
     assert blocker == "a sign-in or account step"
 
 
-def test_run_agent_fill_executes_and_reports_success(on_path, monkeypatch, tmp_path):
+def test_run_agent_fill_executes_and_reports_success(on_path, documents, monkeypatch, tmp_path):
     def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
         assert "--strict-mcp-config" in argv
         assert "Ada" in prompt
@@ -355,7 +512,7 @@ def test_run_agent_fill_executes_and_reports_success(on_path, monkeypatch, tmp_p
         return agent.RunResult(
             returncode=0,
             timed_out=False,
-            out="Filled name, email, and uploaded resume. Left legal questions for applicant.",
+            out="Filled name and email. Left legal questions.\nRESUME STATUS: attached",
             err="",
         )
 
@@ -374,7 +531,56 @@ def test_run_agent_fill_executes_and_reports_success(on_path, monkeypatch, tmp_p
     assert "Filled name" in res.output
 
 
-def test_run_agent_fill_handles_blocker(on_path, monkeypatch, tmp_path):
+def test_run_agent_fill_puts_the_documents_and_nothing_else_where_the_agent_can_upload(
+    on_path, monkeypatch, tmp_path
+):
+    """Playwright MCP uploads only files under the folder the agent runs in."""
+    packet = tmp_path / "packet"
+    work, uploads = packet / ".work", packet / ".work" / "uploads"
+    uploads.mkdir(parents=True)
+    (uploads / "Old_Resume.docx").write_bytes(b"an earlier build's")
+    resume, letter = packet / "Ada_Resume.docx", packet / "Ada_Cover_Letter.docx"
+    resume.write_bytes(b"resume")
+    letter.write_bytes(b"letter")
+    runs = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        runs.append((cwd, prompt, {p.name: p.read_bytes() for p in cwd.iterdir()}))
+        return agent.RunResult(returncode=0, timed_out=False, out="Filled.", err="")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    spec = agent.AgentSpec("claude")
+    agent_fill.run_agent_fill("https://example.com/apply", ADA, resume, letter, "", spec, work)
+    [(cwd, prompt, files)] = runs
+    assert cwd == uploads
+    assert files == {resume.name: b"resume", letter.name: b"letter"}
+    for name in files:
+        assert str((uploads / name).resolve()) in prompt
+        assert str((packet / name).resolve()) not in prompt
+
+
+def test_run_agent_fill_keeps_the_shared_browser_heard_while_the_agent_runs(
+    on_path, documents, monkeypatch, tmp_path
+):
+    seen = {}
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None, idle=None):
+        seen.update(prompt=prompt, idle=idle)
+        return agent.RunResult(returncode=0, timed_out=False, out="Filled.", err="")
+
+    def listen():
+        pass
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    spec, url = agent.AgentSpec("claude"), "https://example.com/apply"
+    agent_fill.run_agent_fill(
+        url, ADA, RESUME, None, "", spec, tmp_path, endpoint="ws://127.0.0.1:9/x", idle=listen
+    )
+    assert seen["idle"] is listen
+    assert "This browser blocks submitting a form" in seen["prompt"]
+
+
+def test_run_agent_fill_handles_blocker(on_path, documents, monkeypatch, tmp_path):
     def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
         return agent.RunResult(
             returncode=0,
@@ -395,6 +601,67 @@ def test_run_agent_fill_handles_blocker(on_path, monkeypatch, tmp_path):
     )
     assert res.success is False
     assert res.stopped == "a CAPTCHA (a bot check for you to complete)"
+
+
+@pytest.mark.parametrize(
+    ("report", "resume"),
+    [
+        ("Filled all.\nRESUME STATUS: attached", "attached"),
+        ("- **RESUME STATUS:** Attached.\nLeft: gender", "attached"),
+        ("RESUME STATUS: \x1b[32mattached\x1b[0m", "attached"),
+        ("RESUME STATUS: no field", "no field"),
+        ("RESUME STATUS: not attached (the upload was refused)", "not attached"),
+        ("RESUME STATUS: attached\nRESUME STATUS: not attached", "not attached"),
+        ("RESUME STATUS: attached?? the page still says No file chosen", "unknown"),
+        ("RESUME STATUS: attached failed", "unknown"),
+        ("RESUME STATUS: attached\nRESUME STATUS: unsure", "unknown"),
+        ("Filled everything and uploaded the resume.", "unknown"),
+        ("", "unknown"),
+    ],
+)
+def test_run_agent_fill_succeeds_only_when_the_agent_says_the_resume_is_attached(
+    on_path, documents, monkeypatch, tmp_path, report, resume
+):
+    ran = agent.RunResult(returncode=0, timed_out=False, out=report, err="")
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: ran)
+    spec = agent.AgentSpec("claude")
+    res = agent_fill.run_agent_fill("https://x.test/a", ADA, RESUME, None, "", spec, tmp_path)
+    assert res.stopped is None
+    assert res.resume == resume
+    assert res.success is (resume in ("attached", "no field"))
+
+
+def test_fill_prompt_asks_for_the_resume_status_line():
+    prompt = agent_fill.fill_form_prompt("https://example.com/apply", ADA, RESUME)
+    for status in ("attached", "not attached", "no field"):
+        assert f'"RESUME STATUS: {status}' in prompt
+
+
+# ---------------------------------------------------------------- the agent's report
+
+
+@pytest.mark.parametrize(
+    ("output", "lines"),
+    [
+        ("Filled:\n- Name\n\n\nLeft:\n- Gender\n", ["Filled:", "- Name", "", "Left:", "- Gender"]),
+        ("\x1b[2J\x1b[1;31mred\x1b[0m", ["red"]),
+        ("\x1b]0;a title\x07Filled", ["Filled"]),
+        ("\x1b]8;;https://evil.test\x1b\\link\x1b]8;;\x1b\\", ["link"]),
+        ("shown\rover\x08\x07\x00", ["shown", "over"]),
+        ("a\x9b2Jb\x85c", ["a2Jb", "c"]),  # the one-character (C1) forms
+        ("abc\u202edef\u200b\u2066", ["abcdef"]),  # text direction and invisible characters
+        ("caf\u00e9\u00a0\u2192\tok", ["caf\u00e9 \u2192 ok"]),
+        ("  \x1b[0m\n", []),
+    ],
+)
+def test_report_lines_are_plain_text(output, lines):
+    assert agent_fill.report_lines(output) == lines
+
+
+def test_report_lines_wrap_so_no_line_runs_on_unmarked():
+    lines = agent_fill.report_lines("- " + "word " * 60 + "x" * 200)
+    assert len(lines) > 3
+    assert max(map(len, lines)) <= agent_fill.REPORT_WIDTH
 
 
 # ---------------------------------------------------------------- resuming after a blocker
@@ -424,7 +691,7 @@ def test_prompts_say_nothing_about_resuming_on_a_first_run():
 
 
 @pytest.mark.parametrize("runner", ["read", "fill"])
-def test_runners_pass_resumed_to_the_prompt(on_path, monkeypatch, tmp_path, runner):
+def test_runners_pass_resumed_to_the_prompt(on_path, documents, monkeypatch, tmp_path, runner):
     prompts = []
 
     def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
@@ -496,12 +763,19 @@ def test_the_browser_agent_is_off_until_the_server_turns_it_on():
     assert agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: " On "}, found.get) is None
 
 
-@pytest.mark.parametrize("missing", ["claude", "npx"])
-def test_the_browser_agent_needs_claude_and_npx(missing):
-    found = {"claude": "/bin/claude", "npx": "/bin/npx"}
-    del found[missing]
-    why = agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "on"}, found.get)
-    assert why == f"'{missing}' isn't on PATH"
+def test_the_browser_agent_needs_claude():
+    why = agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "on"}, {"npx": "/bin/npx"}.get)
+    assert why == "'claude' isn't on PATH"
+
+
+def test_the_browser_agent_needs_playwright_mcp_installed_or_npx_to_fetch_it():
+    on = {agent_fill.BROWSER_AGENT_VAR: "on"}
+    claude = {"claude": "/bin/claude"}
+    assert agent_fill.unavailable(on, claude.get) == "neither 'playwright-mcp' nor 'npx' is on PATH"
+    assert agent_fill.unavailable(on, (claude | {"npx": "/bin/npx"}).get) is None
+    # the Docker image: the pinned install, and no npx
+    image = claude | {"playwright-mcp": "/usr/local/bin/playwright-mcp"}
+    assert agent_fill.unavailable(on, image.get) is None
 
 
 def test_read_form_can_run_its_browser_headless(on_path, monkeypatch, tmp_path):
@@ -532,8 +806,73 @@ def test_a_saved_form_read_loads_back(tmp_path):
     assert saved["read"]  # when
 
 
+def test_a_saved_read_is_used_for_a_day_and_only_for_its_own_form(tmp_path):
+    path, url = tmp_path / "12.json", "https://example.com/apply"
+    fields = [forms.Field("Resume", "file", True, "resume")]
+    agent_fill.save_form(path, fields, url=url, rule="No AI.", text="Apply here.")
+    saved = agent_fill.saved_read(path, url)
+    assert (saved.fields, saved.text, saved.rule) == (fields, "Apply here.", "No AI.")
+    day = timedelta(days=1)
+    assert agent_fill.saved_read(path, url, now=saved.read + day) == saved
+    assert agent_fill.saved_read(path, url, now=saved.read + day + timedelta(seconds=1)) is None
+    assert agent_fill.saved_read(path, url, now=saved.read - timedelta(hours=1)) is None
+    assert agent_fill.saved_read(path, "https://example.com/other") is None
+    assert agent_fill.saved_read(tmp_path / "none.json", url) is None
+    agent_fill.save_form(path, [], url=url)  # nothing read
+    assert agent_fill.saved_read(path, url) is None
+    path.write_text('{"fields": [{"label": "Resume"}], "url": "' + url + '"}', encoding="utf-8")
+    assert agent_fill.saved_read(path, url) is None  # no date
+
+
 def test_a_missing_or_broken_form_read_loads_as_none(tmp_path):
     assert agent_fill.load_form(tmp_path / "none.json") is None
     for text in ("{", "[]", '{"fields": "x"}', '{"fields": [{"kind": "long"}]}'):
         (tmp_path / "bad.json").write_text(text, encoding="utf-8")
         assert agent_fill.load_form(tmp_path / "bad.json") is None
+
+
+# ---------------------------------------------------------------- a slow Playwright MCP
+
+
+@pytest.mark.parametrize("asked, waits", [(None, "90000"), ("5000", "5000")])
+@pytest.mark.parametrize("run", ["read", "fill"])
+def test_a_browser_run_waits_for_a_slow_playwright_mcp(
+    on_path, documents, monkeypatch, tmp_path, run, asked, waits
+):
+    """Claude Code starts without the browser tools once MCP_TIMEOUT (30 seconds unset) is up."""
+    if asked:
+        monkeypatch.setenv("MCP_TIMEOUT", asked)
+    else:
+        monkeypatch.delenv("MCP_TIMEOUT", raising=False)
+    monkeypatch.setenv("JOB_PIPELINE_DB", "real.db")
+    envs = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        envs.append(env)
+        return agent.RunResult(0, False, "[]", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    if run == "read":
+        agent_fill.read_form(url, spec, tmp_path)
+    else:
+        agent_fill.run_agent_fill(url, ADA, RESUME, None, "", spec, tmp_path)
+    [env] = envs
+    assert env["MCP_TIMEOUT"] == waits
+    assert "JOB_PIPELINE_DB" not in env  # still only what an agent may have
+
+
+def test_a_fill_without_browser_tools_is_not_a_filled_form(
+    on_path, documents, monkeypatch, tmp_path
+):
+    prompts = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        prompts.append(prompt)
+        return agent.RunResult(0, False, "STOPPED: no browser tools\nNothing was opened.", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    spec = agent.AgentSpec("claude")
+    res = agent_fill.run_agent_fill("https://x.test/a", ADA, RESUME, None, "", spec, tmp_path)
+    assert '"STOPPED: no browser tools"' in prompts[0]
+    assert res.stopped == agent_fill.NO_TOOLS and not res.success
