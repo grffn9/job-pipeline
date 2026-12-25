@@ -455,3 +455,114 @@ def test_a_location_the_survey_wrote_follows_a_new_home(files):
     result = sync(files)
     assert result.conflicts == [] and person in result.written
     assert applicant.load(person).location == "Arden, ME"
+
+
+# --- what the survey wrote, on every sync after the first ---
+
+HAND_PERSON = "first_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\n"
+
+
+def held_keys(result, path):
+    assert path in result.held and path not in result.written
+    return [c.key for c in result.conflicts if c.path == path]
+
+
+def test_hand_written_prefs_are_still_a_conflict_after_an_earlier_sync(files):
+    store, prefs, _ = files
+    hand = "mission: oceans\nexperience_level: senior\n"
+    prefs.write_text(hand, encoding="utf-8")
+    assert prefs in sync(files).written  # fills in the rest; neither question is answered yet
+    store.answer("causes", "Climate")
+    store.answer("experience", "entry")
+    for _ in range(2):
+        assert held_keys(sync(files), prefs) == ["experience_level", "mission"]
+    p = load_prefs(prefs)
+    assert (p.mission, p.experience_level) == ("oceans", "senior")
+
+
+def test_a_hand_written_applicant_value_the_answers_matched_is_still_the_persons(files):
+    store, _, person = files
+    person.write_text(HAND_PERSON, encoding="utf-8")
+    assert person in sync(files).written  # the email already matches; the links are filled in
+    store.answer("personal", BASICS | {"email": "ada@new.example"})
+    for _ in range(2):
+        assert held_keys(sync(files), person) == ["email"]
+    assert applicant.load(person).email == "ada@example.com"
+
+
+def test_values_an_earlier_sync_wrote_stay_the_surveys_after_a_later_one(files):
+    store, prefs, person = files
+    store.answer("causes", "Climate")
+    sync(files)
+    store.answer("personal", BASICS | {"email": "ada@new.example"})
+    store.answer("titles", ["AI Engineer"])
+    sync(files)  # writes other keys only
+    store.answer("causes", "Education")
+    store.answer("links", LINKS | {"website": "https://ada.example"})
+    assert sync(files).conflicts == []
+    assert load_prefs(prefs).mission == "Education"
+    assert applicant.load(person).links["website"] == "https://ada.example"
+
+
+def test_a_survey_value_the_person_changed_stays_theirs_after_a_later_sync(files):
+    store, prefs, _ = files
+    store.answer("causes", "Climate")
+    sync(files)
+    text = prefs.read_text(encoding="utf-8")
+    prefs.write_text(text.replace("Climate", "oceans"), encoding="utf-8")
+    store.answer("causes", "")
+    store.answer("titles", ["AI Engineer"])
+    assert prefs in sync(files).written
+    store.answer("causes", "Climate")
+    assert held_keys(sync(files), prefs) == ["mission"]
+
+
+def test_a_hand_written_rank_the_survey_added_to_keeps_its_order(files):
+    store, prefs, _ = files
+    prefs.write_text("rank: [comp, location, fde]\n", encoding="utf-8")
+    store.answer("priorities", ["pay", "location", *[p for p in PRIORITIES[1:] if p != "location"]])
+    assert prefs in sync(files).written
+    store.answer("priorities", ["location", *[p for p in PRIORITIES if p != "location"]])
+    assert held_keys(sync(files), prefs) == ["rank"]
+
+
+def test_values_replaced_with_force_become_the_surveys(files):
+    store, prefs, _ = files
+    prefs.write_text("mission: oceans\n", encoding="utf-8")
+    store.answer("causes", "Climate")
+    sync(files, force=True)
+    store.answer("causes", "Education")
+    assert sync(files).conflicts == []
+    assert load_prefs(prefs).mission == "Education"
+
+
+def test_a_record_an_earlier_version_saved_never_overwrites(files):
+    store, prefs, person = files
+    prefs.write_text("mission: oceans\n", encoding="utf-8")
+    person.write_text(HAND_PERSON, encoding="utf-8")
+    # Earlier versions recorded every value in the files, the person's own included.
+    store.save_synced({"prefs": {"mission": "oceans"}, "applicant": {"email": "ada@example.com"}})
+    store.answer("causes", "Climate")
+    store.answer("personal", BASICS | {"email": "ada@new.example"})
+    for _ in range(2):
+        result = sync(files)
+        assert held_keys(result, prefs) == ["mission"]
+        assert held_keys(result, person) == ["email"]
+
+
+def test_an_earlier_versions_record_isnt_trusted_once_the_other_file_is_written(files):
+    store, prefs, person = files
+    person.write_text(HAND_PERSON, encoding="utf-8")
+    store.save_synced({"prefs": {}, "applicant": {"email": "ada@example.com"}})
+    store.answer("personal", BASICS | {"email": "ada@new.example"})
+    assert prefs in sync(files).written
+    assert held_keys(sync(files), person) == ["email"]
+
+
+def test_tiers_drafted_later_fill_in_for_a_hand_written_home_with_no_commute(files):
+    store, prefs, _ = files
+    prefs.write_text("home: Boston, MA\n", encoding="utf-8")
+    sync(files)
+    store.save_commute("Boston, MA", tiers=TIERS["tiers"])
+    assert sync(files).conflicts == []
+    assert load_prefs(prefs).tier_of("Lowell, MA") == "B"
