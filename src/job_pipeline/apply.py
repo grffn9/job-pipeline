@@ -321,6 +321,17 @@ def plain_file(path: Path) -> bool:
         return False
 
 
+def own_files(folder: Path, *, deep: bool = False) -> list[Path]:
+    """The plain files in folder (and, with deep, in the folders under it) that really are inside
+    it: a link left there (or a linked folder) could lead to another account's files. folder
+    itself may be a link: a person may keep their files elsewhere."""
+    if not folder.is_dir():
+        return []
+    root = folder.resolve()
+    found = folder.rglob("*") if deep else folder.iterdir()
+    return [p for p in found if plain_file(p) and p.resolve().is_relative_to(root)]
+
+
 def read_plain(path: Path, encoding: str = "utf-8") -> str:
     """A packet file's text; FileNotFoundError, as for a missing one, when it isn't a
     plain_file."""
