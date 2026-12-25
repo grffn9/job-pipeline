@@ -684,3 +684,184 @@ def test_a_linked_piece_is_never_sent_to_the_ai(tmp_path, make_link, piece):
     assert status == HTTPStatus.CONFLICT and f"no {piece} to revise" in body["error"]
     assert packet_api._pieces(packet, [piece]) == {piece: None}
     assert outside.read_bytes() == before
+
+
+# answers.md with what apply and a person put in it: a heading, help text, limits, gaps in the
+# numbers, a longer fence round a draft with code
+REVISE_ANSWERS = """\
+# Essay answers: ML Engineer at Acme
+
+Check every claim, then paste each answer into the form.
+
+## 1. Why Acme?
+
+Help text: 9 words at most
+
+```text
+It fits.
+```
+
+Length: 2 of 9 words
+
+My own note: ask Sam first.
+
+## 4. What did you build?
+
+````text
+Run:
+```sh
+make
+```
+Done.
+````
+
+Length: 5 words (no limit stated)
+
+## 5. Why now?
+
+(no draft: write this one yourself)
+
+## 6. Anything else?
+
+Words I typed in with no fence.
+"""
+
+
+def _revise_answers(tmp_path: Path, before: bytes, *replies: dict):
+    """Revise a packet whose answers.md holds before; the reply's status and body, the file
+    after it, and the AI that was asked."""
+    folder, job_id = _setup_user(tmp_path, "alice")
+    packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=FakeAI(GENERATED_REPLY), ai_configured=lambda: True
+    )
+    path = next((folder / "applications").iterdir()) / "answers.md"
+    path.write_bytes(before)
+    packet_api.approve_packet(folder, {"job_id": job_id})
+    ai = FakeAI(json.dumps({"answers": list(replies)}))
+    status, body = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "answers", "notes": "Shorter"},
+        ai=ai,
+        ai_configured=lambda: True,
+    )
+    return status, body, path.read_bytes(), ai
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("reply", "old", "new"),
+    [
+        (
+            {"number": 1, "question": "Why Acme?", "answer": "It fits me well."},
+            "It fits.\n```\n\nLength: 2 of 9 words",
+            "It fits me well.\n```\n\nLength: 4 of 9 words",
+        ),
+        (  # numbered by its place in the reply: the wording says which question it is
+            {"number": 1, "question": "What did you build?", "answer": "A tool."},
+            "````text\nRun:\n```sh\nmake\n```\nDone.\n````\n\nLength: 5 words",
+            "```text\nA tool.\n```\n\nLength: 2 words",
+        ),
+        (
+            {"number": 5, "answer": "Now."},
+            "(no draft: write this one yourself)\n",
+            "```text\nNow.\n```\n\nLength: 1 words\n",
+        ),
+        (
+            {"number": 6, "answer": "No."},
+            "Words I typed in with no fence.\n",
+            "```text\nNo.\n```\n\nLength: 1 words\n",
+        ),
+    ],
+)
+def test_a_revised_answer_replaces_only_its_own_draft(tmp_path, newline, reply, old, new):
+    before = REVISE_ANSWERS.replace("\n", newline).encode()
+    assert REVISE_ANSWERS.count(old) == 1
+    status, body, after, _ = _revise_answers(tmp_path, before, reply)
+    assert status == HTTPStatus.OK, body
+    assert after == REVISE_ANSWERS.replace(old, new).replace("\n", newline).encode()
+    assert body["approved"] is False
+
+
+def test_answers_a_revision_sends_back_unchanged_keep_their_bytes(tmp_path):
+    before = REVISE_ANSWERS.encode().replace(b"Run:", b"Run  \ncaf\xe9:")
+    status, body, after, _ = _revise_answers(
+        tmp_path,
+        before,
+        {"number": 1, "question": "Why Acme?", "answer": "Shorter."},
+        {"number": 4, "answer": "Run\ncaf\ufffd:\n```sh\nmake\n```\nDone."},
+        {"number": 5, "answer": "(no draft: write this one yourself)"},
+        {"number": 6, "answer": "Words I typed in with no fence."},
+        {"number": 9, "question": "Never asked?", "answer": "Nor kept."},
+    )
+    assert status == HTTPStatus.OK, body
+    assert after == before.replace(b"It fits.", b"Shorter.").replace(b"2 of 9", b"1 of 9")
+
+
+def test_every_answer_a_revision_changes_is_replaced(tmp_path):
+    status, body, _, _ = _revise_answers(
+        tmp_path,
+        REVISE_ANSWERS.encode(),
+        *({"number": n, "answer": f"Answer {n}"} for n in (6, 1, 5, 4)),
+    )
+    assert status == HTTPStatus.OK, body
+    items = body["answers"]["items"]
+    assert [(i["number"], i["answer"]) for i in items] == [(n, f"Answer {n}") for n in (1, 4, 5, 6)]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (  # a draft an older version cut short at its own code block
+            "```text\nRun:\n```sh\nmake\n```\nDone.\n```\n\nLength: 5 words\n\nNote\n",
+            "```text\nNew.\n```\n\nLength: 1 words\n\nNote\n",
+        ),
+        ("```text\nOld", "```text\nNew.\n```\n\nLength: 1 words\n"),  # a fence left open
+        ("", "```text\nNew.\n```\n\nLength: 1 words\n\n"),  # nothing yet: before the blank line
+        (  # a second block after the draft's length is the person's own
+            "```text\nOld\n```\nLength: 1 words\n\n```\nmine\n```\n",
+            "```text\nNew.\n```\nLength: 1 words\n\n```\nmine\n```\n",
+        ),
+    ],
+)
+def test_a_draft_that_is_not_as_job_pipeline_writes_it_is_replaced_whole(tmp_path, before, after):
+    head = "## 1. Why Acme?\n\n"
+    status, body, found, _ = _revise_answers(
+        tmp_path, (head + before).encode(), {"number": 1, "answer": "New."}
+    )
+    assert status == HTTPStatus.OK, body
+    assert found.decode() == head + after
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ({"number": 1, "question": "Why Acme?", "answer": "It fits."}, "changed none"),
+        ({"number": 9, "answer": "Nor kept."}, "did not include revised answers"),
+        ({"number": 1, "answer": ""}, "did not include revised answers"),
+    ],
+)
+def test_a_revision_that_changes_no_answer_says_so_and_keeps_the_approval(tmp_path, reply, error):
+    before = REVISE_ANSWERS.encode()
+    status, body, after, _ = _revise_answers(tmp_path, before, reply)
+    assert status == HTTPStatus.BAD_GATEWAY and error in body["error"]
+    assert after == before
+    folder = tmp_path / "profiles" / "alice"
+    status, body = packet_api.preview_packet(folder, {"job_id": 1})
+    assert status == HTTPStatus.OK and body["approved"] is True
+    assert not list(folder.glob("applications/*/old-revisions/*"))
+
+
+def test_answers_with_no_numbered_question_are_refused_before_the_ai_is_asked(tmp_path):
+    status, body, after, ai = _revise_answers(tmp_path, b"My own notes.\n", {"number": 1})
+    assert status == HTTPStatus.CONFLICT and "no numbered question" in body["error"]
+    assert after == b"My own notes.\n" and ai.calls == []
+
+
+def test_a_revised_answer_that_could_be_for_two_questions_replaces_neither(tmp_path):
+    before = b"## 1. Why Acme?\n\n```text\nA\n```\n\n## 1. Why now?\n\n```text\nB\n```\n"
+    status, _, after, _ = _revise_answers(tmp_path, before, {"number": 1, "answer": "New."})
+    assert status == HTTPStatus.BAD_GATEWAY and after == before
+    (tmp_path / "second").mkdir()
+    reply = {"number": 1, "question": "Why now?", "answer": "New."}
+    status, _, after, _ = _revise_answers(tmp_path / "second", before, reply)
+    assert status == HTTPStatus.OK and after == before.replace(b"B", b"New.")

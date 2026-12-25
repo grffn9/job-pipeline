@@ -189,7 +189,9 @@ def _layout_text(layout: Mapping) -> str:
 def answer_sections(lines: Iterable[str]) -> list[dict]:
     """The questions of answers.md's lines, exactly as written: each one's number, question,
     help_text, answer and length, any other lines it has outside its fence (other), the lines
-    it covers (start, end) and the fence left open at its end (unclosed, "" for none).
+    it covers (start, end) and the fence left open at its end (unclosed, "" for none). Where
+    its parts are: the lines its fenced draft covers (fenced, None without one), its Length
+    line's (length_at, None without one) and the other lines' (other_at).
 
     A fence closes only on one at least as long, so a draft may hold shorter ones. Each
     question has one fenced draft: a fence line after it is what an older file's draft was cut
@@ -206,12 +208,15 @@ def answer_sections(lines: Iterable[str]) -> list[dict]:
         if fence:
             if mark and len(mark.group(1)) >= len(fence) and not mark.group(2):
                 fence = ""
+                if current is not None:
+                    current["fenced"] = (current["fenced"][0], i + 1)
             else:
                 draft.append(line)
         elif mark and draft is None:
             fence, draft = mark.group(1), []
             if current is not None:
                 current["draft"] = draft
+                current["fenced"] = (i, i + 1)
         elif m := _ANSWER_HEADING.match(stripped):
             if current is not None:
                 current["end"] = i
@@ -221,7 +226,10 @@ def answer_sections(lines: Iterable[str]) -> list[dict]:
                 "question": m.group(2),
                 "help_text": "",
                 "length": "",
+                "length_at": None,
                 "other": [],
+                "other_at": [],
+                "fenced": None,
                 "start": i,
                 "draft": [],
             }
@@ -231,10 +239,16 @@ def answer_sections(lines: Iterable[str]) -> list[dict]:
                 current["help_text"] = stripped.removeprefix("Help text:").strip()
             elif stripped.startswith("Length:"):
                 current["length"] = stripped.removeprefix("Length:").strip()
+                current["length_at"] = i
             elif stripped:
                 current["other"].append(stripped)
+                current["other_at"].append(i)
+                if mark and current["length_at"] is None:  # the rest of a draft cut short
+                    current["fenced"] = (current["fenced"][0], i + 1)
     if current is not None:
         current["end"] = total
+        if fence:
+            current["fenced"] = (current["fenced"][0], total)
     for section in sections:
         section["answer"] = "\n".join(section.pop("draft")).strip()
         section["unclosed"] = fence if section is current else ""

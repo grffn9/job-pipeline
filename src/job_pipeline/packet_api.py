@@ -555,6 +555,14 @@ def _coerce_doc_text(value: object) -> str:
     return ""
 
 
+def _fenced(answer: str) -> list[str]:
+    """An answer's lines in answers.md, inside a fence its own code blocks can't close."""
+    fence = "```"
+    while fence in answer:
+        fence += "`"
+    return [f"{fence}text", answer, fence]
+
+
 def _format_answers_md(raw_answers: object) -> str:
     """Format AI-generated answers into answers.md that previews.answer_sections reads back."""
     entries: list[dict] = []
@@ -588,12 +596,7 @@ def _format_answers_md(raw_answers: object) -> str:
         if item["help_text"]:
             lines.append(f"Help text: {item['help_text']}")
         lines.append("")
-        fence = "```"
-        while fence in item["answer"]:  # a draft's own code block can't close it
-            fence += "`"
-        lines.append(f"{fence}text")
-        lines.append(item["answer"])
-        lines.append(fence)
+        lines += _fenced(item["answer"])
         lines.append("")
         lines.append(f"Length: {words} words")
         blocks.append("\n".join(lines))
@@ -632,6 +635,88 @@ def _with_answers(current: bytes, sections: list[dict], answered: list[dict]) ->
         text += newline
     first = max((s["number"] for s in sections), default=0) + 1
     return text + block([{**e, "number": n} for n, e in enumerate(added, first)])
+
+
+def _answer_lines(current: bytes) -> list[str]:
+    """answers.md's lines as text. Split as bytes, whose lines end only at \\n and \\r, so a
+    section's line numbers are the file's own."""
+    return [line.decode("utf-8", "replace") for line in current.splitlines()]
+
+
+def _current_answer(lines: list[str], section: dict) -> str:
+    """The answer a section holds: its fenced draft (all of one cut short by its own code
+    block), else the lines typed in under the question."""
+    if not section["fenced"]:
+        return "\n".join(section["other"])
+    start, end = section["fenced"]
+    return "\n".join(lines[start + 1 : end if section["unclosed"] else end - 1])
+
+
+def _same_answer(one: str, other: str) -> bool:
+    """Whether two answers read the same: line endings and spaces at a line's end aside."""
+    a, b = ([line.rstrip() for line in s.strip().splitlines()] for s in (one, other))
+    return a == b
+
+
+_COUNTED = re.compile(r"^(\s*Length:\s*)\d+(?= (words|characters)\b)")
+_OF_LIMIT = re.compile(r"^\s*Length: \d+ of (\d+) (words|characters)\b")
+
+
+def _recounted(line: str, answer: str) -> str:
+    """A section's "Length:" line for a new answer, keeping the limit it states."""
+    if m := _OF_LIMIT.match(line):
+        return f"Length: {apply.answer_length(answer, (int(m[1]), m[2]))[0]}"
+    return _COUNTED.sub(
+        lambda m: f"{m[1]}{len(answer.split()) if m[2] == 'words' else len(answer)}", line
+    )
+
+
+def _with_revisions(current: bytes, revised: list[tuple[dict, str]]) -> bytes:
+    """answers.md's bytes with each revised answer in place of the one its section holds, and
+    the section's length counted again. Every other byte stays as it was, the section's help
+    text and any notes beside its draft too; new lines take the file's own endings."""
+    newline = b"\r\n" if b"\r\n" in current else b"\n"
+    lines = current.splitlines(keepends=True)
+
+    def encoded(text: str) -> bytes:
+        return text.encode("utf-8", "replace").replace(b"\n", newline)
+
+    # from the last section up, so the line numbers of those above stay right
+    for section, answer in sorted(revised, key=lambda r: r[0]["start"], reverse=True):
+        at = section["length_at"]
+        if at is not None:
+            old = lines[at]
+            text = old.rstrip(b"\r\n")
+            count = _recounted(text.decode("utf-8", "replace"), answer)
+            if count != text.decode("utf-8", "replace"):
+                lines[at] = encoded(count) + old[len(text) :]
+        new = _fenced(answer)
+        if at is None and (section["unclosed"] or not section["fenced"]):
+            new += ["", f"Length: {len(answer.split())} words"]
+        block = [encoded(line) + newline for line in new]
+        if section["fenced"]:
+            start, end = section["fenced"]
+        else:
+            others = section["other_at"]
+            if others:
+                start, end = others[0], others[-1] + 1
+            else:  # nothing under the question yet: after the last line it has
+                start = section["end"]
+                while not lines[start - 1].strip():
+                    start -= 1
+                end = start
+            # help text or a length between the typed lines stays, above the draft
+            kept = [lines[i] for i in range(start, end) if lines[i].strip() and i not in others]
+            before = kept[-1] if kept else lines[start - 1]
+            if not before.endswith((b"\n", b"\r")):
+                block.insert(0, newline)
+            if before.strip():
+                block.insert(0, newline)
+            if end < len(lines) and lines[end].strip():
+                block.append(newline)
+            block = kept + block
+        lines[start:end] = block
+    return b"".join(lines)
 
 
 def _sanitize_preview(data: dict) -> dict:
@@ -936,6 +1021,11 @@ def _build_revise_prompt(
         "letter": '"cover_letter": revised cover letter plain text (string)',
         "answers": '"answers": list of {"number": int, "question": str, "answer": str}',
     }[piece]
+    if piece == "answers":
+        key_hint += (
+            ". List only the answers you change, each whole and with its question's number and "
+            "wording as below; the ones you leave out stay as they are"
+        )
     parts = [
         f"Revise the {piece} for this job application based on the user's revision notes.",
         f"Return ONLY a JSON object with key {key_hint}.",
@@ -1143,8 +1233,10 @@ def _build_questions_prompt(
 
 
 def _match_answers(raw: object, pending: list[dict]) -> dict[int, str]:
-    """The model's answers placed on the pending questions: by number, else by the question's
-    wording, else (when it gave one per question) by position."""
+    """The model's answers by the index in pending of the question each is for: the one with
+    its wording, else its number, else (when it gave one per question) its position. The wording
+    comes first since a model that sends back only some answers may number them afresh; an
+    answer that fits several questions is left out."""
     items: list[tuple[object, str, str]] = []
     if isinstance(raw, list):
         for item in raw:
@@ -1156,22 +1248,22 @@ def _match_answers(raw: object, pending: list[dict]) -> dict[int, str]:
                 items.append((None, "", item))
     elif isinstance(raw, Mapping):
         items = [(None, str(q), a) for q, a in raw.items()]
-    by_number = {item["number"]: item for item in pending}
-    by_key = {_question_key(item["question"]): item for item in pending}
+    keys = [_question_key(item["question"]) for item in pending]
     found: dict[int, str] = {}
     for position, (number, question, answer) in enumerate(items):
         text = _coerce_doc_text(answer)
         if not text:
             continue
-        target = None
+        key = _question_key(question)
+        worded = [i for i, k in enumerate(keys) if key and k == key]
+        numbered = []
         if isinstance(number, int) and not isinstance(number, bool):
-            target = by_number.get(number)
-        if target is None and question:
-            target = by_key.get(_question_key(question))
-        if target is None and not question and len(items) == len(pending):
-            target = pending[position]
-        if target is not None:
-            found.setdefault(target["number"], text)
+            numbered = [i for i, item in enumerate(pending) if item["number"] == number]
+        fits = [i for i in worded if i in numbered] or worded or numbered
+        if not fits and not question and len(items) == len(pending):
+            fits = [position]
+        if len(fits) == 1:
+            found.setdefault(fits[0], text)
     return found
 
 
@@ -1217,8 +1309,7 @@ def answer_questions(
         based_on = _pieces(packet_dir, ["answers"])
         answers_path = packet_dir / apply.ANSWERS
         current = based_on["answers"] or b""
-        # bytes, whose lines end only at \n and \r, so a section's lines are the file's own
-        sections = answer_sections(line.decode("utf-8", "replace") for line in current.splitlines())
+        sections = answer_sections(_answer_lines(current))
         entries: list[dict] = [
             {
                 "question": _CONTROL_CHARS.sub("", section["question"]),
@@ -1258,9 +1349,9 @@ def answer_questions(
             found = _match_answers(raw, pending)
             if not found:
                 raise PacketError("AI response did not include answers to the questions")
-            for entry in pending:
-                if entry["number"] in found:
-                    entry["answer"] = found[entry["number"]]
+            for i, entry in enumerate(pending):
+                if i in found:
+                    entry["answer"] = found[i]
                 else:
                     unanswered.append(entry["question"])
             entries = [e for e in entries if e["answer"].strip()]
@@ -1324,7 +1415,9 @@ def revise_packet(
     exporters: Mapping[str, pages.Exporter] | None = None,
     working: Working | None = None,
 ) -> Result:
-    """``POST /api/review/revise``: revise a packet piece with user notes; clears prior approval."""
+    """``POST /api/review/revise``: revise a packet piece with user notes; clears prior approval.
+    Of the answers file, only the answers the AI changed are replaced: the rest of it stays byte
+    for byte, and a reply that changes none is an error that leaves the approval alone."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1350,7 +1443,14 @@ def revise_packet(
             raise _NoPacket(f"packet has no {piece} to revise")
 
         if piece == "answers":
-            current_text = target_path.read_text(encoding="utf-8", errors="replace")
+            current = based_on[piece] or b""
+            lines = _answer_lines(current)
+            sections = answer_sections(lines)
+            if not sections:
+                raise _Refusal(
+                    HTTPStatus.CONFLICT, f"{apply.ANSWERS} has no numbered question to revise"
+                )
+            current_text = "\n".join(lines)
         else:
             current_text = apply.docx_text(target_path)
 
@@ -1366,9 +1466,17 @@ def revise_packet(
             raise PacketError("AI response must be a JSON object")
 
         if piece == "answers":
-            updated = _format_answers_md(parsed.get("answers"))
-            if not updated:
+            found = _match_answers(parsed.get("answers"), sections)
+            if not found:
                 raise PacketError("AI response did not include revised answers")
+            answers = [(sections[i], "\n".join(a.splitlines())) for i, a in found.items()]
+            revised = [
+                (section, answer)
+                for section, answer in answers
+                if not _same_answer(answer, _current_answer(lines, section))
+            ]
+            if not revised:
+                raise PacketError("The AI changed none of the answers: say what to change in them")
         else:
             keys = ("resume",) if piece == "resume" else ("cover_letter", "letter")
             texts = (_coerce_doc_text(parsed.get(k)) for k in (*keys, "text", "content"))
@@ -1384,7 +1492,7 @@ def revise_packet(
             cache.clear_approval(packet_dir, reason="revised")
             with apply.replacing(packet_dir, [target_path.name]):
                 if piece == "answers":
-                    _write_text_atomic(target_path, updated)
+                    _write_bytes_atomic(target_path, _with_revisions(current, revised))
                 else:
                     _write_docx(target_path, updated)
 
