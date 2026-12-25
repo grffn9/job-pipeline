@@ -8,25 +8,46 @@ any left under an id it gives to a new job, so a job never shows another's. Keys
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from itertools import count
 from pathlib import Path
 
 from .file_lock import locked
 from .file_retry import retrying
 
+log = logging.getLogger(__name__)
+
 STORE_FILE = "interview_prep.json"
 
 
 def read(path: Path) -> dict:
-    """The saved prep by key; {} when there is none, or none that can be read as prep."""
+    """The saved prep by key; {} when there is none, or none that can be read as prep. An
+    OSError when the file is there but can't be opened: never {}, which a save would write."""
+    return _load(path)[0]
+
+
+def _load(path: Path) -> tuple[dict, bool]:
+    """The saved prep by key, and whether the file is damaged: there, but holding no prep."""
     try:
         data = json.loads(retrying(lambda: path.read_text(encoding="utf-8")))
-    except (FileNotFoundError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}, False
+    except ValueError:
+        return {}, True
+    return (data, False) if isinstance(data, dict) else ({}, True)
+
+
+def _keep_aside(path: Path) -> None:
+    """Move a damaged file to the first free `interview_prep.damaged-<n>.json` beside it, so
+    what is in it can still be recovered. Call it with the file locked."""
+    copies = (path.with_name(f"{path.stem}.damaged-{n}{path.suffix}") for n in count(1))
+    kept = next(p for p in copies if not p.exists())
+    retrying(lambda: os.replace(path, kept))
+    log.warning("%s was damaged: kept it as %s and started a new one", path.name, kept.name)
 
 
 def write(path: Path, data: dict) -> None:
@@ -44,12 +65,15 @@ def write(path: Path, data: dict) -> None:
 @contextmanager
 def changing(path: Path) -> Iterator[dict]:
     """The saved prep to change in place, written back at the end if it changed. The file is
-    locked meanwhile, so a scan dropping one job's prep can't undo another's being saved."""
+    locked meanwhile, so a scan dropping one job's prep can't undo another's being saved. A
+    damaged file is kept aside before a new one is written."""
     with locked(path):
-        data = read(path)
+        data, damaged = _load(path)
         before = dict(data)
         yield data
         if data != before:
+            if damaged:
+                _keep_aside(path)
             write(path, data)
 
 

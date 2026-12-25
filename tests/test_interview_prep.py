@@ -1,9 +1,13 @@
 import json
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, apply, interview_prep
+from job_pipeline import accounts, apply, file_retry, interview_prep
 from job_pipeline.interview_prep import InterviewPrep, InterviewPrepError, NoAIConfigured
 from job_pipeline.interviews import InterviewStore, JobNotFound
 from job_pipeline.llm import LLMError
@@ -221,6 +225,63 @@ def test_unreadable_saved_prep_is_left_alone_and_a_job_still_saves(tmp_path):
         store.db.add([Job("Acme", "Potter", "https://example.com/a")], "2026-12-01")
         assert store.db.remove_company("Acme") == (1, 0)
     assert (tmp_path / interview_prep.STORE_FILE).read_text(encoding="utf-8") == "{not json"
+
+
+# --- saving never loses what is saved already ---
+
+
+def test_two_refreshes_finishing_together_both_keep_their_prep(tmp_path, monkeypatch):
+    _, live, _, gone, _ = _two_jobs(tmp_path)
+    together = threading.Barrier(2, timeout=30)
+    store, read_text = tmp_path / interview_prep.STORE_FILE, Path.read_text
+
+    class Together(FakeLLM):
+        def run(self, *args, **kw):
+            together.wait()
+            return super().run(*args, **kw)
+
+    def slow_read(self, *args, **kw):
+        text = read_text(self, *args, **kw)
+        if self == store:
+            time.sleep(0.3)  # long enough for the other save to land in between without the lock
+        return text
+
+    def refresh(job_id):
+        reply = json.dumps({"questions": [f"New for {job_id}?"], "advice": []})
+        return InterviewPrep.in_folder(tmp_path, Together(reply)).refresh(job_id)
+
+    monkeypatch.setattr(Path, "read_text", slow_read)
+    with ThreadPoolExecutor(2) as pool:
+        made = list(pool.map(refresh, (live, gone)))
+    prep = InterviewPrep.in_folder(tmp_path)
+    assert [prep.get(live), prep.get(gone)] == made
+
+
+def test_a_refused_read_changes_nothing(tmp_path, monkeypatch):
+    prep, live, _, _, _ = _two_jobs(tmp_path)
+    before, read_text = prep.path.read_bytes(), Path.read_text
+
+    def refused(self, *args, **kw):
+        if self == prep.path:
+            raise PermissionError(13, "in use")
+        return read_text(self, *args, **kw)
+
+    monkeypatch.setattr(file_retry, "WAIT", 0)
+    monkeypatch.setattr(Path, "read_text", refused)
+    with pytest.raises(PermissionError):
+        prep.refresh(live)
+    assert prep.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damaged", [b'{"job-1": {"questions": [', b"[]", b"\xff\xfe{}"])
+def test_a_damaged_file_is_kept_aside_when_new_prep_is_saved(tmp_path, damaged):
+    prep, live, _, _, _ = _two_jobs(tmp_path)
+    for _ in range(2):  # damaged again later: the copy kept first stays too
+        prep.path.write_bytes(damaged)
+        assert prep.get(live) is None
+        assert prep.refresh(live) == prep.get(live)
+    kept = sorted(tmp_path.glob("interview_prep.damaged-*.json"))
+    assert [p.read_bytes() for p in kept] == [damaged, damaged]
 
 
 # --- what the prep is grounded in ---
