@@ -336,7 +336,7 @@ class TheMuseAdapter:
                     title=title,
                     company=company,
                     url=url,
-                    location=", ".join(locs),
+                    location="; ".join(locs),  # location.parse reads a "," as one place
                     description=desc,
                     aggregator=self.name,
                     apply_url=embedded[0] if embedded else "",
