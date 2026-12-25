@@ -319,8 +319,12 @@ SANDBOX_DENY_READ = ("~/.ssh", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.con
                      "~/.pypirc", "~/.npmrc")  # fmt: skip
 
 
-# The other agents' sign-ins and sessions, which copilot's sandbox hides too.
-OTHER_AGENTS = ("~/.claude", "~/.claude.json", "~/.codex", "~/.gemini")
+# The other agents' sign-ins and sessions: hidden from claude's shell, and from copilot, which
+# needs its own folder but none of claude's. (Not ~/.claude from claude's shell: Claude Code keeps
+# files of its own there that its shell may need.)
+_AGENT_FOLDERS = ("~/.codex", "~/.gemini")
+CLAUDE_DENY_READ = (*_AGENT_FOLDERS, "~/.copilot")
+OTHER_AGENTS = ("~/.claude", "~/.claude.json", *_AGENT_FOLDERS)
 
 
 def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
@@ -350,10 +354,11 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     """Claude Code settings (passed with --settings) that run every shell command the agent
     starts, and their children, in the OS sandbox: writes only to the working folder (the
     packet), its temp folder and its own uv cache, network only to SANDBOX_DOMAINS, no reads of
-    common credential stores or of the `private` paths (apply.private_roots: every account's
+    common credential stores, the other agents' folders, other runs' folders (beside the uv
+    cache) or the `private` paths (apply.private_roots: every account's
     files, the packets, the project's .env and the server's own database, runs, prefs and
-    applicant files), and no retrying a command outside it. The run's
-    own `packet` is read again with allowRead, the narrower rule winning inside a denied
+    applicant files), and no retrying a command outside it. The uv cache and the run's
+    own `packet` are read again with allowRead, which wins inside a denied
     folder. failIfUnavailable makes Claude Code refuse to start where the sandbox can't run,
     rather than run without it.
 
@@ -362,10 +367,12 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     cache.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
     files: dict[str, list[str]] = {
         "allowWrite": [str(cache)],
-        "denyRead": [*SANDBOX_DENY_READ, *(str(Path(p).resolve()) for p in private)],
-    }
+        "denyRead": [*SANDBOX_DENY_READ, *CLAUDE_DENY_READ, str(cache.parent),
+                     *(str(Path(p).resolve()) for p in private)],
+        "allowRead": [str(cache)],
+    }  # fmt: skip
     if packet is not None:
-        files["allowRead"] = [str(Path(packet).resolve())]
+        files["allowRead"].append(str(Path(packet).resolve()))
     sandbox = {
         "enabled": True,
         "failIfUnavailable": True,
