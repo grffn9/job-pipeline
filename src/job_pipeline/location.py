@@ -178,6 +178,18 @@ _US_CITIES = {
     for name in names
 }  # fmt: skip
 
+# US towns whose name ends in a state or country name, kept whole even with no state beside them.
+_TOWNS = frozenset(
+    _key(name)
+    for name in [
+        "Port Washington",
+        "Fort Washington",
+        "West New York",
+        "North Wales",
+        "New Britain",
+    ]
+)
+
 # World areas used as a remote scope -> whether the area includes the US.
 _AREAS = {
     _key(name): (name, has_us)
@@ -222,19 +234,22 @@ def _known_whole(text: str) -> bool:
     )
 
 
-def _peel(text: str) -> list[str]:
+def _peel(text: str, state: str = "") -> list[str]:
     """Split a comma-free component like "MA USA" or "Jersey City New Jersey United States"
-    into its city/state/country parts by peeling known names off the ends."""
+    into its city/state/country parts by peeling known names off the ends. state is the US
+    state written beside the component, if any: a different state's or a foreign country's name
+    before it is the end of a town's name ("Port Washington, NY")."""
     if _known_whole(text):
         return [text]
     words = text.split()
     head: list[str] = []
     while len(words) > 1 and _is_code(words[0]):
         head.append(words.pop(0))
+    state = next((w for w in head if w in _US_STATES), state)
     tail: list[str] = []
     used: set[str] = set()  # at most one country, then one state/province, from the end
     peeled = True
-    while peeled:
+    while peeled and _key(" ".join(words)) not in _TOWNS:
         peeled = False
         for n in (4, 3, 2, 1):
             if len(words) <= n:
@@ -242,12 +257,31 @@ def _peel(text: str) -> list[str]:
             end = " ".join(words[-n:])
             kind = _tail_kind(end)
             if kind and kind not in used and (len(end) > 3 or n == 1):
+                if _ends_town(" ".join(words[:-n]), end, state):
+                    break
                 used.add(kind)
                 tail.insert(0, end)
                 words = words[:-n]
+                if kind == "region":
+                    state = state_code(end) or state
                 peeled = True
                 break
     return head + ([" ".join(words)] if words else []) + tail
+
+
+def _ends_town(rest: str, end: str, state: str) -> bool:
+    """Whether end, a state or country name after rest, belongs to the name of a town in state
+    rather than saying where rest is."""
+    if not state or _is_code(end):
+        return False
+    k = _key(end)
+    place = _STATE_NAMES.get(k) or _COUNTRY_NAMES.get(k) or _FOREIGN_REGIONS.get(k)
+    # "Burlington Massachusetts, MA" repeats the state; in "Toronto Canada, CA" the state code
+    # is the country's own.
+    if place in ("US", state):
+        return False
+    # "Boston Massachusetts, New York" lists a well-known city and another place.
+    return place not in (_US_CITIES.get(_key(rest)), _FOREIGN_CITIES.get(_key(rest)))
 
 
 def _tail_kind(end: str) -> str | None:
@@ -264,7 +298,7 @@ def _tail_kind(end: str) -> str | None:
 
 
 def _components(body: str) -> list[str]:
-    out: list[str] = []
+    comps: list[str] = []
     for comp in _COMPONENT_SPLIT_RE.split(body):
         comp = comp.strip()
         if not comp:
@@ -278,8 +312,24 @@ def _components(body: str) -> list[str]:
             piece = _LOWER_WORDS_RE.sub("", _PROSE_RE.sub("", piece))
             piece = _SUFFIX_RE.sub("", piece).strip()
             if piece:
-                out.extend(_peel(piece))
-    return out
+                comps.append(piece)
+    return [part for i, comp in enumerate(comps) for part in _peel(comp, _state_beside(comps, i))]
+
+
+def _state_beside(comps: list[str], i: int) -> str:
+    """The US state written right after comps[i] ("Fort Washington, PA"), else the one leading
+    up to it ("US, PA, Fort Washington"), else ""."""
+    if i + 1 < len(comps):
+        after = [part for comp in comps[i + 1 : i + 3] for part in _peel(comp)]
+        # "New York" before another state is the city, the next place in a list.
+        if _is_us_state(after[0]) and not (
+            after[0] not in _US_STATES and len(after) > 1 and _is_us_state(after[1])
+        ):
+            return state_code(after[0]) or ""
+    before = comps[:i]
+    if all(_is_us_state(c) or _is_code(c) or _key(c) in _COUNTRY_NAMES for c in before):
+        return next((state_code(c) or "" for c in reversed(before) if _is_us_state(c)), "")
+    return ""
 
 
 def _is_us_state(comp: str) -> bool:
@@ -490,7 +540,8 @@ _AMBIGUOUS = frozenset(
         "Worcester", "Medford", "Hudson", "Franklin", "Milford", "Windham", "Kingston", "Hanover",
         "Lebanon", "Richmond", "Newington", "Berwick", "Bath", "Brunswick", "Auburn", "Lincoln",
         "Columbia", "Georgetown", "Greenville", "Jackson", "Madison", "Clinton", "Marlborough",
-        "Waterloo", "Vancouver", "Melbourne", "Dublin", "Perth",
+        "Waterloo", "Vancouver", "Melbourne", "Dublin", "Perth", "Port Washington",
+        "Fort Washington", "North Wales",
     ]
 )  # fmt: skip
 _NORTH_AMERICA = frozenset({"US", "CA", "MX"})
