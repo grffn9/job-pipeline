@@ -100,7 +100,7 @@ class Mailer:
                 if self.username:
                     smtp.login(self.username, self.password)
                 smtp.send_message(message, parseaddr(self.sender)[1], [email])
-        except (OSError, smtplib.SMTPException) as e:
+        except (OSError, smtplib.SMTPException, UnicodeError) as e:
             # the kind of failure and the server's number only: its words may quote the message
             status = getattr(e, "smtp_code", None)
             logging.getLogger(__name__).warning(
