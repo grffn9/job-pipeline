@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from . import negation
+
 _LEARNING = (
     r"(?:learning|education(?:al)?|professional[\s-]+development"
     r"|learning\s*(?:and|&)\s*development|L\s*&\s*D|books?|courses?|conferences?)"
@@ -52,12 +54,14 @@ _KINDS = {
     ),
 }
 KINDS = tuple(_KINDS)
+_ABSENT = negation.pattern(*_KINDS.values())
 MAX_SCORE = len(KINDS)
 
 
 def found(text: str | None) -> list[str]:
-    """The kinds of growth signal (KINDS, in order) the text lists."""
-    return [kind for kind, pattern in _KINDS.items() if pattern.search(text or "")]
+    """The kinds of growth signal (KINDS, in order) the text lists, less those it says it lacks."""
+    offered = negation.without(_ABSENT, text)
+    return [kind for kind, pattern in _KINDS.items() if pattern.search(offered)]
 
 
 def score(text: str | None) -> int:

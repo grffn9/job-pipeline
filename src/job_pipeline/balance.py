@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import re
 
+from . import negation
+
 _ON_CALL = r"on[-\s]?call"
 # A negation and the space before what it negates. It stays on one line, so the "No" that answers
 # one field ("Remote: No") doesn't negate the next line's.
-_NOT = r"(?:no|without|zero|never|(?:not|\w+n['’]t)\s+(?:require|involve))[^\S\n]+"
+_NOT = r"(?:no|without|zero|never|(?:not|\w+n['’]t)\s+(?:require|involve|expect))[^\S\n]+"
 _TRAVEL = (
     r"(?:(?:required|extensive|frequent|significant|regular|heavy|overnight|business)\s+)?travel"
 )
@@ -22,7 +24,9 @@ _WEEKENDS = (
     r"(?:nights\s+(?:and|&)\s+weekends|work(?:ing)?\s+weekends"
     r"|(?:(?:evening|night|holiday)\s+(?:or|and)\s+)?weekend\s+work)"
 )
-_THING = rf"(?:{_ON_CALL}|{_TRAVEL}|{_WEEKENDS})"
+_LONG_HOURS = r"(?:(?:long|extended)\s+(?:work(?:ing)?\s+)?hours)"
+_ON_CALL_WORK = rf"{_ON_CALL}(?:\s+(?:rotations?|support|duty|shifts?))?"
+_THING = rf"(?:{_ON_CALL_WORK}|{_TRAVEL}|{_WEEKENDS}|{_LONG_HOURS})"
 # 0%, but not the start of a range ("0% - 25%").
 _NONE_PERCENT = r"0\s?%(?!\s*(?:[-–—]|to\b|up\s+to\b)\s*\d)"
 # Phrases that say a thing is absent ("no on-call", "travel required: none", "0% travel"), taken
@@ -31,7 +35,7 @@ _NONE_PERCENT = r"0\s?%(?!\s*(?:[-–—]|to\b|up\s+to\b)\s*\d)"
 # "not only weekdays but weekend work" still count.
 _ABSENT = re.compile(
     rf"\b{_NOT}{_THING}(?:\s+n?or\s+{_THING})*\b"
-    rf"|\b{_THING}\s+(?:is\s+)?not\s+required\b"
+    rf"|\b{_THING}\s+(?:(?:(?:is|are)\s+)?not|(?:is|are)n['’]t)\s+required\b"
     # "No" is the whole answer, not the start of "no more than 25%".
     r"|\b(?:travel|weekend\s+work)\s+(?:is\s+)?required\s*"
     rf"(?:[:?(–—-]\s*none\b|[:?]\s*no\b(?!\s+(?-i:[a-z]))|[:?(–—-]?\s*{_NONE_PERCENT})"
@@ -65,12 +69,14 @@ _AGAINST = {
         re.IGNORECASE,
     ),
     "pace": re.compile(
-        r"\bfast[-\s]paced?\b|\b(?:long|extended)\s+(?:work(?:ing)?\s+)?hours\b"
+        rf"\bfast[-\s]paced?\b|\b{_LONG_HOURS}\b"
         r"|\bnights\s+(?:and|&)\s+weekends\b|\bweekend\s+work\b|\bwork(?:ing)?\s+weekends\b"
         r"|\bhigh[-\s]pressure\b",
         re.IGNORECASE,
     ),
 }
+# "does not offer flexible hours" is no signal for balance. "No on-call" is one, so it stays.
+_NOT_OFFERED = negation.pattern(*(p for name, p in _FOR.items() if name != "no_on_call"))
 FOR = tuple(_FOR)
 AGAINST = tuple(_AGAINST)
 MAX_SCORE = len(FOR)
@@ -81,8 +87,13 @@ def found(text: str | None) -> tuple[list[str], list[str]]:
     """The signals for (FOR, in order) and against (AGAINST, in order) balance the text states."""
     text = text or ""
     present = _ABSENT.sub(" | ", text)  # the bar keeps the words either side apart
+    offered = negation.without(_NOT_OFFERED, text)
     return (
-        [name for name, pattern in _FOR.items() if pattern.search(text)],
+        [
+            name
+            for name, pattern in _FOR.items()
+            if pattern.search(text if name == "no_on_call" else offered)
+        ],
         [name for name, pattern in _AGAINST.items() if pattern.search(present)],
     )
 

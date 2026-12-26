@@ -115,3 +115,55 @@ def test_negated_contract_wording_and_a_customers_contract_are_no_signal(text):
 )
 def test_a_temporary_role_counts_whatever_else_is_negated(text):
     assert stability.score("AI Engineer", text, "Acme") == stability.TEMPORARY
+
+
+@pytest.mark.parametrize(
+    "title, text",
+    [
+        ("AI Engineer", "This is not a permanent position."),
+        ("AI Engineer", "This isn't a permanent, full-time role."),
+        ("AI Engineer", "A non-permanent position."),
+        ("AI Engineer", "This role is not eligible for PSLF."),
+        ("AI Engineer", "We just won a 5-year contract with the Army."),
+        ("AI Engineer", "We were awarded a new $40M 5-year contract."),
+        ("AI Engineer", "You will manage contract workers."),
+        ("AI Engineer", "Managing a team of temporary employees."),
+        ("AI Engineer", "Oversee contract workers on site."),
+        ("Software Engineer, Contract Intelligence", ""),
+        ("Contract Intelligence - Software Engineer", ""),
+    ],
+)
+def test_denied_permanence_and_the_employers_own_contracts_are_no_signal(title, text):
+    assert stability.score(title, text, "Acme") == stability.NO_SIGNAL
+
+
+@pytest.mark.parametrize(
+    "title, text",
+    [
+        ("AI Engineer", "This is a contract position."),
+        ("AI Engineer", "This is not a permanent position. It is a 6-month contract."),
+        ("AI Engineer", "We just won a 5-year contract. This is a contract position."),
+        ("AI Engineer", "We won an award. This is a 6-month contract."),
+        ("AI Engineer", "You will be awarded a 12-month contract."),
+        ("AI Engineer", "Manage contract workers in a temporary position."),
+        ("AI Engineer", "Seasonal employees work in our lab."),
+        ("Software Engineer, Contract", ""),
+        ("Contract Software Engineer", ""),
+        ("Contract Intelligence Analyst", ""),
+        ("Software Engineer, Contract Intelligence (Contract)", ""),
+    ],
+)
+def test_a_temporary_role_still_counts_beside_that_wording(title, text):
+    assert stability.score(title, text, "Acme") == stability.TEMPORARY
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This is not a contract role but a permanent position.",
+        "No contract work: a permanent position.",
+        "No travel, permanent position.",
+    ],
+)
+def test_a_permanent_role_counts_whatever_else_is_negated(text):
+    assert stability.score("AI Engineer", text, "Acme") == stability.STABLE
