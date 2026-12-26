@@ -302,7 +302,8 @@ def _need_free(packet_dir: Path, job_id: int, working: Working | None) -> None:
 
 
 def _need_unsent(packet_dir: Path, row: Mapping) -> None:
-    """Refuse (409) to build over the packet of a job the person has already applied to."""
+    """Refuse (409) to change the packet of a job the person has already applied to: checked
+    before the AI is asked, and again under the packet's lock."""
     status = row.get("status") or "new"
     if status not in _BUILDABLE and any(b is not None for b in _pieces(packet_dir).values()):
         raise _Refusal(
@@ -1409,7 +1410,8 @@ def answer_questions(
     form), a repeat in other case or punctuation counting once; only the new ones are sent to
     the person's AI, and the packet's answers file then holds every answer, the earlier ones
     byte for byte as they were. Replies with the packet's preview and the merged ``questions``.
-    Refused (409) for a posting with a rule on applicants using AI."""
+    Refused (409) for a posting with a rule on applicants using AI, and for a job already
+    applied to that has a packet."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1433,6 +1435,7 @@ def answer_questions(
             )
         packet_dir = _packet_dir_for(root, row)
         _need_free(packet_dir, job_id, working)
+        _need_unsent(packet_dir, row)
         based_on = _pieces(packet_dir, ["answers"])
         answers_path = packet_dir / apply.ANSWERS
         current = based_on["answers"] or b""
@@ -1484,6 +1487,7 @@ def answer_questions(
             entries = [e for e in entries if e["answer"].strip()]
 
             with _writing(root, job_id, packet_dir, working, based_on) as row:
+                _need_unsent(packet_dir, row)
                 # Clear any approval BEFORE the answers file changes.
                 cache.clear_approval(packet_dir, reason="answers added")
                 with apply.replacing(packet_dir, [apply.ANSWERS]):
@@ -1548,7 +1552,7 @@ def revise_packet(
     for byte, and a reply that changes none is an error that leaves the approval alone. A resume
     or letter is rebuilt from its text, without its formatting; the text of its page headers goes
     to the AI and into the new file, and one that can't be kept is refused before the AI is asked
-    (_page_headers)."""
+    (_page_headers). Refused (409) for a job already applied to."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1566,6 +1570,7 @@ def revise_packet(
 
         row, packet_dir = _require_packet(root, job_id)
         _need_free(packet_dir, job_id, working)
+        _need_unsent(packet_dir, row)
         based_on = _pieces(packet_dir, [piece])
         person = _person_name(root)
         target_name = apply.piece_file(packet_dir, piece, person)
@@ -1622,6 +1627,7 @@ def revise_packet(
 
         cache = _previews(root, exporters=exporters)
         with _writing(root, job_id, packet_dir, working, based_on) as row:
+            _need_unsent(packet_dir, row)
             # the review names an older packet's documents after the applicant as it opens
             target_path = packet_dir / apply.piece_file(packet_dir, piece, person)
             # Clear approval BEFORE writing so stale approvals never cover new files.

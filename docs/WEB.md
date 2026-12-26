@@ -171,7 +171,9 @@ told not to repeat, with each new one's length against its limit (`job-pipeline 
 The review's own packet builder (build or tailor the packet, revise a piece, answer your questions)
 keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
 does; approving covers only the version the review shows, so a packet that changed since is not
-approved and the review shows the new version to read first; a job you have marked applied, or moved further on, keeps the packet it has.
+approved and the review shows the new version to read first. For a job you
+have marked applied, or moved further on, the builder changes none of the packet's documents and
+says so.
 It writes for the job's posting: the one saved in the packet, else the one it reads again from the
 job's link, and when neither can be read it says so and writes nothing.
 Its **Revise
