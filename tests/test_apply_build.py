@@ -893,6 +893,20 @@ def test_review_flags_read_the_documents_as_they_are_once_every_run_is_done(env)
     assert out.flags == [f"{RESUME} has blanks to fill: [N]"]
 
 
+def test_a_blank_in_a_footnote_is_flagged_and_a_footnotes_number_is_not(env):
+    def rewrite():
+        path = env.folder() / RESUME
+        write_docx(path, ["Grew sales.</w:t><w:footnoteReference w:id='1'/><w:t>"])
+        with zipfile.ZipFile(path, "a") as z:
+            note = "<w:p><w:r><w:footnoteRef/><w:t>By [percent].</w:t></w:r></w:p>"
+            note = f'<w:footnote w:id="1">{note}</w:footnote>'
+            z.writestr("word/footnotes.xml", f"<w:footnotes {W}>{note}</w:footnotes>")
+
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(), Run(during=rewrite)]))
+    assert out.flags == [f"{RESUME} has blanks to fill: [percent]"]
+
+
 def test_a_resume_with_a_blank_is_flagged_too(env):
     out, _ = env.build(FakeRunner([Run(("Jane Doe", "Led a team of [N] engineers."))]))
     assert out.flags == ["1_Acme_MLEngineer_Resume.docx has blanks to fill: [N]"]
