@@ -506,27 +506,34 @@ def test_the_real_bridge_starts_claude_after_the_switch_on_the_plan_alone(
     monkeypatch.setattr(llm.shutil, "which", REAL_WHICH)  # model_backends has to find Node
     with pytest.raises(llm.LLMError) as failed:  # it only wrote down its environment
         over_openrouters_cap(tmp_path).run("p", task="classify")
-    notes = [f"no folder, plan env: started={said.exists()} {failed.value}"]
+    notes = [str(failed.value)]
     spec = next(b for b in router.Router.load().backends if b.id == "claude-cli")
-    for folder in (False, True):
-        if folder:
+    user = {"keys": {}, "claudeConfigDir": switched}
+    signed = {"claudeAiOauth": {"accessToken": "made-up", "refreshToken": "made-up",
+                                "expiresAt": 4102444800000, "scopes": ["user:inference"],
+                                "subscriptionType": "max"}}  # fmt: skip
+    for creds in (False, True):
+        if creds:
             os.makedirs(switched, exist_ok=True)
-        for trimmed in (True, False):
-            for user in ({"keys": {}, "claudeConfigDir": switched}, None):
+            with open(os.path.join(switched, ".credentials.json"), "w", encoding="utf-8") as out:
+                json.dump(signed, out)
+        for command in ("claude", str(fake)):
+            for change in ({}, {"efforts": ["low"]}, {"model": "sonnet"}, {"env": None}):
                 said.unlink(missing_ok=True)
+                backend = model_backends.backend_to_mb(spec) | {"command": command} | change
                 try:
                     model_backends.run(
-                        [model_backends.backend_to_mb(spec)],
+                        [backend],
                         [{"id": spec.account, "label": "c", "kind": "subscription"}],
                         "p",
                         user=user,
-                        env=llm.claude_plan_env(spec.login) if trimmed else None,
+                        env=llm.claude_plan_env(spec.login),
                     )
                     why = "answered"
                 except model_backends.ModelBackendsError as e:
                     why = str(e)
                 notes.append(
-                    f"folder={folder} trimmed={trimmed} user={bool(user)}: "
+                    f"creds={creds} {os.path.dirname(command) and 'abs'} {change}: "
                     f"started={said.exists()} {why}"
                 )
     pytest.fail(" || ".join(notes))
