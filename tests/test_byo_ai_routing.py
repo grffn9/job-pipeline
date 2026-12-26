@@ -426,6 +426,7 @@ def switched(tmp_path, monkeypatch):
     the environment the ui starts it with, over the server's. Gives the plan's folder."""
     # conftest fakes the adapters; the CLI one starts only what the test fakes in turn
     monkeypatch.setitem(ai_adapters.ADAPTERS, "cli", ai_adapters.run_cli)
+    monkeypatch.setattr(accounts, "check_key", lambda *a, **kw: True)  # nothing asks OpenRouter
     claude = SignedIn(tmp_path)
     cred = accounts.Credential(tmp_path / "acct", SECRET, claude=claude)
     cred.save(KEY_OPENROUTER, "openrouter")
