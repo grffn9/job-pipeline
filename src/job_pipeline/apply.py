@@ -2371,8 +2371,8 @@ class _Job:
     ) -> tuple[str, str | None]:
         """The one-page check: render the saved document and, when it runs over, run the agent
         once more to fit it (a headless build) or flag it (an interactive one). The result for
-        notes.md, and the flag when it still runs over. A machine with no PDF exporter skips
-        the check and says so."""
+        notes.md, and the flag when it still runs over, or when the render after that run fails,
+        so nothing shows it fits. A machine with no PDF exporter skips the check and says so."""
         found = self._pages(output)
         fitted = False
         limit = self._page_limit(kind)
@@ -2381,10 +2381,18 @@ class _Job:
             self._step(f"Fitting your {_KINDS[kind]} to {_pages_phrase(limit)}")
             self._run(kind, prompt_name, output, resume, fit_pages=found.pages)
             self._saved(output, None)  # one the run left as it was is checked as it is
-            found, fitted = self._pages(output), True
-        again = " after a second run to fit it" if fitted else ""
+            before, fitted = found.pages, True
+            found = self._pages(output)
+            if isinstance(found, str):
+                return (
+                    f"{_KINDS[kind]} {before} pages, then skipped after a second run to fit it "
+                    f"({found})",
+                    f"{output} ran to {before} pages, and the page check after a run to fit it "
+                    f"failed: make sure it fits on {_pages_phrase(limit)} before you send it",
+                )
         if isinstance(found, str):
-            return f"{_KINDS[kind]} skipped{again} ({found})", None
+            return f"{_KINDS[kind]} skipped ({found})", None
+        again = " after a second run to fit it" if fitted else ""
         count = f"{found.pages} page{'s' if found.pages > 1 else ''}"
         check = f"{_KINDS[kind]} {count}{again} ({found.by})"
         if limit is None or found.pages <= limit:

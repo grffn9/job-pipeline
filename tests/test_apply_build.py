@@ -2257,8 +2257,8 @@ def test_the_runner_sandboxes_the_agent_to_read_only_its_packet(monkeypatch, tmp
 
 @pytest.fixture
 def rendered(monkeypatch):
-    """pages.EXPORTERS faked: each render takes the next page count (1 when none are left)
-    and records the text of the copy it was given."""
+    """pages.EXPORTERS faked: each render takes the next page count (1 when none are left,
+    and None is an export that fails) and records the text of the copy it was given."""
     from pypdf import PdfWriter
 
     from job_pipeline import pages
@@ -2268,7 +2268,10 @@ def rendered(monkeypatch):
     def export(src, out):
         seen.append(apply.docx_text(src))
         writer = PdfWriter()
-        for _ in range(counts.pop(0) if counts else 1):
+        count = counts.pop(0) if counts else 1
+        if count is None:
+            raise pages.ExportError("crashed")
+        for _ in range(count):
             writer.add_blank_page(612, 792)
         pdf = out / "rendered.pdf"
         with pdf.open("wb") as f:
@@ -2480,6 +2483,50 @@ def test_an_export_that_fails_skips_the_check_and_says_why(env, monkeypatch):
     assert out.status == "built", out.message
     assert len(runner.calls) == 1
     assert "- One-page check: resume skipped (Fake: crashed)" in notes_of(env)
+
+
+UNCONFIRMED = (
+    f"{RESUME} ran to 2 pages, and the page check after a run to fit it failed: make sure it "
+    "fits on one page before you send it"
+)
+
+
+def test_a_build_whose_second_page_check_fails_says_the_resume_ran_over(env, rendered):
+    counts, seen = rendered
+    counts += [2, None]
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2 and len(seen) == 2
+    assert out.flags == [UNCONFIRMED]
+    notes = notes_of(env)
+    assert f"- {UNCONFIRMED}\n" in notes
+    assert (
+        "- One-page check: resume 2 pages, then skipped after a second run to fit it "
+        "(Fake: crashed)"
+    ) in notes
+
+
+def test_a_revision_whose_second_page_check_fails_says_the_resume_ran_over(env, rendered):
+    built(env)
+    rendered[0][:] = [2, None]
+    out, runner = revise(env, "resume", "Add the Acme project")
+    assert out.status == "revised", out.message
+    assert len(runner.calls) == 2
+    assert out.flags == [UNCONFIRMED]
+    assert f"  - {UNCONFIRMED}\n" in notes_of(env).split("## Revisions")[1]
+
+
+def test_a_build_or_revision_whose_first_page_check_fails_flags_nothing(env, rendered):
+    counts, _ = rendered
+    counts += [None]
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 and not out.flags
+    assert "- One-page check: resume skipped (Fake: crashed)" in notes_of(env)
+    counts += [None]
+    out, runner = revise(env, "resume", "Shorter")
+    assert out.status == "revised", out.message
+    assert len(runner.calls) == 1 and not out.flags
 
 
 def test_the_cover_letter_is_checked_and_fitted_too(env, rendered):

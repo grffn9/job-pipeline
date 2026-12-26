@@ -103,7 +103,8 @@ How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 - **One-page check**: after the agent saves the resume or cover letter, job-pipeline renders it
   to PDF itself, outside the agent and its sandbox, and counts the pages. One that runs over
   gets a second run told the page count to fit it; one still over (or over after an
-  `--interactive` session, which gets no second run) is flagged. `notes.md` gives each result.
+  `--interactive` session, which gets no second run) is flagged, as is one whose pages couldn't
+  be counted again after the second run. `notes.md` gives each result.
 - **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
   you can answer the prompt's questions and approve anything else it wants to do. There is no
   timeout. With `--essays`, the questions-mode session runs your prompt's brainstorm and
