@@ -953,6 +953,11 @@ async function main() {
         disabled: Boolean(node("review-approve").disabled),
         status: node("review-approval").textContent,
       },
+      reviewRevise: {
+        disabled: Boolean(node("review-revise").disabled),
+        request: Boolean(node("review-request").disabled),
+        kept: node("review-kept").hidden ? "" : node("review-kept").textContent,
+      },
       packetRevise: {
         disabled: Boolean(node("packet-revise-submit").disabled),
         error: node("packet-revise-error").hidden ? "" : node("packet-revise-error").textContent,

@@ -4091,6 +4091,7 @@ class Handler(BaseHTTPRequestHandler):
                 "title": row.get("title") or "",
                 "company": row.get("company") or "",
                 "status": row.get("status") or "",
+                "kept": apply.kept_as_sent(row),  # why Revise with AI is off, "" while it isn't
                 "url": url,  # the apply page, a web link only
                 "skipped": skipped,  # a stored link left out for not being one, to say so
                 "checks": ([renamed] if renamed else []) + review_checks(folder),
@@ -4165,7 +4166,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _revise(self, body) -> dict:
         """POST /api/review/revise {"id", "piece": resume|letter|answers, "request"}: queue a
-        revision of that piece of the job's packet, as the person asks."""
+        revision of that piece of the job's packet, as the person asks. Refused for a job
+        marked applied, or further on, as packet_api's writes are."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
         request = body.get("request") if isinstance(body, dict) else None
@@ -4181,7 +4183,9 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, f"say what to change in at most {MAX_REQUEST} characters"
             )
         self._need_agent("Revising your documents", setup_required=True)
-        _, folder = self._packet(job_id)
+        row, folder = self._packet(job_id)
+        if why := apply.kept_as_sent(row):
+            raise _Refused(HTTPStatus.CONFLICT, why)
         if not apply.plain_file(folder / apply.piece_file(folder, piece)):
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"

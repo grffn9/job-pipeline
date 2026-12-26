@@ -2823,6 +2823,46 @@ def test_a_failed_revision_keeps_the_document_as_it_was(env):
     assert not (env.folder() / ".lock").exists()
 
 
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_an_applied_jobs_packet_is_not_revised(env, when):
+    built(env)
+    folder = env.folder()
+
+    def packet():
+        return {
+            p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in folder.rglob("*")
+            if p.is_file()
+        }
+
+    def mark_applied():
+        with JobDB(env.db_path, create=False) as db, db.write():
+            db.set_fields(1, status="applied")
+
+    before = packet()
+    if when == "before":
+        mark_applied()
+    run = Run(("Jane Doe", "Acme first."), during=mark_applied)
+    out, runner = revise(env, "resume", "Shorter", FakeRunner([run]))
+    assert out.status == "failed"
+    assert out.message == "#1 is marked applied, so its documents stay as they are"
+    assert len(runner.prompts) == (0 if when == "before" else 1)
+    assert packet() == before
+    assert env.row()["status"] == "applied"
+
+
+def test_a_change_made_before_applying_can_still_be_undone(env):
+    built(env)
+    path = env.folder() / RESUME
+    before = path.read_bytes()
+    assert revise(env, "resume", "Shorter")[0].status == "revised"
+    with JobDB(env.db_path, create=False) as db, db.write():
+        db.set_fields(1, status="applied")
+    out = apply.undo(env.row(), "resume", applications=env.apps)
+    assert out.status == "undone", out.message
+    assert path.read_bytes() == before
+
+
 def test_revising_the_essay_answers_recounts_their_lengths(env):
     env.posting = Posting(POSTING, [*RESUME_FORM, ESSAY], "describe")
     out, _ = env.build(FakeRunner([Run(), Run(answers=answers(WHY))]), essays=True)

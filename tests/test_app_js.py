@@ -602,6 +602,20 @@ def test_the_review_asks_the_ai_to_change_the_piece_shown():
     assert shown["banner"] == ""
 
 
+def test_the_review_says_why_an_applied_jobs_documents_cant_be_revised():
+    def shown(**changed):
+        out = undo_views()
+        out["/api/review/12"] = [page | changed for page in out["/api/review/12"]]
+        return run_page(out, actions=[{"click": "review", "id": 12}])
+
+    kept = "#12 is marked applied, so its documents stay as they are"
+    applied = shown(status="applied", kept=kept)
+    assert applied["reviewRevise"] == {"disabled": True, "request": True, "kept": kept}
+    assert applied["reviewUndo"] == {"shown": True, "disabled": False}
+    ready = shown(kept="")
+    assert ready["reviewRevise"] == {"disabled": False, "request": False, "kept": ""}
+
+
 def ended_revise_views(result: dict, state: str) -> dict:
     """#12's review, whose change request runs and ends before the page's first look at its
     runs: the page never sees it run."""

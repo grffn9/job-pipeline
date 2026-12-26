@@ -147,8 +147,6 @@ _POSTING_CHARS = 12_000
 _UPLOAD_CHARS = 30_000
 _QUESTION_CHARS = 600
 _MAX_QUESTIONS = 20
-# The statuses a packet may be built over; any other means the person has moved past it.
-_BUILDABLE = ("new", "ready", "skipped")
 TASK = "read_posting"  # the router's untrusted, tool-free task: text is only read, never acted on
 UPLOAD_DIR = "uploads"
 UPLOAD_EXTENSIONS = (".docx", ".pdf", ".txt")
@@ -304,12 +302,9 @@ def _need_free(packet_dir: Path, job_id: int, working: Working | None) -> None:
 def _need_unsent(packet_dir: Path, row: Mapping) -> None:
     """Refuse (409) to change the packet of a job the person has already applied to: checked
     before the AI is asked, and again under the packet's lock."""
-    status = row.get("status") or "new"
-    if status not in _BUILDABLE and any(b is not None for b in _pieces(packet_dir).values()):
-        raise _Refusal(
-            HTTPStatus.CONFLICT,
-            f"#{row['id']} is marked {status}, so its documents stay as they are",
-        )
+    why = apply.kept_as_sent(row)
+    if why and any(b is not None for b in _pieces(packet_dir).values()):
+        raise _Refusal(HTTPStatus.CONFLICT, why)
 
 
 def _posting_text(
@@ -1315,7 +1310,7 @@ def _generate(
                 for name in dropped:
                     (packet_dir / name).unlink(missing_ok=True)
                 with _open_db(root) as db:
-                    if not db.mark_ready(job_id, packet_dir.name, expect=_BUILDABLE):
+                    if not db.mark_ready(job_id, packet_dir.name, expect=apply.BUILDABLE):
                         with db.write():
                             db.set_fields(job_id, packet=packet_dir.name)
                     updated_row = db.get(job_id)

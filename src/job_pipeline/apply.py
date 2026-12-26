@@ -1340,6 +1340,17 @@ def build(
 
 
 REVISABLE = {"resume": "resume", "letter": "cover letter", "answers": "essay answers"}
+# The statuses a packet may be written over; any other means the person has moved past it.
+BUILDABLE = ("new", "ready", "skipped")
+
+
+def kept_as_sent(row: Mapping) -> str:
+    """Why the AI may not change the documents of a job the person has already applied to (or
+    moved further on): they are the record of what was sent. "" while it may."""
+    status = row.get("status") or "new"
+    if status in BUILDABLE:
+        return ""
+    return f"#{row['id']} is marked {status}, so its documents stay as they are"
 
 
 _PIECE_SUFFIX = {"resume": "_Resume.docx", "letter": "_Cover_Letter.docx"}
@@ -1832,7 +1843,7 @@ def revise(
     """Change one piece of a job's built packet (its resume, cover letter or essay answers) as
     the applicant asks in request, from the page's review. The packet keeps its status; its
     .lock keeps a build out meanwhile. Outcome "revised", or "failed" with why (the file is
-    then as it was)."""
+    then as it was), as for a job marked applied by now (kept_as_sent)."""
     out = Outcome(row["id"], "failed")
     request = (request or "").strip()
     if piece not in REVISABLE:
@@ -1865,6 +1876,7 @@ def revise(
         out.message = why
         return out
     try:
+        job.need_unsent()
         file = piece_file(folder, piece, person)  # once the lock is held: no rename moves it now
         if not plain_file(folder / file):
             out.message = f"the packet has no {REVISABLE[piece]} to revise"
@@ -2644,6 +2656,15 @@ class _Job:
             answered = list(zip(questions, [*answers, *[""] * len(questions)], strict=False))
         return self._run(kind, prompt_name, output, resume, answered=answered)
 
+    def need_unsent(self) -> None:
+        """Fail once the job is marked applied, or further on, as the database has it now."""
+        try:
+            row = self.db.get(self.id)
+        except JobNotFound:  # removed meanwhile
+            row = self.row
+        if why := kept_as_sent(row):
+            raise _Failed(why)
+
     def revise(self, piece: str, file: str, request: str) -> Outcome:
         """Change file, the packet's piece, as the applicant asked: run its prompt on it in
         revise mode, check what it saved as a build does (a readable document, held to one
@@ -2684,6 +2705,7 @@ class _Job:
             self._review([(kind, file, text)])
             if piece == "answers":
                 self._review_drafts(drafts)
+            self.need_unsent()  # it may have been marked applied while the agent worked
             _keep_version(self.folder, file, before)
             self._note_revision(piece, request)
         except BaseException:
