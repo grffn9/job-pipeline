@@ -14,9 +14,11 @@ import re
 import tempfile
 import zipfile
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import date, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -71,6 +73,9 @@ class ImportResult:
     merged: int = 0  # rows already in the database that gained values from the workbook
     deleted: bool = False
     warnings: list[str] = dc_field(default_factory=list)
+    removed: list[int] = dc_field(default_factory=list)  # removed jobs whose rows were left out
+    # Rows taken to be a job whose title or company was corrected (_corrected), in words
+    corrected: list[str] = dc_field(default_factory=list)
 
 
 def _text(v) -> str:
@@ -321,22 +326,60 @@ def _key(rec: dict) -> tuple[str, str, str]:
 
 
 def _pair(rows: list[dict], db: JobDB) -> list[tuple[dict, dict | None]]:
-    """Match each workbook row to its own database row: same link, company and title, taken
-    in order, so repeated rows in the workbook each get a row of their own."""
-    pools: dict[tuple, list[dict]] = defaultdict(list)
-    for r in sorted(db.list(), key=lambda r: r["id"]):
-        pools[_key(r)].append(r)
-    out: list[tuple[dict, dict | None]] = []
-    for rec in rows:
-        pool = pools[_key(rec)]
-        if not pool:
-            out.append((rec, None))
-            continue
-        # A row that already holds all of this workbook row's values is its own; else the
-        # first free one. So sorting the workbook between imports doesn't swap values.
-        i = next((i for i, cur in enumerate(pool) if not _present(rec, cur)), 0)
-        out.append((rec, pool.pop(i)))
-    return out
+    """Match each workbook row to its own database row, removed ones included: same link,
+    company and title, so repeated rows in the workbook each get a row of their own; else one
+    the person has corrected since (_corrected)."""
+    jobs = sorted([*db.list(), *db.list(removed=True)], key=lambda r: r["id"])
+    found: dict[int, dict] = {}  # workbook row's index: its database row
+    same: dict[tuple, list[dict]] = defaultdict(list)
+    for cur in jobs:
+        same[_key(cur)].append(cur)
+    _claim(((i, rec, cur) for i, rec in enumerate(rows) for cur in same[_key(rec)]), found)
+    taken = {cur["id"] for cur in found.values()}
+    fixed = [r for r in jobs if r["id"] not in taken and (r["edited"] or r["original_url"])]
+    left = [(i, rec) for i, rec in enumerate(rows) if i not in found]
+    _claim(((i, rec, cur) for i, rec in left for cur in fixed if _corrected(rec, cur)), found)
+    return [(rec, found.get(i)) for i, rec in enumerate(rows)]
+
+
+def _claim(pairs: Iterable[tuple[int, dict, dict]], found: dict[int, dict]) -> None:
+    """Give each workbook row (by index) one of the database rows it could be, the best fits
+    first: the likest title and company, then the row that already holds the most of its values
+    (so sorting the workbook between imports doesn't swap values), then a job that wasn't
+    removed."""
+
+    def fit(pair: tuple[int, dict, dict]) -> tuple:
+        i, rec, cur = pair
+        a, b = (f"{norm(r['title'])}\n{norm(r['company'])}" for r in (rec, cur))
+        alike = 1.0 if a == b else SequenceMatcher(None, a, b).ratio()
+        missing = bool(_present(rec, cur))
+        values = sum(bool(rec.get(f)) for f in MERGE_FIELDS) + len(_lines(rec.get("notes")))
+        return (-alike, 0 if missing else -values, missing, bool(cur["removed"]), i, cur["id"])
+
+    taken: set[int] = set()
+    for i, _, cur in sorted(pairs, key=fit):
+        if i not in found and cur["id"] not in taken:
+            found[i] = cur
+            taken.add(cur["id"])
+
+
+def _differ(rec: dict, cur: dict) -> list[str]:
+    """Which of title and company a workbook row and a database row don't share."""
+    return [f for f in ("title", "company") if norm(rec[f]) != norm(cur[f])]
+
+
+def _corrected(rec: dict, cur: dict) -> bool:
+    """Whether cur may be this workbook row's job after the person corrected it. The link must be
+    the job's own or the one it had before (original_url). A title or company may differ only
+    where the person corrected it: which one it had before isn't recorded. So another title under
+    a shared link (a board's front page) is another job while that job's title is as it came."""
+    url, edited = _key(rec)[0], cur["edited"]
+    was = cur["original_url"]  # "" also for a job that had no link before its correction
+    if url != cur["url"] and not (url == was and (url or "url" in edited)):
+        return False
+    differ = _differ(rec, cur)
+    # With no link to go by, one of them must be the same.
+    return all(f in edited for f in differ) and (bool(url) or len(differ) < 2)
 
 
 def _lines(text) -> list[str]:
@@ -400,37 +443,50 @@ def _merge(rec: dict, cur: dict) -> dict:
     return changes
 
 
-def import_rows(rows: list[dict], db: JobDB) -> tuple[int, int]:
-    """Insert workbook rows that have no database row yet and merge the rest.
-    Returns (added, merged)."""
-    added = merged = 0
+def import_rows(rows: list[dict], db: JobDB) -> ImportResult:
+    """Insert workbook rows that have no database row yet and merge the rest. The row of a job
+    the person removed is left out, as a scan leaves it out: the job keeps the row's values and
+    stays removed."""
+    result = ImportResult(rows=len(rows), added=0)
     with db.write():
         for rec, cur in _pair(rows, db):
             if cur is None:
                 db.insert(**rec)
-                added += 1
-            elif changes := _merge(rec, cur):
-                db.set_fields(cur["id"], **changes)
-                merged += 1
-    return added, merged
+                result.added += 1
+                continue
+            if differ := _differ(rec, cur):
+                result.corrected.append(
+                    f"{rec['_where']}: '{rec['title']}' at {rec['company']} was taken to be "
+                    f"#{cur['id']} '{cur['title']}' at {cur['company']}, which you corrected (if "
+                    f"it is another job, run `job-pipeline update {cur['id']} --unmark "
+                    f"{','.join(differ)}` and import again)"
+                )
+            changes = _merge(rec, cur)
+            if cur["removed"]:  # to put it back instead: changes["removed"] = ""
+                result.removed.append(cur["id"])
+            elif changes:
+                result.merged += 1
+            db.set_fields(cur["id"], **changes)
+    return result
 
 
 def import_xlsx(path: Path, db: JobDB, delete: bool = False) -> ImportResult:
     """Copy every row of the old Excel log into the database. Re-running adds nothing.
 
-    With delete=True the workbook is deleted, but only when nothing was left unread and every
-    value of every row is in the database.
+    With delete=True the workbook is deleted, but only when nothing was left unread, every value
+    of every row is in the database and no row was matched to a job whose title or company the
+    person corrected (it could be another job under the same link).
     """
     path = Path(path)
     if not path.exists():
         raise DBError(f"Workbook not found: {path}")
     rows, warnings = read_rows(path)
-    added, merged = import_rows(rows, db)
-    result = ImportResult(rows=len(rows), added=added, merged=merged, warnings=warnings)
+    result = import_rows(rows, db)
+    result.warnings = warnings
     if not delete:
         return result
 
-    problems = list(warnings)
+    problems = [*warnings, *result.corrected]
     for rec, cur in _pair(rows, db):
         if cur is None:
             problems.append(f"{rec['_where']}: row is not in the database")

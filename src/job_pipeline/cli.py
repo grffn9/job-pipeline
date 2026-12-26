@@ -843,6 +843,14 @@ def cmd_import_xlsx(args) -> int:
         f"{result.rows} rows read, {result.added} added, {result.merged} existing jobs updated "
         f"in {db.path}"
     )
+    if result.removed:
+        ids = " ".join(str(i) for i in result.removed)
+        _print(
+            f"{len(result.removed)} left out because you removed those jobs "
+            f"(`job-pipeline restore {ids}` puts them back)"
+        )
+    for c in result.corrected:
+        _print(c)
     for w in result.warnings:
         _print(f"warning: {w}")
     if result.deleted:

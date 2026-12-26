@@ -221,9 +221,21 @@ Nothing in the workbook is dropped:
   the database keeps its own and the workbook's goes to the notes. Repeated rows stay separate.
 
 Status is `interviewing` if a row has an interview date, `applied` if it has a submitted date
-(or `Yes`), else `new`. Re-running adds nothing. `--delete` removes the workbook only when
-every value of every row is in the database and nothing was left unread. Otherwise it keeps
-the workbook and lists why (for example another sheet, or a formula Excel never calculated).
+(or `Yes`), else `new`. Re-running adds nothing, even after you remove a job or correct its title,
+company or link:
+
+- A job you removed stays removed, as it does when a scan finds it again. The import says how many
+  rows it left out and the `restore` command that puts them back; any new values in those rows are
+  kept with the removed job.
+- A row is taken to be a job you corrected when it has that job's link (or the link it had before
+  you corrected it) and differs only in a title or company you corrected. The import names each
+  row it matched that way, since your old title isn't kept to check against, and how to import it
+  as a job of its own if it is one. Another title under the same link is otherwise a job of its
+  own, so two jobs that share a board's page both import.
+
+`--delete` removes the workbook only when every value of every row is in the database, nothing was
+left unread and no row was matched to a job whose title or company you corrected. Otherwise it
+keeps the workbook and lists why (for example another sheet, or a formula Excel never calculated).
 
 ## Files
 

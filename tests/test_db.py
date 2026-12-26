@@ -740,7 +740,8 @@ def test_import_xlsx_rows_into_a_v1_database(tmp_path):
         {"title": "Data Scientist", "company": "Acme", "url": "", "status": "new", "_where": "r3"},
     ]
     with JobDB(path) as db:
-        assert import_rows(rows, db) == (1, 1)
+        result = import_rows(rows, db)
+        assert (result.added, result.merged) == (1, 1)
         got = {r["title"]: r for r in db.list()}
     assert got["ML Engineer"]["notes"] == "cafe notes\nfrom xl"
     assert (got["Data Scientist"]["locations"], got["Data Scientist"]["variants"]) == ([], [])
