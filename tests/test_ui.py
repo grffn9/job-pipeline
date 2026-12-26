@@ -1063,6 +1063,42 @@ def test_a_rescan_dropped_while_it_waits_for_a_slot_never_runs():
     assert fetch.calls == ["Zeta"]
 
 
+def test_rescans_cut_short_by_a_restart_carry_on(tmp_path):
+    saved = tmp_path / "rescans.json"
+    stopped = HeldFetch()  # the server stops during Acme: this never answers
+    before = ui.CompanyScans(stopped, saved=saved)
+    before.submit(["Acme", "Zeta", "Globex", "Initech"])
+    wait_for(lambda: before.states().get("acme") == "running")
+    before.keep_only(lambda: ["Acme", "Zeta", "Globex"])  # Initech was unticked
+
+    fetch, done = HeldFetch(), []
+    scans = ui.CompanyScans(fetch, on_done=lambda name, _: done.append(name), saved=saved)
+    assert scans.resume(lambda name: name != "Zeta") == ["Acme", "Globex"]
+    assert set(scans.states()) == {"acme", "globex"}
+    fetch.release.set()
+    assert scans.wait_idle(10)
+    assert fetch.calls == done == ["Acme", "Globex"]
+    assert not saved.exists()  # over: the next restart has nothing to carry on with
+    assert ui.CompanyScans(fetch, saved=saved).resume(lambda name: True) == []
+
+
+@pytest.mark.parametrize("text", ["", "[]", "{}", '{"companies": null}', '{"companies": [1]}'])
+def test_unfinished_rescans_that_cannot_be_read_are_left(tmp_path, text):
+    saved = tmp_path / "rescans.json"
+    saved.write_text(text, encoding="utf-8")
+    scans = ui.CompanyScans(HeldFetch(hold=False), saved=saved)
+    assert scans.resume(lambda name: True) == []
+    scans.submit(["Acme"])
+    assert scans.wait_idle(10) and not saved.exists()
+
+
+def test_rescans_run_even_when_they_cannot_be_saved(tmp_path):
+    fetch = HeldFetch(hold=False)
+    scans = ui.CompanyScans(fetch, saved=tmp_path / "gone" / "rescans.json")
+    scans.submit(["Acme"])
+    assert scans.wait_idle(10) and fetch.calls == ["Acme"]
+
+
 # --- the Companies tab's list: each company, its jobs and how its scans went ---
 
 
@@ -7144,6 +7180,17 @@ def test_the_ui_resumes_a_pull_the_last_server_left_unfinished(finance_board, se
     pull = served.servers[0].app.workspace_for(FRIEND).pull
     assert pull.wait_idle(10)
     assert [c["jobs"] for c in pull.snapshot()["companies"]] == [4, 1]
+    assert not saved.exists()
+
+
+def test_the_ui_resumes_the_rescans_the_last_server_left_unfinished(finance_board, served):
+    survey_of(FRIEND, titles=["Financial Analyst"], experience="entry")
+    saved = folder_of(FRIEND) / ui.RESCANS_FILE
+    saved.write_text(json.dumps({"companies": ["Fidelity"]}), encoding="utf-8")
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    ws = served.servers[0].app.workspace_for(FRIEND)
+    assert ws.company_scans.wait_idle(10)
+    assert ws.book.entry("Fidelity")["scan"]["jobs"] == 1
     assert not saved.exists()
 
 

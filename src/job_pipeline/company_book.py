@@ -8,6 +8,7 @@ data takes it too."""
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -36,6 +37,7 @@ VERSION = 1
 NOTES_LIMIT = TEXT_LIMIT  # characters in one company's notes
 SCAN_KEYS = ("state", "jobs", "source", "message")  # a pull's outcome (onboarding.outcome)
 DAY = 24 * 60 * 60  # seconds
+SAVE_AGAIN = (1.0, 5.0)  # seconds before each further try at saving a scan's outcome
 
 
 def _blank() -> dict:
@@ -122,6 +124,7 @@ class CompanyBook:
         self.folder = Path(folder)
         self.clock = clock
         self._lock = threading.Lock()
+        self._unsaved: dict[str, dict] = {}  # norm(name) -> a scan that couldn't be saved
         self.survey = survey if survey is not None else Onboarding(self.folder)
 
     @property
@@ -183,13 +186,17 @@ class CompanyBook:
             self._write(self._read())
 
     def entries(self) -> dict[str, dict]:
-        """Every company's {"notes", "scan"}, by its matching key (db.norm of its name)."""
+        """Every company's {"notes", "scan"}, by its matching key (db.norm of its name). A scan
+        whose outcome couldn't be saved (keep_scan) shows as failed, saying so."""
         with self._lock:
-            return {
+            found = {
                 k: _public_entry(v)
                 for k, v in self._read().items()
                 if v.get("notes") or v.get("scan")
             }
+            for key, scan in self._unsaved.items():
+                found[key] = found.get(key, _blank()) | {"scan": dict(scan)}
+            return found
 
     def entry(self, name: str) -> dict:
         """One company's {"notes": text, "scan": its last outcome with "at", or None}."""
@@ -220,6 +227,33 @@ class CompanyBook:
             companies = self._read()
             companies.setdefault(norm(name), _blank())["scan"] = scan
             self._write(companies)
+
+    def keep_scan(self, name: str, outcome: Mapping) -> None:
+        """record_scan for a scan run in the background: tried again (SAVE_AGAIN) when the file
+        can't be written, and if it still can't, entries() shows the company as failed with the
+        reason, until its next scan is kept or the server restarts. Without this the company
+        would look as if it had never been scanned."""
+        for wait in (*SAVE_AGAIN, None):
+            try:
+                self.record_scan(name, outcome)
+            except (OSError, OnboardingError) as e:
+                if wait is not None:
+                    time.sleep(wait)
+                    continue
+                logging.getLogger(__name__).exception("couldn't save how %s's scan went", name)
+                went = str(outcome.get("message") or "").strip() or "the scan ended"
+                why = redact.paths(str(e)) or type(e).__name__
+                scan = {k: outcome.get(k) for k in SCAN_KEYS} | {
+                    "state": "failed",
+                    "message": f"{went}, but this result couldn't be saved: {why}",
+                    "at": self.clock(),
+                }
+                with self._lock:
+                    self._unsaved[norm(name)] = scan
+            else:
+                with self._lock:
+                    self._unsaved.pop(norm(name), None)
+            return
 
     @contextmanager
     def saving(self, name: str) -> Iterator[bool]:
@@ -286,6 +320,7 @@ class CompanyBook:
     def _drop(self, name: str) -> bool:
         """Drop a company's entry; whether it had one."""
         with self._changing():
+            self._unsaved.pop(norm(name), None)
             companies = self._read()
             had = companies.pop(norm(name), None) is not None
             if had:
