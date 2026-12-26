@@ -504,8 +504,9 @@ def test_the_real_bridge_starts_claude_after_the_switch_on_the_plan_alone(
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(llm.shutil, "which", REAL_WHICH)  # model_backends has to find Node
-    with pytest.raises(llm.LLMError):  # it only wrote down its environment
+    with pytest.raises(llm.LLMError) as failed:  # it only wrote down its environment
         over_openrouters_cap(tmp_path).run("p", task="classify")
+    assert said.exists(), f"claude wasn't started: {failed.value}"
     env = dict(line.split("=", 1) for line in said.read_text("utf-8").splitlines() if "=" in line)
     assert env["CLAUDE_CONFIG_DIR"] == switched
     assert KEY_OPENROUTER not in env.values()
