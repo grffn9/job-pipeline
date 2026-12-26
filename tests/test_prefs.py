@@ -786,6 +786,99 @@ def test_write_keys_rewrites_a_mapping_it_cant_splice_into(tmp_path, text):
     assert (p.filter_countries, p.drop_active_clearance) == (frozenset({"CA"}), False)
 
 
+# --- the commute table is written best tier first, whatever order the file had ---
+
+
+def test_dump_commute_puts_a_missing_earlier_tier_first(tmp_path):
+    path = write(
+        tmp_path,
+        "commute:\n  # over the bridge\n  B:   # mine\n    - Portland, ME\n"
+        "  C: ['Boston, MA']\n  # end of table\nrank: [comp]   # pay first\n",
+    )
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert load_prefs(path).tier_names == ("A", "B", "C")
+    assert path.read_text(encoding="utf-8") == (
+        "home: Arden, ME\ncommute:\n  A:\n    - Portsmouth, NH\n    - Ashford, ME\n"
+        "  # over the bridge\n  B:   # mine\n    - Portland, ME\n"
+        "  C: ['Boston, MA']\n  # end of table\nrank: [comp]   # pay first\n"
+    )
+
+
+def test_dump_commute_puts_a_missing_middle_tier_in_its_place(tmp_path):
+    path = write(
+        tmp_path, "commute:\n  A: ['Portsmouth, NH', 'Ashford, ME']\n  # far\n  C: ['Boston, MA']\n"
+    )
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert load_prefs(path).tier_names == ("A", "B", "C")
+    assert "  # far\n  C: ['Boston, MA']\n" in path.read_text(encoding="utf-8")
+
+
+def test_dump_commute_reorders_the_same_tiers_each_with_its_comments(tmp_path):
+    path = write(
+        tmp_path,
+        "home: Arden, ME\ncommute:   # drive times\n  # My tiers\n\n"
+        "  # across the river\n  B: ['Portland, ME']   # b\n\n"
+        "  # train\n  C:\n    # by the station\n    - Boston, MA\n\n"
+        "  # nearest\n  A: ['Portsmouth, NH', 'Ashford, ME']\n\n# what counts\nrank: [comp]\n",
+    )
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert load_prefs(path).tier_names == ("A", "B", "C")
+    assert path.read_text(encoding="utf-8") == (
+        "home: Arden, ME\ncommute:   # drive times\n  # My tiers\n\n"
+        "  # nearest\n  A: ['Portsmouth, NH', 'Ashford, ME']\n\n"
+        "  # across the river\n  B: ['Portland, ME']   # b\n\n"
+        "  # train\n  C:\n    # by the station\n    - Boston, MA\n\n# what counts\nrank: [comp]\n"
+    )
+
+
+def test_dump_commute_reorders_while_a_tier_is_dropped(tmp_path):
+    path = write(
+        tmp_path,
+        "commute:\n  # far\n  C: ['Boston, MA']\n  Z: ['Lowell, MA']\n"
+        "  # near\n  A: ['Dover, NH']\nrank: [comp]\n",
+    )
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    text = path.read_text(encoding="utf-8")
+    assert load_prefs(path).tier_names == ("A", "B", "C")
+    assert text.index("# near\n  A:") < text.index("  B:") < text.index("# far\n  C:")
+    assert "Lowell" not in text
+
+
+def test_dump_commute_reorders_tiers_with_spaces_and_digits_in_their_names(tmp_path):
+    path = write(
+        tmp_path,
+        "# top\ncommute:\n  # far\n  60 min: ['Boston, MA']\n  # near\n  In town: ['Dover, NH']\n",
+    )
+    tiers = {"In town": ["Dover, NH"], "60 min": ["Boston, MA"]}
+    dump_commute(path, "Arden, ME", tiers, force=True)
+    assert path.read_text(encoding="utf-8") == (
+        "home: Arden, ME\n# top\ncommute:\n  # near\n  In town: ['Dover, NH']\n"
+        "  # far\n  60 min: ['Boston, MA']\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "commute: {C: ['Boston, MA'], B: ['Portland, ME']}\n",  # flow style
+        "commute:\n  'C': ['Boston, MA']\n  \"B\": ['Portland, ME']\n",  # quoted names
+    ],
+)
+def test_dump_commute_orders_a_table_it_cant_move_line_by_line(tmp_path, table):
+    path = write(tmp_path, "# top\nrank: [comp]   # pay first\n" + table)
+    tiers = {"B": ["Portland, ME"], "C": ["Boston, MA"]}
+    dump_commute(path, "Arden, ME", tiers, force=True)
+    p = load_prefs(path)
+    assert (p.tier_names, p.rank) == (("B", "C"), ("comp",))
+    assert "# pay first" in path.read_text(encoding="utf-8")
+
+
+def test_write_keys_leaves_the_order_of_a_mapping_where_it_means_nothing(tmp_path):
+    path = write(tmp_path, NESTED)
+    write_keys(path, {"filters": {"active_clearance": True, "countries": ["US"]}}, parse_prefs)
+    assert path.read_text(encoding="utf-8") == NESTED
+
+
 def test_title_is_a_rank_key():
     assert parse_prefs({"rank": ["title", "comp"]}).rank == ("title", "comp")
 
