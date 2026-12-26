@@ -3,8 +3,8 @@
 // those definitions. Company suggestions come from an AI: like job data, every answer is only ever
 // set as text (textContent, attributes), never parsed as markup.
 //
-// It uses app.js's helpers ($, el, api, TOKEN, showTab), and keeps its own names inside this
-// function so they never clash with app.js's.
+// It uses app.js's helpers ($, el, api, TOKEN, showTab, keepTyping), and keeps its own names
+// inside this function so they never clash with app.js's.
 "use strict";
 
 (() => {
@@ -35,6 +35,8 @@
     next: null, // the first question still needed, as the server says: null once set up
     index: 0, // the screen shown: a step's index, or steps.length for the profile page
     editing: null, // the step whose answer is open for editing on the profile page
+    opened: "", // that answer as its editor opened (asText), to tell whether it was changed
+    noteBox: null, // holds the profile page's note (profileNote)
     labelId: "survey-q", // the id of the heading that names the shown question
     screen: null, // the shown question's {body, value(), valid(), base()?, save()?, refused()?}
     views: 0, // counts the server's views shown: one asked for before the last is out of date
@@ -55,6 +57,7 @@
     variantsDrafting: false, // the AI is drafting some in the background
     variantsBusy: "", // the title whose list the AI is drafting again
     variantsAdding: "", // the title a variant is being typed for
+    variantForm: null, // the form it is typed in, kept through each redraw: {title, input, form}
     variantsError: null, // {title, message}: why the last change to a title's list failed
     variantsBox: null,
     variantsTimer: null,
@@ -1732,10 +1735,12 @@
 
   function drawVariants() {
     if (!survey.variantsBox) return;
-    fill(
-      survey.variantsBox,
-      el("p", { class: "muted", text: "Scans also match these other ways to write each title:" }),
-      ...(survey.answers.titles || []).map(variantsRow),
+    keepTyping(survey.variantsBox, () =>
+      fill(
+        survey.variantsBox,
+        el("p", { class: "muted", text: "Scans also match these other ways to write each title:" }),
+        ...(survey.answers.titles || []).map(variantsRow),
+      ),
     );
   }
 
@@ -1760,6 +1765,10 @@
       survey.variantsAdding === title
         ? addVariantForm(title)
         : link("Add", `Add another way to write ${title}`, () => {
+            const open = survey.variantForm;
+            const typed = open ? open.input.value.trim() : "";
+            if (typed && !window.confirm(`Discard “${typed}”, typed for ${open.title}?`)) return;
+            survey.variantForm = null;
             survey.variantsAdding = title;
             drawVariants();
             $("#variant-new").focus();
@@ -1774,11 +1783,12 @@
   }
 
   function addVariantForm(title) {
+    if (survey.variantForm && survey.variantForm.title === title) return survey.variantForm.form;
     const input = el("input", { id: "variant-new", type: "text", maxlength: "100", "aria-label": `Another way to write ${title}` });
     const add = () => {
       if (input.value.trim()) changeVariants("add", title, input.value);
     };
-    return el(
+    const form = el(
       "form",
       {
         class: "variant-add",
@@ -1796,15 +1806,18 @@
         "aria-label": `Cancel adding to ${title}`,
         onclick: () => {
           survey.variantsAdding = "";
+          survey.variantForm = null;
           survey.variantsError = null;
           drawVariants();
         },
       }),
     );
+    survey.variantForm = { title, input, form };
+    return form;
   }
 
   // Add or remove one of title's variants, or have the AI draft its list again. A refused add
-  // keeps what was typed.
+  // keeps what was typed, as does any other change made while one is being typed.
   async function changeVariants(action, title, variant) {
     if (survey.variantsBusy) return;
     survey.variantsError = null;
@@ -1812,21 +1825,20 @@
       survey.variantsBusy = title;
       drawVariants();
     }
-    let typed = "";
     try {
       applyVariants(await api(`${VARIANTS_PATH}/${action}`, action === "draft" ? { title } : { title, variant }));
-      if (action === "add") survey.variantsAdding = "";
+      const open = survey.variantForm;
+      if (action === "add" && open && open.title === title && open.input.value === variant) {
+        survey.variantsAdding = ""; // saved as typed: its box closes
+        survey.variantForm = null;
+      }
     } catch (e) {
       survey.variantsError = { title, message: `Couldn't change this list: ${e.message}` };
-      if (action === "add") typed = variant;
     }
     survey.variantsBusy = "";
     drawVariants();
     const input = $("#variant-new");
-    if (typed && input) {
-      input.value = typed;
-      input.focus();
-    }
+    if (action === "add" && survey.variantsError && input) input.focus();
   }
 
   // While the AI drafts in the background (after the titles are saved), look again until it's done.
@@ -2013,11 +2025,15 @@
     );
   }
 
+  // A screen's answer as it stands, what is typed but not added yet included, to compare.
+  const asText = (screen) => JSON.stringify(screen.value ? screen.value() : null);
+
   // One answer open for editing in its row: the question's own screen, with Save and Cancel
   // (and Skip for a question that can be skipped). The profile page stays as it is around it.
   function editorForm(step) {
     survey.labelId = "survey-edit-q";
     survey.screen = SCREENS[step.kind](step, survey.answers[step.id]);
+    survey.opened = asText(survey.screen);
     const skip = step.optional
       ? el("button", { type: "button", class: "link", text: skipLabel(step), onclick: skipStep })
       : null;
@@ -2102,11 +2118,16 @@
     if ((await readAgain()) && idle() && JSON.stringify(survey.answers.companies) !== before) render();
   };
 
+  // One answer is open at a time: opening another over one that was changed asks first.
   async function openEditor(stepId) {
     if (survey.busy) return;
     const open = survey.editing;
     if (stepId === "companies") await readAgain(); // edit the list as it is now
     if (survey.busy || survey.editing !== open) return; // another was opened meanwhile
+    if (open && survey.screen && asText(survey.screen) !== survey.opened) {
+      const { label } = currentStep();
+      if (!window.confirm(`Discard your unsaved changes to ${label}?`)) return;
+    }
     survey.editing = stepId;
     render("#survey-edit-q");
   }
@@ -2157,7 +2178,21 @@
       survey.profileSync = { ...(survey.profileSync || {}), error: `Couldn't use your answers: ${e.message}` };
     }
     survey.busy = false;
-    render();
+    if (survey.editing || survey.variantsAdding) drawNote(); // never under someone typing
+    else render();
+  }
+
+  // Draw the note alone, the rest of the profile page left as it is.
+  function drawNote() {
+    const box = survey.noteBox;
+    if (!box) return;
+    const at = document.activeElement;
+    const focused = at && box.contains(at);
+    const note = profileNote();
+    box.hidden = !note;
+    fill(box, note);
+    const target = focused && ($("#use-answers") || $("#survey-edit-q") || $("#survey-q"));
+    if (target) target.focus({ preventScroll: true }); // its button is gone
   }
 
   // What a finished survey couldn't put into the preferences jobs are ranked by: an error,
@@ -2217,12 +2252,14 @@
     survey.screen = null;
     survey.labelId = "survey-q";
     const sections = summarySections(); // builds the open editor, if any
+    survey.noteBox = el("div");
+    drawNote();
     const card = el(
       "div",
       { class: "survey-card profile" },
       el("h1", { class: "survey-q", id: "survey-q", tabindex: "-1", text: "Your profile" }),
       el("p", { class: "survey-help", text: "Your answers are saved. Edit any of them here." }),
-      profileNote(),
+      survey.noteBox,
       overview(),
       sections,
       commutePanel(),

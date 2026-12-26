@@ -1,7 +1,7 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
 //   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>" | "wait", ...],
-//    fake_timers?: bool, connected?: bool}
+//    fake_timers?: bool, connected?: bool, confirm?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
 // path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again;
 // {"fails": message} refuses the request with that error; {"held": view} answers view only at a
@@ -9,7 +9,8 @@
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label (nothing happens in an inert part of the page), "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, "check:<id>" ticks or unticks the checkbox with that id, and "set:<id>=<value>" types value into the input with that id.
-// "profile" opens the Profile tab again (window.refreshProfile).
+// "profile" opens the Profile tab again (window.refreshProfile). `confirm` is what every
+// window.confirm answers; the output's `confirms` is what each asked.
 // With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round), or a "timer" action, which runs only the
 // oldest one, as two set a moment apart fire; without, timers are real. The output's
@@ -130,7 +131,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, actions, fake_timers: fakeTimers, connected: on } = JSON.parse(input);
+  const { script, views, actions, fake_timers: fakeTimers, connected: on, confirm = false } = JSON.parse(input);
   connected = Boolean(on);
   const pending = new Map();
   let timerId = 0;
@@ -175,7 +176,12 @@ async function main() {
   };
   let reloads = 0;
   const progress = [];
+  const confirms = [];
   const window = {
+    confirm: (text) => {
+      confirms.push(text);
+      return confirm;
+    },
     jobPipeline: { scanSelected: async () => void scans++, loadJobs: async () => void reloads++ },
     showPullProgress: (p) => void progress.push(p),
   };
@@ -187,6 +193,7 @@ async function main() {
     api,
     fetch,
     TOKEN: "t",
+    keepTyping: (_box, redraw) => redraw(), // app.js's; the focus is that page's tests' matter
     setTimeout: later,
     clearTimeout: cancel,
     console,
@@ -299,7 +306,7 @@ async function main() {
   // Every text or url input on the shown question, by id, with what it holds.
   const inputs = {};
   for (const n of root.walk()) {
-    if (n.tag === "input" && n.attrs.id && ["text", "url", "email"].includes(n.attrs.type || "text")) {
+    if (["input", "textarea"].includes(n.tag) && n.attrs.id && ["text", "url", "email"].includes(n.attrs.type || "text")) {
       inputs[n.attrs.id] = n.value !== "" ? n.value : n.attrs.value == null ? "" : String(n.attrs.value);
     }
   }
@@ -323,6 +330,7 @@ async function main() {
       text: texts.join(" | "),
       calls,
       posted,
+      confirms,
       scans,
       notes,
       summary,
