@@ -211,6 +211,8 @@ Nothing in the workbook is dropped:
 - Merged cells, formula results and links stored as hyperlinks are read as Excel shows them.
 - Charts, images, shapes and pivot tables can't be imported, and cell colours and other
   formatting aren't kept. A workbook with any of the first four is never deleted.
+- A comment on a header cell belongs to no job, so it isn't imported: the import warns about it, and
+  `--delete` keeps the workbook.
 - A row the scanner already added is filled in rather than duplicated. If both have a value,
   the database keeps its own and the workbook's goes to the notes. Repeated rows stay separate.
 
