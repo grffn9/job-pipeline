@@ -50,7 +50,8 @@ async function main() {
   );
   const token = "page-token";
   elements.set('meta[name="job-pipeline-token"]', { content: token });
-  const location = { pathname: "/account", search, hash: "" };
+  const assigned = []; // where the page sent the browser
+  const location = { pathname: "/account", search, hash: "", assign: (url) => assigned.push(url) };
   const errors = [];
   const fetch = async (path, options = {}) => {
     const { method = "GET", body, headers } = options;
@@ -90,7 +91,14 @@ async function main() {
     throw new Error(elements.get("#account-error").textContent);
   }
   const views = [view()];
-  for (const { provider, button, key, cap } of actions) {
+  for (const { provider, button, key, cap, press } of actions) {
+    if (press) { // a button of the page's own, by its id
+      elements.get("#" + press).listeners.click();
+      await settle();
+      const error = elements.get("#account-error");
+      views.push({ assigned: [...assigned], error: error.hidden ? "" : error.textContent });
+      continue;
+    }
     const card = providers.children.find((node) => node.attrs["data-provider"] === provider);
     const nodes = [...card.walk()];
     const control = nodes.find((node) => node.tag === "button" && node.textContent === button);

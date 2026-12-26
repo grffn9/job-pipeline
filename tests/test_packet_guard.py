@@ -230,9 +230,9 @@ def test_undo_brings_back_pieces_generate_was_told_to_leave_out(packet):
         assert (packet_dir / file).read_bytes() == before[file]
 
 
-@pytest.mark.parametrize("route", ["generate", "tailor"])
+@pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("when", ["before", "during"])
-def test_generate_leaves_an_applied_jobs_packet_alone(packet, route, when):
+def test_every_write_leaves_an_applied_jobs_packet_alone(packet, route, when):
     folder, job_id, packet_dir = packet
     before = snapshot(packet_dir)
 
@@ -253,11 +253,12 @@ def test_generate_leaves_an_applied_jobs_packet_alone(packet, route, when):
     assert job(folder, job_id)["status"] == "applied"
 
 
-def test_an_applied_job_with_no_packet_can_still_get_one(tmp_path):
+@pytest.mark.parametrize("route", ["generate", "questions"])
+def test_an_applied_job_with_no_packet_can_still_get_one(tmp_path, route):
     folder, job_id = _setup_user(tmp_path, "alice")
     with JobDB(folder / "jobs.db", create=False) as db, db.write():
         db.set_fields(job_id, status="applied")
-    assert write("generate", folder, job_id, FakeAI(REPLY))[0] == HTTPStatus.OK
+    assert write(route, folder, job_id, FakeAI(REPLY))[0] == HTTPStatus.OK
     assert job(folder, job_id)["status"] == "applied"
 
 

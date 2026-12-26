@@ -316,7 +316,9 @@ What it fills:
 
 - Name, email, phone and links, by the board's own field keys (Greenhouse `first_name`, Lever
   `name` and `urls[LinkedIn]`, Ashby `_systemfield_name`, Workable `firstname`, ...) and, for a
-  board's custom questions, by label ("LinkedIn Profile", "Phone Number").
+  board's custom questions, by label ("LinkedIn Profile", "Phone Number"). A link question
+  that may want someone else's link, or one particular page ("Current employer website",
+  "Reference's LinkedIn profile", "Link to GitHub project you admire"), is left for you.
 - Your `location` in Lever's and Ashby's location fields and in questions about where you live
   now ("Where are you currently located?", "What is the address from which you plan on
   working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
@@ -428,6 +430,9 @@ build goes on with the form unread (notes.md flags `application form read stoppe
 step right after reads the form again first, handing that step to you as above and checking its
 AI rule before it fills. Essays aren't drafted for that build, since its form wasn't read; a
 later build with `--agent-fill` reads it on the same profile, where you're now signed in.
+When the agent itself ends with an error (a refused key, say), the build goes on the same way
+(notes.md flags `application form read failed`, with the agent's message), and a form that can't
+be read before its fill isn't filled: the run says why.
 
 **Agent lockdown & safety constraints**:
 - **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the

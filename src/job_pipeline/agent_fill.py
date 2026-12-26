@@ -29,7 +29,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import agent, browser_proxy, forms
+from . import agent, browser_proxy, forms, redact
 from .agent import AgentSpec
 from .applicant import Applicant
 from .claude_login import ANSI
@@ -457,6 +457,19 @@ def _resume_status(output: str) -> str:
     return UNKNOWN
 
 
+def _options(value: Any) -> list[str]:
+    """A field's choices as the agent gave them: a list, or all of them in one piece of text,
+    which is kept whole. Anything else (true, a number) names none."""
+    if isinstance(value, str):
+        value = [value.strip()] if value.strip() else []
+    return [str(o) for o in value] if isinstance(value, list) else []
+
+
+def _required(value: Any) -> bool:
+    """Whether the agent said a field is required, also when it wrote the answer as text."""
+    return str(value).strip().lower() in ("true", "yes", "required", "1")
+
+
 def parse_form_response(output: str) -> tuple[list[forms.Field], str, str | None]:
     """Parse the agent's form-reading response into (fields, page_text, blocker)."""
     blocker = _blocker(output)
@@ -471,7 +484,7 @@ def parse_form_response(output: str) -> tuple[list[forms.Field], str, str | None
                 for item in data:
                     if isinstance(item, dict) and "label" in item:
                         desc = str(item.get("description") or "")
-                        options = [str(o) for o in item.get("options") or []]
+                        options = _options(item.get("options"))
                         if options and not desc:
                             desc = f"Options: {', '.join(options)}"
                         elif options:
@@ -480,7 +493,7 @@ def parse_form_response(output: str) -> tuple[list[forms.Field], str, str | None
                             forms.Field(
                                 label=str(item.get("label") or ""),
                                 kind=str(item.get("kind") or "short"),
-                                required=bool(item.get("required", False)),
+                                required=_required(item.get("required")),
                                 key=str(item.get("key") or ""),
                                 description=desc,
                             )
@@ -507,6 +520,18 @@ class AgentFillResult:
     resume: str = ""
 
 
+class ReadFailed(LLMError):
+    """The browser agent ended with an error, so the form was never read. The message says why,
+    without keys or server paths, as the page and notes.md show it."""
+
+
+def _failure(res: agent.RunResult) -> str:
+    """What to tell the person of a run that ended with an error, from its last line."""
+    said = (redact.paths(redact.saved(_plain(text))) for text in (res.err, res.out))
+    last = next(filter(None, map(agent.last_line, said)), "")
+    return f"the browser agent exited with code {res.returncode}{last and ': ' + last}"
+
+
 def read_form(
     url: str,
     spec: AgentSpec,
@@ -519,7 +544,8 @@ def read_form(
 ) -> tuple[list[forms.Field], str, str | None]:
     """Run the browser agent to read the application form at url; visible False runs its
     browser headless (a server's read, with no screen to show it on), and resumed is the
-    blocker the person cleared since the last run."""
+    blocker the person cleared since the last run. ReadFailed when the agent ends with an error,
+    unless it says it stopped on a blocker."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     argv = agent_fill_argv(spec, cfg_file, read_only=True)
@@ -540,7 +566,10 @@ def read_form(
     if res.timed_out:
         return [], "", "timed out while reading the application form"
 
-    return parse_form_response(res.out)
+    fields, page_text, blocker = parse_form_response(res.out)
+    if blocker is None and res.returncode != 0:
+        raise ReadFailed(_failure(res))
+    return fields, page_text, blocker
 
 
 def _uploads(folder: Path, resume: Path, letter: Path | None) -> tuple[Path, Path | None]:

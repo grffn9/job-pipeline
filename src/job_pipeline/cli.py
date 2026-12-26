@@ -1096,6 +1096,7 @@ def cmd_read_form(args) -> int:
         _print(f"  ↗ {label}: reading {url} with the browser agent (Claude Code + Playwright MCP)")
         stamp = f"{datetime.now():%H%M%S}"
         log_dir = _runs_root() / date.today().isoformat() / f"read-form-{args.id}-{stamp}"
+        logs = f"    What the agent was told and said is in {log_dir / 'agent_read'}"
         try:
             with agent.hangup_interrupts():
                 fields, page_text, blocker = agent_fill.read_form(
@@ -1110,10 +1111,13 @@ def cmd_read_form(args) -> int:
         except KeyboardInterrupt:
             _print("Stopped.")
             return 130
+        except agent_fill.ReadFailed as e:
+            _print(logs)
+            return failed(label, str(e))
         except (llm.LLMError, OSError) as e:
             return failed(label, f"the browser agent couldn't run: {e}")
         if blocker or not fields:
-            _print(f"    What the agent was told and said is in {log_dir / 'agent_read'}")
+            _print(logs)
         if blocker:
             return failed(label, f"the browser agent stopped at {blocker}")
         if not fields:
@@ -3489,8 +3493,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="copy this setup's job database, packets and prefs into one ui account",
         description="Copy the job database (--db), the applications folder and the prefs file "
         "into the `job-pipeline ui` account that signs in with EMAIL (or the service token "
-        "--token names), so it starts with them. Run it once, before that account has jobs or "
-        "packets of its own; the originals are left as they are.",
+        "--token names), so it starts with them. Run it once, before that account has jobs "
+        "(removed ones count), packets or interview prep of its own; the originals are "
+        "left as they are.",
     )
     ia.add_argument("email", metavar="EMAIL", nargs="?", help="the account's sign-in email")
     ia.add_argument("--token", metavar="NAME", help=TOKEN_ACCOUNT_HELP)

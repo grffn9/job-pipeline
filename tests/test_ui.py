@@ -7137,6 +7137,21 @@ def test_import_account_refuses_an_account_with_jobs(tmp_path, capsys):
     assert "already has 1 job" in capsys.readouterr().out
 
 
+def test_import_account_says_why_it_refuses_an_account_whose_jobs_are_all_removed(tmp_path, capsys):
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        insert(db, title="My old job")
+    folder = folder_of({"email": "me@example.com"})
+    with JobDB(folder / "jobs.db") as db:
+        insert(db, title="Removed here")
+        db.remove(1, "2026-01-02")
+    assert cli.main(["import-account", "me@example.com", "--db", str(db_path)]) == 1
+    out = capsys.readouterr().out
+    assert "already has 1 removed job in" in out and "nothing was copied" in out
+    with JobDB(folder / "jobs.db", create=False) as db:
+        assert [r["title"] for r in db.list(removed=True)] == ["Removed here"]
+
+
 def test_import_account_needs_an_email(capsys):
     assert cli.main(["import-account", "not-an-email"]) == 2
     out = capsys.readouterr().out
@@ -9894,7 +9909,10 @@ def test_the_days_first_restore_backs_up_the_database(site):
         "https://www.glassdoor.com/job-listing/ml-engineer-acme-JV_IC1154532.htm",
         "https://www.ziprecruiter.com/c/Acme/Job/Tech/-in-Denver,CO",
         "https://example.com/privacy",
+        "https://example.com/privacy-policy",
+        "https://example.com/terms-of-use",
         "https://facebook.com/acme/jobs",
+        "https://discord.com/invite/jobs",
         "javascript:alert(1)",
     ],
 )
@@ -9950,6 +9968,21 @@ def test_api_add_accepts_resolved_aggregator_redirect_and_ats_url(site):
             {"company": "Acme", "title": "Control Tech", "url": bad_url},
         )
         assert status == 400 and "aggregator" in bad["error"].lower()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://careers.example.com/careers/privacy-engineer",
+        "https://acme.wd1.myworkdayjobs.com/Careers/job/Boston/Privacy-Engineer_R1",
+        "https://www.cloudflare.com/careers/jobs/123",
+    ],
+)
+def test_api_add_accepts_a_job_whose_link_looks_like_a_policy_or_social_page(site, url):
+    status, _, data = post(
+        site, "/api/add", {"company": "Acme", "title": "Privacy Engineer", "url": url}
+    )
+    assert status == 201 and data["job"]["url"] == url
 
 
 def test_api_add_without_url_still_works_after_setup(site):

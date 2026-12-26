@@ -48,6 +48,7 @@ from . import (  # noqa: F401  (verifies TLS with the OS trust store, as every f
     http,
     model_backends,
     plans_agent,
+    prep_file,
 )
 from .db import DBError, JobDB
 from .file_lock import locked
@@ -1402,6 +1403,14 @@ def _job_count(db: Path) -> int:
         return len(jobs.list())
 
 
+def _own_jobs(db: Path) -> str:
+    """The jobs an account's database holds, in words, the ones it removed counted too: they
+    are still its history, and `restore` puts them back. "" when it has none."""
+    with JobDB(db, create=False) as jobs:
+        counts = [(len(jobs.list()), "job"), (len(jobs.list(removed=True)), "removed job")]
+    return " and ".join(_plural(n, word) for n, word in counts if n)
+
+
 def _copy_database(source: Path, target: Path) -> None:
     """A consistent copy of a live SQLite database, through SQLite's own backup."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1422,24 +1431,35 @@ def import_files(
 ) -> list[str]:
     """Copy a job database, its packet folders and a prefs file into an account that has none
     of its own yet; what was copied, for the person to read. The sources are left as they
-    are. AccountError, before anything is copied, when the account already has jobs or
-    packets, or when there is no database to copy."""
+    are. AccountError, before anything is copied, when the account already has jobs (removed
+    ones too), packets or interview prep, or when there is no database to copy."""
     db = Path(db)
     if not db.is_file():
         raise AccountError(f"No job database at {db}")
     if paths.db.is_file():
         try:
-            jobs = _job_count(paths.db)
+            own = _own_jobs(paths.db)
         except DBError as e:
             raise AccountError(f"can't read the account's database {paths.db}: {e}") from e
-        if jobs:
+        if own:
             raise AccountError(
-                f"the account already has {jobs} job{'s' if jobs != 1 else ''} in {paths.db}; "
+                f"the account already has {own} in {paths.db}, which the import would replace; "
                 "nothing was copied"
             )
     if paths.applications.is_dir() and any(paths.applications.iterdir()):
         raise AccountError(
             f"the account already has packets in {paths.applications}; nothing was copied"
+        )
+    # Prep is kept by job id, so what an earlier job left would show under an imported one.
+    prep = paths.db.with_name(prep_file.STORE_FILE)
+    try:
+        saved = prep_file.read(prep)
+    except OSError as e:
+        raise AccountError(f"can't read the account's interview prep {prep}: {e}") from e
+    if saved:
+        raise AccountError(
+            f"the account already has interview prep in {prep}, which would show under the "
+            "imported jobs; nothing was copied. Move that file out of the folder, then import again"
         )
     paths.prepare()
     _copy_database(db, paths.db)
