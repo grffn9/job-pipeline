@@ -9,6 +9,7 @@
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, "check:<id>" ticks or unticks the checkbox with that id, and "set:<id>=<value>" types value into the input with that id.
+// "profile" opens the Profile tab again (window.refreshProfile).
 // With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round), or a "timer" action, which runs only the
 // oldest one, as two set a moment apart fire; without, timers are real. The output's
@@ -188,6 +189,8 @@ async function main() {
       for (const fn of due) fn();
     } else if (action === "release") {
       for (const answer of held.splice(0)) answer();
+    } else if (action === "profile") {
+      window.refreshProfile();
     } else if (action === "timer") {
       const [id, fn] = [...pending][0] || [];
       pending.delete(id);

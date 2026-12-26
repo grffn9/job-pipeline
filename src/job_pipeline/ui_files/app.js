@@ -5000,6 +5000,7 @@ function showTab(name) {
   for (const section of document.querySelectorAll(".tab")) {
     section.hidden = section.id !== `tab-${name}`;
   }
+  if (name === "setup" && state.opened && window.refreshProfile) window.refreshProfile();
   if (name === "companies" && state.opened) loadCompanies();
   if (name === "interviews" && state.opened) loadInterviews();
 }

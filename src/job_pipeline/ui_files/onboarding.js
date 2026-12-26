@@ -36,7 +36,8 @@
     index: 0, // the screen shown: a step's index, or steps.length for the profile page
     editing: null, // the step whose answer is open for editing on the profile page
     labelId: "survey-q", // the id of the heading that names the shown question
-    screen: null, // the shown question's {body, value(), valid(), save()?, refused()?}
+    screen: null, // the shown question's {body, value(), valid(), base()?, save()?, refused()?}
+    views: 0, // counts the server's views shown: one asked for before the last is out of date
     busy: false,
     pickTimer: null, // submits the shown question a moment after its one choice is picked
     pull: null,
@@ -70,6 +71,7 @@
 
   function applyView(view) {
     if (!view) return;
+    survey.views += 1;
     Object.assign(survey, {
       steps: view.steps,
       answers: view.answers,
@@ -463,6 +465,11 @@
     const fromSuggested = () => (survey.suggested ? survey.suggested.companies.map((c) => entry(c, true)) : []);
     // Kept and saved best match first, which the slider ticks from; shown by name.
     let list = Array.isArray(answer) ? answer.map((c) => ({ ...c })) : fromSuggested();
+    // The list as shown first, sent with the save: the server makes only the changes from it, so
+    // one changed since (on the Companies tab, in another tab) keeps those changes. A company
+    // typed in is left out of it: it is wanted even if it was removed meanwhile.
+    const base = list.map((c) => ({ ...c }));
+    const typedIn = new Set();
     let loading = false;
     let error = "";
     // How many companies to ask the AI for (1 to suggest_max): the saved number, else the most.
@@ -530,6 +537,7 @@
 
     function add() {
       if (!oneLine(typed)) return;
+      typedIn.add(oneLine(typed).toLowerCase());
       list = withTyped();
       typed = "";
       draw();
@@ -739,6 +747,7 @@
     return {
       body: box,
       value: withTyped,
+      base: () => base.filter((c) => !typedIn.has(c.name.toLowerCase()) && !same(c.name, oneLine(typed))),
       valid: () => !loading && withTyped().some((c) => c.selected),
     };
   }
@@ -2059,8 +2068,35 @@
     );
   }
 
-  function openEditor(stepId) {
+  // Read the profile again: the Companies tab, another browser tab or the server's background
+  // work may have changed it. True when that's what is now shown; an answer something newer
+  // overtook, or that never came, changes nothing.
+  async function readAgain() {
+    const asked = survey.views;
+    try {
+      const view = await api("/api/onboarding");
+      if (asked !== survey.views || survey.busy) return false;
+      applyView(view);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // The Profile tab was opened: show the companies as they are now, unless an answer (or
+  // another way to write a title) is being typed.
+  window.refreshProfile = async () => {
+    const idle = () => survey.complete && !survey.busy && !survey.editing && !survey.variantsAdding;
+    if (!idle()) return;
+    const before = JSON.stringify(survey.answers.companies);
+    if ((await readAgain()) && idle() && JSON.stringify(survey.answers.companies) !== before) render();
+  };
+
+  async function openEditor(stepId) {
     if (survey.busy) return;
+    const open = survey.editing;
+    if (stepId === "companies") await readAgain(); // edit the list as it is now
+    if (survey.busy || survey.editing !== open) return; // another was opened meanwhile
     survey.editing = stepId;
     render("#survey-edit-q");
   }
@@ -2301,7 +2337,11 @@
       // A file screen's save() answers null (its upload already saved it), so ask survey, not view.
       const view = survey.screen.save
         ? await survey.screen.save()
-        : await api("/api/onboarding/answer", { step: step.id, value: survey.screen.value() });
+        : await api("/api/onboarding/answer", {
+            step: step.id,
+            value: survey.screen.value(),
+            ...(survey.screen.base ? { base: survey.screen.base() } : {}),
+          });
       applyView(view);
       if (survey.complete && !survey.editing && window.jobPipeline) {
         // The last question set the profile up and the company list is saved, so the server

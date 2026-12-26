@@ -1414,6 +1414,45 @@ def test_a_typed_company_already_listed_is_ticked_not_listed_twice():
     assert sent_answer(shown)["value"] == [company(1), company(2)]
 
 
+def test_a_companies_save_sends_the_list_as_it_was_shown_without_the_names_typed_in():
+    listed = [company(1), company(2, selected=False), company(3)]
+    typed = ["set:survey-company=Acme", "click:Add", "set:survey-company=co2"]
+    shown = run_survey({"*": companies_view(0, listed)}, ["toggle:0", *typed, "submit"])
+    sent = sent_answer(shown)
+    assert [c["name"] for c in sent["value"] if c["selected"]] == ["Co2", "Co3", "Acme"]
+    assert sent["base"] == [company(1), company(3)]  # as first shown: Co1 still ticked
+
+
+def profile_with(*companies: dict) -> dict:
+    return survey_view(ALL_ANSWERED | {"companies": list(companies)}, at=None, complete=True)
+
+
+def test_editing_companies_starts_from_the_list_as_it_is_now():
+    now = [company(2), company(3, custom=True)]
+    views = {"sequence": [profile_with(company(1), company(2)), profile_with(*now)]}
+    shown = run_survey(DONE | {"/api/onboarding": views}, ["click:Edit Companies", "submit"])
+    assert sent_answer(shown) == {"step": "companies", "value": now, "base": now}
+
+
+def test_companies_are_still_edited_when_the_list_cant_be_read_again():
+    views = {"sequence": [profile_with(company(1)), {"fails": "restarting"}]}
+    shown = run_survey(DONE | {"/api/onboarding": views}, ["click:Edit Companies", "submit"])
+    assert sent_answer(shown)["base"] == [company(1)]
+
+
+def test_opening_the_profile_again_shows_the_companies_as_they_are_now():
+    views = {"sequence": [profile_with(company(1)), profile_with(company(2), company(3))]}
+    shown = run_survey(DONE | {"/api/onboarding": views}, ["profile"])
+    assert shown["summaryTags"]["Companies"] == ["Co2", "Co3"]
+
+
+def test_opening_the_profile_again_leaves_an_answer_being_edited_alone():
+    views = {"sequence": [profile_with(company(1)), profile_with(company(1)), profile_with()]}
+    actions = ["click:Edit Companies", "set:survey-company=Acme", "profile"]
+    shown = run_survey(DONE | {"/api/onboarding": views}, actions)
+    assert shown["inputs"]["survey-company"] == "Acme"
+
+
 def test_a_redraw_of_the_companies_keeps_the_name_being_typed():
     view = {"*": companies_view(0, [company(1)])}
     shown = run_survey(view, ["set:survey-company=Acme", "click:Select none"])

@@ -652,6 +652,10 @@ class SurveyError(ValueError):
     """An answer the survey can't take, or a question it doesn't ask; says what's wrong."""
 
 
+class StaleAnswer(SurveyError):
+    """A save that would undo changes made since the page sending it read the answer."""
+
+
 class OnboardingError(ValueError):
     """The saved answers can't be read."""
 
@@ -708,6 +712,14 @@ def _single(spec: dict, value) -> str:
 
 
 def _companies(spec: dict, value) -> list[dict]:
+    out = _company_list(value)
+    if sum(c["selected"] for c in out) < spec["min"]:
+        raise SurveyError(f"Companies: select at least {spec['min']}")
+    return out
+
+
+def _company_list(value) -> list[dict]:
+    """A list of companies checked and tidied, however many of them are ticked."""
     if not isinstance(value, list):
         raise SurveyError("Companies: send a list of companies")
     if len(value) > COMPANY_LIMIT:
@@ -737,10 +749,28 @@ def _companies(spec: dict, value) -> list[dict]:
             {"name": name, "why": why, "selected": selected, "custom": custom,
              "type": kind, "careers": careers},
         )  # fmt: skip
-    picked = sum(c["selected"] for c in out.values())
-    if picked < spec["min"]:
-        raise SurveyError(f"Companies: select at least {spec['min']}")
     return list(out.values())
+
+
+def _merge_companies(base: list[dict], mine: list[dict], now: list[dict]) -> list[dict]:
+    """now, the saved list, with the changes that turned base (the list a page showed) into
+    mine: only what the person changed there is changed, so what was added, removed, ticked or
+    given a kind elsewhere since stays so. One changed there but removed since stays removed;
+    one mine dropped (an AI list drafted again) but changed since is kept. All three as
+    _company_list gives them."""
+    shown = {c["name"].lower(): c for c in base}
+    saved = {c["name"].lower(): c for c in now}
+    out = []
+    for c in mine:
+        was, kept = shown.get(c["name"].lower()), saved.pop(c["name"].lower(), None)
+        if kept is None:
+            if was is None:
+                out.append(c)
+            continue
+        if was is None:  # added in both places: what this one leaves blank keeps the other's
+            was = c | {"why": "", "type": "", "careers": "", "selected": None}
+        out.append(kept | {k: v for k, v in c.items() if k != "name" and v != was[k]})
+    return out + [c for key, c in saved.items() if c != shown.get(key)]
 
 
 def _fields(spec: dict, value) -> dict:
@@ -1332,6 +1362,36 @@ class Onboarding:
             self._write(data)
             if step_id == "experiences":
                 self._drop_attachments(keep=_attachment_names(checked))
+            return self._shown(data)
+
+    def answer_companies(self, value, base=None) -> dict:
+        """Save the companies answer from a page that showed base, the list as it was when read:
+        what the person changed in it is made to the list as it is now, in one step, so a save
+        from an old page undoes nothing done since on the Companies tab, in another tab or in
+        the background. Without base there is no telling, so a save that would change a list
+        already saved is refused (StaleAnswer). The view after it; SurveyError leaves everything
+        as it was."""
+        mine = validate("companies", value)
+        shown = None if base is None else _company_list(base)
+        with self._lock:
+            data = self._read()
+            saved = data["answers"].get("companies")
+            if isinstance(saved, list):
+                now = _company_list([c for c in saved if isinstance(c, dict)])
+                if shown is not None:
+                    mine = _merge_companies(shown, mine, now)
+                elif mine != now:
+                    raise StaleAnswer(
+                        "your companies may have changed since this page read them: reload the "
+                        "page, then make your change again"
+                    )
+                if not any(c["selected"] for c in mine):
+                    raise StaleAnswer(
+                        "the companies you selected were removed or unchecked since you opened "
+                        "this list: select another, or open the list again to see it as it is now"
+                    )
+            data["answers"]["companies"] = validate("companies", mine)
+            self._write(data)
             return self._shown(data)
 
     def _on_disk(self, experiences: list[dict]) -> list[dict]:

@@ -139,7 +139,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.
 - Companies tab: the list is the survey's companies answer, edited through
-  `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
+  `Onboarding.update_companies` (checked like an answer); the Profile page saves it with the list it
+  showed (`base`), and `Onboarding.answer_companies` makes only the changes from that one to the
+  list as it is now (`_merge_companies`), so an old page undoes nothing (409 for a changed list
+  sent with no `base`); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json, and `CompanyBook.with_boards` is the one merge of
   sources.yaml with the account's own boards (`cli._sources` for commands and the runs the ui
   starts), which are never written to the shared file; `ui.company_rows` builds the

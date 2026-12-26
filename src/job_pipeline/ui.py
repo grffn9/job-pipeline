@@ -2304,6 +2304,8 @@ class Handler(BaseHTTPRequestHandler):
             self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.FORBIDDEN)
         except NoDatabase:  # a new account: it has no jobs to read yet
             self._answer_error({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
+        except survey.StaleAnswer as e:
+            self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
         except survey.SurveyError as e:
             self._answer_error({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.CredentialError as e:
@@ -2793,7 +2795,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._remove_piece(body))
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
-            view = self._onboarding().answer(step_id, body.get("value"))
+            if step_id == "companies":  # "base": the list the page showed, before its changes
+                view = self._onboarding().answer_companies(body.get("value"), body.get("base"))
+            else:
+                view = self._onboarding().answer(step_id, body.get("value"))
             if step_id == "personal":
                 self._draft_commute(self._onboarding())
             elif step_id == "titles":

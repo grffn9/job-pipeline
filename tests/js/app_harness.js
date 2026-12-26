@@ -362,6 +362,7 @@ async function main() {
   const replaced = []; // what it tidied the link to (history.replaceState)
   const calls = [];
   const confirms = [];
+  let profileReads = 0; // times the page asked onboarding.js to show the profile as it is now
   const noEditor = [];
   const picked = [];
   const fetch = async (path, opts = {}) => {
@@ -422,6 +423,7 @@ async function main() {
       return confirm;
     },
     prompt: () => "",
+    refreshProfile: () => void profileReads++,
     open() {},
     location: { search, pathname: "/", assign: (url) => assigned.push(url) },
     history: { replaceState: (_state, _title, url) => replaced.push(url) },
@@ -869,6 +871,7 @@ async function main() {
       toast: node("toast").hidden ? "" : node("toast-text").textContent,
       text: shown(),
       confirms,
+      profileReads,
       calls,
       noEditor,
       picked,

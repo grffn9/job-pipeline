@@ -1080,6 +1080,72 @@ def test_the_company_list_is_changed_in_one_step_and_checked_as_an_answer(tmp_pa
     assert store.selected_companies() == ["Fidelity", "Globex"]
 
 
+def _co(name: str, selected: bool = True, **extra) -> dict:
+    return {"name": name, "why": "", "selected": selected, "custom": False, "type": "",
+            "careers": ""} | extra  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("base", "mine", "now", "merged"),
+    [
+        # nothing changed on the page: the list stays as it is now
+        ([_co("A"), _co("B")], [_co("A"), _co("B")], [_co("B", False), _co("C")],
+         [_co("B", False), _co("C")]),
+        # nothing changed elsewhere: the page's list, in its order
+        ([_co("A"), _co("B")], [_co("B"), _co("C")], [_co("A"), _co("B")], [_co("B"), _co("C")]),
+        # different parts of one company changed in each
+        ([_co("A"), _co("B")], [_co("a", False), _co("B")],
+         [_co("A", type="large", careers="https://a.example"), _co("B")],
+         [_co("A", False, type="large", careers="https://a.example"), _co("B")]),
+        # ticked on the page but removed elsewhere: it stays removed
+        ([_co("A", False), _co("B")], [_co("A"), _co("B")], [_co("B")], [_co("B")]),
+        # typed in on the page (so not in base): put back, or ticked with its careers site kept
+        ([_co("B")], [_co("A", custom=True), _co("B")], [_co("B")],
+         [_co("A", custom=True), _co("B")]),
+        ([_co("B")], [_co("A", custom=True), _co("B")],
+         [_co("A", False, custom=True, careers="https://a.example"), _co("B")],
+         [_co("A", custom=True, careers="https://a.example"), _co("B")]),
+        # dropped by a new AI list, but unticked elsewhere since
+        ([_co("A"), _co("B")], [_co("B")], [_co("A", False), _co("B")],
+         [_co("B"), _co("A", False)]),
+    ],
+)  # fmt: skip
+def test_a_pages_changes_are_made_to_the_company_list_as_it_is_now(
+    tmp_path, base, mine, now, merged
+):
+    store = Onboarding(tmp_path)
+    store.update_companies(lambda _: now)
+    view = store.answer_companies(mine, base)
+    assert view["answers"]["companies"] == store.answers()["companies"] == merged
+
+
+def test_a_companies_save_that_would_leave_none_ticked_or_has_no_base_saves_nothing(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer_companies([_co("A"), _co("B")])  # the first answer needs no base
+    store.answer_companies([_co("A"), _co("B")])  # nor does one that changes nothing
+    with pytest.raises(onboarding.StaleAnswer, match="reload the page"):
+        store.answer_companies([_co("A")])
+    store.update_companies(lambda _: [_co("B")])
+    with pytest.raises(onboarding.StaleAnswer, match="removed or unchecked"):
+        store.answer_companies([_co("A"), _co("B", False)], [_co("A"), _co("B")])
+    assert store.answers()["companies"] == [_co("B")]
+
+
+def test_a_company_added_while_a_pages_save_is_checked_is_kept(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [_co("A")])
+    check = onboarding.validate
+
+    def add_first(step_id, value):
+        monkeypatch.setattr(onboarding, "validate", check)
+        store.update_companies(lambda cs: [*cs, _co("B")])
+        return check(step_id, value)
+
+    monkeypatch.setattr(onboarding, "validate", add_first)
+    store.answer_companies([_co("A")], [_co("A")])
+    assert store.selected_companies() == ["A", "B"]
+
+
 def test_a_company_list_change_the_survey_would_refuse_saves_nothing(tmp_path):
     store = Onboarding(tmp_path)
     store.answer("companies", [{"name": "Fidelity", "selected": True}])
