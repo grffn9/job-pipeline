@@ -138,6 +138,29 @@ limits back it up:
   turns it off. There is no sandbox on Windows or for `--interactive` sessions (you approve what
   runs). Copilot has one of a different kind, below.
 
+**Ubuntu**: recent releases load an AppArmor profile, `bwrap-userns-restrict`, under which bubblewrap
+starts but every command in claude's sandbox fails. Apply's check finds that and stops before the
+run. To let the sandbox work, replace that profile with
+[the one Claude Code's docs give](https://code.claude.com/docs/en/sandbox-troubleshooting):
+
+```bash
+sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+sudo systemctl reload apparmor
+```
+
+Any program on the computer can then make user namespaces through `bwrap`, which Ubuntu's profile
+limits.
+
 **Codex builds packets only for a ui account on its own OpenAI key**, headless, and only inside
 its OS sandbox (bubblewrap on Linux, Seatbelt on macOS). It has no list of allowed commands, so
 its sandbox, which covers its file edits as well as its commands, is stricter: they can read the

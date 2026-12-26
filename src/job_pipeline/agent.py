@@ -396,7 +396,10 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
 # bubblewrap with the namespaces Claude Code's Linux sandbox asks for, on a command that does
 # nothing: it fails the same way the sandbox would.
 BWRAP_PROBE = ("--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unshare-user",
-               "--cap-drop", "ALL", "--proc", "/proc", "--", "true")  # fmt: skip
+               "--cap-drop", "ALL", "--proc", "/proc", "--")  # fmt: skip
+# Claude Code then starts each command in a second user namespace, inside bubblewrap's, which
+# Ubuntu's AppArmor profile for bubblewrap refuses. unshare does the same, where it is installed.
+NESTED_PROBE = ("--user", "--map-root-user", "true")
 PROBE_WAIT = 20  # seconds
 
 
@@ -406,21 +409,31 @@ def check_linux_sandbox(tools: tuple[str, ...] = ("bwrap", "socat")) -> None:
 
     Claude Code's own check (failIfUnavailable) only looks for bwrap and socat: where the
     kernel or a container's seccomp profile refuses the namespaces bubblewrap needs (Docker's
-    default does), it starts anyway and every shell command the agent runs fails, partway
+    default does), or Ubuntu's AppArmor profile for bubblewrap refuses the second one Claude Code
+    makes inside it, it starts anyway and every shell command the agent runs fails, partway
     through a build. Probing bubblewrap first stops the run before it begins, saying why."""
     off = f"or set {SANDBOX_VAR}=off to run the agent's shell without it"
     bwrap = shutil.which("bwrap")
     if not bwrap or not all(shutil.which(tool) for tool in tools):
         needs = "bubblewrap and socat" if "socat" in tools else "bubblewrap"
         raise LLMError(f"the agent sandbox needs {needs} installed, {off}")
+    unshare = shutil.which("unshare") if "socat" in tools else None  # copilot needs no second one
+    probe = [unshare, *NESTED_PROBE] if unshare else ["true"]
     try:
         done = subprocess.run(
-            [bwrap, *BWRAP_PROBE], capture_output=True, text=True, timeout=PROBE_WAIT
+            [bwrap, *BWRAP_PROBE, *probe], capture_output=True, text=True, timeout=PROBE_WAIT
         )
     except (OSError, subprocess.SubprocessError) as e:
         raise LLMError(f"the agent sandbox can't start here ({e}); fix that {off}") from e
     if done.returncode != 0:
         why = (done.stderr or done.stdout or f"bwrap exited {done.returncode}").strip()
+        if why.startswith("unshare:"):  # bubblewrap itself started
+            raise LLMError(
+                f"the agent sandbox can't start here: {why.rstrip('.')}. Something refuses the "
+                "second user namespace Claude Code starts inside bubblewrap's, most likely "
+                "Ubuntu's AppArmor profile bwrap-userns-restrict: see Ubuntu in docs/APPLY.md, "
+                f"{off}"
+            )
         raise LLMError(
             f"the agent sandbox can't start here: {why.rstrip('.')}. Allow unprivileged user "
             "namespaces (in Docker, run under the repo's deploy/seccomp.json profile: see "

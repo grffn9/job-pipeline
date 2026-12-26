@@ -9,6 +9,7 @@ have them); skipped elsewhere. The uv test also fetches a small package from PyP
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from job_pipeline import agent, apply
-from job_pipeline.llm import OWN_AGENT_VAR, OWN_KEY_VAR
+from job_pipeline.llm import OWN_AGENT_VAR, OWN_KEY_VAR, LLMError
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("REQUIRE_CLAUDE") and (os.name == "nt" or not shutil.which("claude")),
@@ -138,6 +139,22 @@ def run(monkeypatch):
     model.shutdown()
     model.server_close()
     shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux's is checked first")
+def test_apply_stops_first_exactly_where_claudes_commands_would_fail(run, monkeypatch):
+    """On this computer, whichever it is. CI runs it with Ubuntu's AppArmor profile for
+    bubblewrap loaded (SANDBOX_BLOCKED) and again without it."""
+    try:
+        agent.check_linux_sandbox()
+        stopped = ""
+    except LLMError as e:
+        stopped = str(e)
+    monkeypatch.setattr(agent, "check_linux_sandbox", lambda *a: None)
+    [listed] = run.go("ls")
+    assert ("read.py" in listed) == (not stopped), (stopped, listed)
+    if os.environ.get("REQUIRE_CLAUDE"):
+        assert bool(stopped) == bool(os.environ.get("SANDBOX_BLOCKED")), stopped
 
 
 def test_its_shell_reads_no_other_agents_files_or_runs(run):

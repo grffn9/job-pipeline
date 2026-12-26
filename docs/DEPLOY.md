@@ -66,7 +66,8 @@ When you update Docker, take its newer default profile and add the same rule bac
 
 Apply checks bubblewrap before each run and stops with the reason if it can't start. Hosts
 whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubuntu releases set
-`kernel.apparmor_restrict_unprivileged_userns=1`) fail that check; fix the host, or set
+`kernel.apparmor_restrict_unprivileged_userns=1`, or load the `bwrap-userns-restrict` profile: see
+Ubuntu in [docs/APPLY.md](APPLY.md)) fail that check; fix the host, or set
 `JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
 Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
 the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside the sandbox,
