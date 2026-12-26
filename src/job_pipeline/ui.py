@@ -1315,12 +1315,17 @@ class ScanRun:
 # --- the Companies tab: rescans of one company at a time, and each company as listed ---
 
 
+RESCANS_FILE = "rescans.json"  # the unfinished ones, in the account's folder
+
+
 class CompanyScans:
     """The rescans an account's Companies tab asked for, one company at a time in the order
     asked. Each pulls the company's jobs as the setup survey's pull does (fetch: finds its job
     board when none is on file, scans it and saves the matches). With slots each waits, queued,
     for one of the server's slots; with usage each is recorded as a scan run; on_done(company,
-    outcome) is told how each went. keep_only drops the queued ones no longer wanted."""
+    outcome) is told how each went. keep_only drops the queued ones no longer wanted. saved is
+    the file the unfinished ones are kept in, so that resume() carries on with them after the
+    server restarts; it is gone once none is left. None: a restart forgets them."""
 
     def __init__(
         self,
@@ -1328,14 +1333,17 @@ class CompanyScans:
         slots: Slots | None = None,
         usage: Usage | None = None,
         on_done: Callable[[str, dict], object] | None = None,
+        saved: Path | None = None,
     ):
         self._fetch = fetch
+        self._saved = saved
         self.slots = slots
         self.usage = usage
         self._on_done = on_done
         self._lock = threading.Condition()
         self._states: dict[str, str] = {}  # norm(company) -> "queued" | "running"
         self._queue: deque[str] = deque()
+        self._scanning: str | None = None  # the company being scanned, as it was named
         self._worker: threading.Thread | None = None
 
     def submit(self, names: list[str]) -> list[str]:
@@ -1348,11 +1356,45 @@ class CompanyScans:
                     self._states[key] = "queued"
                     self._queue.append(name)
                     queued.append(name)
+            if queued:
+                self._save()
             if queued and self._worker is None:
                 self._worker = threading.Thread(target=self._work, name="ui-rescan", daemon=True)
                 self._worker.start()
             self._lock.notify_all()
         return queued
+
+    def resume(self, wanted: Callable[[str], bool]) -> list[str]:
+        """Queue again the rescans a stopped server left unfinished, the one it was on first,
+        leaving out any company no longer wanted; the names queued."""
+        return self.submit([name for name in self._left() if wanted(name)])
+
+    def _save(self) -> None:
+        """Keep the unfinished rescans, or drop their file once there are none. They still run
+        without it, so a failure is only logged. Call it holding the lock."""
+        if self._saved is None:
+            return
+        names = [*([self._scanning] if self._scanning is not None else []), *self._queue]
+        try:
+            if names:
+                data = json.dumps({"companies": names}, ensure_ascii=False).encode("utf-8")
+                survey._write_atomic(self._saved, data)
+            else:
+                file_retry.retrying(lambda: self._saved.unlink(missing_ok=True))
+        except OSError:
+            logging.getLogger(__name__).exception("couldn't save the unfinished rescans")
+
+    def _left(self) -> list[str]:
+        """The unfinished rescans in the file; none when there is no file or it can't be used."""
+        if self._saved is None or not self._saved.exists():
+            return []
+        try:
+            survey._check_cleanable(self._saved)
+            data = json.loads(file_retry.retrying(lambda: self._saved.read_text(encoding="utf-8")))
+            return [name for name in data["companies"] if isinstance(name, str)]
+        except (OSError, survey.OnboardingError, ValueError, TypeError, KeyError, RecursionError):
+            logging.getLogger(__name__).exception("couldn't read the unfinished rescans")
+            return []
 
     def keep_only(self, wanted: Callable[[], Iterable[str]]) -> None:
         """Drop each queued company that isn't among wanted() (the ticked ones). It is asked
@@ -1365,6 +1407,7 @@ class CompanyScans:
             for name in [n for n in self._queue if norm(n) not in keys]:
                 self._queue.remove(name)
                 self._states.pop(norm(name), None)
+            self._save()
             self._lock.notify_all()
 
     def states(self) -> dict[str, str]:
@@ -1387,6 +1430,7 @@ class CompanyScans:
                         continue
                     name = self._queue.popleft()
                     self._states[norm(name)] = "running"
+                    self._scanning = name
                 self._scan(name)
 
     def _scan(self, name: str) -> None:
@@ -1396,8 +1440,10 @@ class CompanyScans:
             self.usage.ended("scan", logged, 1 if result["state"] == "failed" else 0)
         if self._on_done is not None:
             survey.done_with(self._on_done, name, result)
-        with self._lock:
+        with self._lock:  # after on_done, so a restart in between doesn't lose its record
             self._states.pop(norm(name), None)
+            self._scanning = None
+            self._save()
             self._lock.notify_all()
 
 

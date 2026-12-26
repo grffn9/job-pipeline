@@ -534,3 +534,41 @@ def test_cleaning_a_book_with_nothing_to_clean_takes_no_lock(tmp_path):
     book.save_notes("Acme", "x")
     with file_lock.locked(book.path):
         book.clean_saved()
+
+
+def test_a_scan_outcome_that_fails_to_save_once_is_tried_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(company_book, "SAVE_AGAIN", (0, 0))
+    book, tries = CompanyBook(tmp_path), []
+    write = book._write
+
+    def busy_once(companies):
+        tries.append(1)
+        if len(tries) == 1:
+            raise PermissionError("in use")
+        write(companies)
+
+    monkeypatch.setattr(book, "_write", busy_once)
+    book.keep_scan("Acme", {"state": "done", "jobs": 2, "message": "2 jobs"})
+    assert len(tries) == 2
+    assert CompanyBook(tmp_path).entry("Acme")["scan"]["message"] == "2 jobs"
+
+
+def test_a_scan_outcome_that_cannot_be_saved_shows_as_failed_until_one_is(tmp_path, monkeypatch):
+    monkeypatch.setattr(company_book, "SAVE_AGAIN", (0,))
+    book = CompanyBook(tmp_path)
+    book.save_notes("Acme", "call them")
+    done = {"state": "done", "jobs": 2, "message": "2 jobs"}
+    with monkeypatch.context() as m:
+
+        def busy(companies):
+            raise TimeoutError("companies.json is busy")
+
+        m.setattr(book, "_write", busy)
+        book.keep_scan("Acme", done)
+    entry = book.entries()["acme"]
+    assert entry["notes"] == "call them" and entry["scan"]["state"] == "failed"
+    assert entry["scan"]["message"] == (
+        "2 jobs, but this result couldn't be saved: companies.json is busy"
+    )
+    book.keep_scan("Acme", done)
+    assert book.entries()["acme"]["scan"]["state"] == "done"
