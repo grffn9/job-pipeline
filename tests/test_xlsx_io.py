@@ -743,6 +743,23 @@ def test_link_target_joins_target_and_location(target, location, expected):
     assert _link_target(cell) == expected
 
 
+def test_a_comment_on_a_header_cell_blocks_delete(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+
+    path = make_workbook(tmp_path / "log.xlsx", [ROWS[0]])
+    wb = load_workbook(path)
+    wb.active["H1"].comment = Comment("Ask Dana before naming anyone here", "me")
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        result = import_xlsx(path, db)
+        assert result.added == 1
+        assert any("H1: the comment on the header 'Network?'" in w for w in result.warnings)
+        with pytest.raises(DBError, match="was kept(.|\n)*comment on the header 'Network\\?'"):
+            import_xlsx(path, db, delete=True)
+    assert path.exists()
+
+
 def test_import_rejects_a_file_that_is_not_xlsx(tmp_path):
     path = tmp_path / "log.xlsx"
     path.write_text("not a workbook", encoding="utf-8")

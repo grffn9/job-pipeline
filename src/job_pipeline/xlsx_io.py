@@ -183,6 +183,12 @@ def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
         if match:
             fields[c] = match
         label[c] = _text(ws.cell(1, c).value) or f"Column {get_column_letter(c)}"
+        comment = getattr(ws.cell(1, c), "comment", None)
+        if comment is not None and _text(comment.text):  # no job's notes to keep it in
+            warnings.append(
+                f"{ws.title}!{get_column_letter(c)}1: the comment on the header '{label[c]}' "
+                "can't be imported (copy it somewhere else and delete it, then import again)"
+            )
 
     # Merged cells: every cell in the range reads the top-left value.
     anchor: dict[tuple[int, int], tuple[int, int]] = {}
