@@ -1,0 +1,63 @@
+# AppArmor profile for the app container (docs/DEPLOY.md, "Ubuntu and other AppArmor hosts").
+#
+# Docker's own profile, docker-default, refuses every mount, so bubblewrap can't build the sandbox
+# the agents' shells run in. This one is docker-default with two changes:
+#   - the mounts bubblewrap makes are allowed, only where it makes them
+#   - the parts of /proc and /sys Docker normally masks are denied here, since the masks have to
+#     come off (systempaths=unconfined) before the kernel lets bubblewrap mount a /proc of its own
+#
+# Load it with: sudo apparmor_parser -r -W deploy/apparmor-job-pipeline
+#include <tunables/global>
+
+profile job-pipeline flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=job-pipeline,
+  ptrace (trace,read,tracedby,readby) peer=job-pipeline,
+
+  # bubblewrap: stop mounts spreading, a tmpfs on /tmp to build in, the old root moved aside,
+  # then the sandbox's own files under /newroot.
+  mount options in (rw, silent, rslave, rprivate) -> /,
+  mount fstype=tmpfs -> /tmp/,
+  mount options in (rw, silent, rbind) -> /tmp/newroot/,
+  pivot_root oldroot=/tmp/oldroot/ /tmp/,
+  mount options in (rw, silent, rbind) /oldroot/proc/ -> /proc/,
+  mount options in (rw, silent, rprivate) -> /oldroot/,
+  mount options in (rw, silent, bind, rbind) /oldroot/** -> /newroot/**,
+  mount options in (rw, silent, bind, rbind) /oldroot/ -> /newroot/,
+  mount options in (rw, ro, silent, nosuid, nodev, noexec, noatime, nodiratime, relatime, remount, bind) -> /newroot/{,**},
+  mount fstype=(tmpfs, proc, devpts, mqueue) -> /newroot/**,
+  pivot_root oldroot=/newroot/ /newroot/,
+  # A file bubblewrap writes itself (Codex's empty stand-ins for hidden ones), bound in place.
+  mount options in (rw, silent, bind, rbind) /bindfile* -> /newroot/**,
+  # Inside bubblewrap's sandbox Claude Code starts each command in another, with its own /proc.
+  mount options in (rw, silent, private, rprivate) -> /proc/,
+  mount fstype=proc -> /proc/,
+
+  # From docker-default.
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # What Docker masks, also under the names bubblewrap gives the old and new roots.
+  deny /{,newroot/,oldroot/}proc/{kcore,keys,interrupts,latency_stats,timer_list,timer_stats,sched_debug,sysrq-trigger} rwklx,
+  deny /{,newroot/,oldroot/}proc/{acpi,asound,scsi}/{,**} rwklx,
+  deny /{,newroot/,oldroot/}proc/{bus,fs,irq,sys}/** wklx,
+  deny /{,newroot/,oldroot/}sys/firmware/{,**} rwklx,
+  deny /{,newroot/,oldroot/}sys/devices/virtual/powercap/{,**} rwklx,
+}

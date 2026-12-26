@@ -26,6 +26,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from .agent_sandbox import ALLOW_SANDBOX
 from .llm import LLMError
 
 WINDOWS = os.name == "nt"
@@ -199,12 +200,7 @@ def _probe(packet: Path, env: Mapping[str, str]) -> None:
     start would otherwise fail every command partway through a build that is being paid for."""
     env = {k: v for k, v in env.items() if k != KEY_VAR}
     command = [exe(), "sandbox", "-P", PROFILE, "-C", str(packet), "uv", "--version"]
-    fix = (
-        "Allow unprivileged user namespaces (in Docker, run under the repo's "
-        "deploy/seccomp.json profile: see docs/DEPLOY.md)"
-        if sys.platform.startswith("linux")
-        else "See docs/DEPLOY.md"
-    )
+    fix = ALLOW_SANDBOX if sys.platform.startswith("linux") else "See docs/DEPLOY.md"
     try:
         done = subprocess.run(
             command, cwd=packet, env=env, stdin=subprocess.DEVNULL, capture_output=True,
