@@ -223,6 +223,11 @@ instead: `remove-account --token NAME` (and `import-account --token NAME`) take 
 Access gives it, case and all, and removing one is refused while `ALLOWED_SERVICE_TOKENS` still
 lists it.
 
+You can invite the same person again without a restart: they start clean, in a new folder. The app
+never uses a deleted account's folder again (`profiles/<account>.removed` counts them, and the
+next folder is `profiles/<account>-2/`), so to put a deleted folder back from a backup, delete
+that `.removed` file too and restart `app`.
+
 Every account brings its own AI, the owner's too. Online discovery, Interview Prep and packet
 generation run only on the AI the signed-in account connected (`llm.user_backend`) and answer
 409 `{"error": ..., "code": "ai_setup_required"}` without it. Your server's own API keys and
