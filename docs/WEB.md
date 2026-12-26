@@ -452,9 +452,10 @@ An account with no profile yet opens on the **Profile** tab, which walks through
 below. Once it is complete, the same tab shows your answers to edit.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
-the one before. A finished profile is a page of your answers instead: Edit opens one answer in
-place with Save and Cancel, and the questions are never walked through again. The questions, in
-order:
+the one before. While an answer is saving, the question's choices are off. A finished profile is
+a page of your answers instead: Edit opens one answer in place with Save and Cancel (an answer
+already being saved stays saved after Cancel), and the questions are never walked through again.
+The questions, in order:
 
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
