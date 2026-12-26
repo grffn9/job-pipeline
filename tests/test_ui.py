@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -4723,6 +4724,100 @@ def test_the_data_export_takes_only_a_packets_current_files(site):
     packets = sorted(n for n in files if n.startswith("packets/"))
     assert "packets/4_Acme_AI/4_Acme_AI_Resume.docx" in packets
     assert not [n for n in packets if "revisions" in n]
+
+
+def zip_dates(site) -> dict[str, tuple]:
+    """Each packet and survey file in the account's zip, with the date it is packed with."""
+    out = io.BytesIO()
+    ui.account_archive([], Prefs(), site.onboarding, site.applications, out)
+    with zipfile.ZipFile(out) as zf:
+        assert zf.testzip() is None
+        return {i.filename: i.date_time for i in zf.infolist()}
+
+
+@pytest.mark.parametrize("where", ["packet", "survey"])
+@pytest.mark.parametrize(
+    "stamp, year",
+    [(-86_400 * 365, 1980), (86_400 * 365, 1980), (4_500_000_000, 2107)],
+    ids=["1969", "1971", "2112"],
+)
+def test_the_download_packs_a_file_whose_date_a_zip_cannot_hold(site, where, stamp, year):
+    folder, prefix = {
+        "packet": (site.applications / "4_Acme_AI", "packets/4_Acme_AI"),
+        "survey": (site.onboarding, "survey"),
+    }[where]
+    (folder / "resume.docx").write_bytes(b"PK resume")
+    os.utime(folder / "resume.docx", (stamp, stamp))
+    status, _, files = export(site)
+    assert status == 200 and files[f"{prefix}/resume.docx"] == b"PK resume"
+    assert zip_dates(site)[f"{prefix}/resume.docx"][0] == year
+
+
+def test_the_download_packs_a_file_whose_date_the_system_cannot_read(site, monkeypatch):
+    # As on Windows, whose localtime refuses any time before 1970.
+    real = time.localtime
+
+    def localtime(seconds=None):
+        if seconds is not None and seconds < 0:
+            raise OSError(22, "Invalid argument")
+        return real(seconds)
+
+    path = site.applications / "4_Acme_AI" / "resume.docx"
+    path.write_bytes(b"PK resume")
+    os.utime(path, (-86_400, -86_400))
+    monkeypatch.setattr(time, "localtime", localtime)
+    status, _, files = export(site)
+    assert status == 200 and files["packets/4_Acme_AI/resume.docx"] == b"PK resume"
+    assert zip_dates(site)["packets/4_Acme_AI/resume.docx"] == (1980, 1, 1, 0, 0, 0)
+
+
+def test_the_download_packs_a_file_whose_name_is_not_valid_unicode(site):
+    folder = site.applications / "4_Acme_AI"
+    try:
+        (folder / "caf\udce9.docx").write_bytes(b"PK resume")
+    except OSError:
+        pytest.skip("this file system takes only valid Unicode names")
+    (folder / "café.docx").write_bytes(b"PK letter")
+    status, _, files = export(site)
+    assert status == 200
+    assert files["packets/4_Acme_AI/caf%DCE9.docx"] == b"PK resume"
+    assert files["packets/4_Acme_AI/café.docx"] == b"PK letter"  # a valid one stays as it is
+
+
+def test_the_download_leaves_out_a_junction_to_another_folder(site, make_link, monkeypatch):
+    outside, link = site.tmp_path / "outside", site.applications / "9_Linked"
+    outside.mkdir()
+    (outside / "notes.md").write_text("Someone else's notes.", encoding="utf-8")
+    if sys.platform == "win32":  # a junction needs no privilege, and is_symlink misses it
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:  # a link that says what a junction does
+        make_link(link, outside)
+        monkeypatch.setattr(Path, "is_symlink", lambda self: False)
+        monkeypatch.setattr(Path, "is_junction", lambda self: os.path.islink(self))
+    (site.applications / "4_Acme_AI" / "notes.md").write_text("Mine.", encoding="utf-8")
+    status, _, files = export(site)
+    assert status == 200 and files["packets/4_Acme_AI/notes.md"] == b"Mine."
+    assert not [n for n in files if "9_Linked" in n]
+
+
+def test_the_download_never_holds_ai_keys_or_lock_files(tmp_path):
+    paths = accounts.own_paths(tmp_path, {"email": "ada@example.com"})
+    packet = paths.applications / "1_Acme_AI"
+    packet.mkdir(parents=True)
+    paths.onboarding.mkdir()
+    for name in ("ai-keys.enc", "ai-keys.unreadable.enc", "ai-keys.unreadable-2.enc"):
+        (paths.folder / name).write_bytes(b"encrypted")
+    for folder in (paths.folder, paths.applications, paths.onboarding, packet):
+        for name in (".lock", ".answers.json.lock", ".companies.json.lock"):
+            (folder / name).write_bytes(b"")
+    (paths.onboarding / "answers.json").write_text("{}", encoding="utf-8")
+    (packet / "notes.md").write_text("Notes", encoding="utf-8")
+    out = io.BytesIO()
+    ui.account_archive([], Prefs(), paths.onboarding, paths.applications, out)
+    with zipfile.ZipFile(out) as zf:
+        assert zf.namelist() == ["jobs.xlsx", "survey/answers.json", "packets/1_Acme_AI/notes.md"]
 
 
 def test_a_new_account_has_nothing_to_download_and_gets_no_database(new_site):

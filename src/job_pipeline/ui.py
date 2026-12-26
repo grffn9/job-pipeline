@@ -579,10 +579,15 @@ def review_checks(folder: Path) -> list[str]:
 
 
 def _packet_folders(applications: Path) -> list[Path]:
-    """The account's packet folders, by name: no links and no dot folders."""
+    """The account's packet folders, by name: no links, Windows' junctions included (is_symlink
+    misses those), and no dot folders."""
     packets = Path(applications)
     folders = sorted(packets.iterdir(), key=lambda p: p.name) if packets.is_dir() else []
-    return [f for f in folders if f.is_dir() and not f.is_symlink() and not f.name.startswith(".")]
+    return [
+        f
+        for f in folders
+        if f.is_dir() and not (f.is_symlink() or f.is_junction() or f.name.startswith("."))
+    ]
 
 
 def has_account_data(
@@ -597,6 +602,22 @@ def has_account_data(
         or bool(own_files(survey_folder))
         or any(own_files(folder) for folder in _packet_folders(applications))
     )
+
+
+def _pack(zf: zipfile.ZipFile, path: Path, name: str) -> None:
+    """Add path to zf as name, whatever its date and name, which ZipFile.write refuses when a zip
+    can't hold them: a date outside 1980-2107 becomes the nearest one it can (1980 for one this
+    system can't read at all), and a part of the name that isn't valid Unicode its code, as in
+    caf%DCE9.docx."""
+    name = re.sub("[\ud800-\udfff]", lambda m: f"%{ord(m[0]):X}", name)
+    try:
+        info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
+    except (OSError, OverflowError, ValueError):  # Windows can't read a date before 1970
+        info = zipfile.ZipInfo(name)
+        info.file_size = path.stat().st_size  # so zf.open knows a file too large for a plain zip
+    info.compress_type = zf.compression
+    with path.open("rb") as src, zf.open(info, "w") as dest:
+        shutil.copyfileobj(src, dest)
 
 
 def account_archive(
@@ -626,10 +647,10 @@ def account_archive(
             xlsx_io.export(rank.rank_rows(list(removed), prefs), gone, prefs)
             file_retry.retrying(lambda: zf.write(gone, "removed-jobs.xlsx"))
         for path in own_files(survey_folder):
-            zf.write(path, f"survey/{path.name}")
+            _pack(zf, path, f"survey/{path.name}")
         for folder in _packet_folders(applications):
             for path in own_files(folder):
-                zf.write(path, f"packets/{folder.name}/{path.name}")
+                _pack(zf, path, f"packets/{folder.name}/{path.name}")
 
 
 # --- the account's own AI, as its Profile shows it ---
