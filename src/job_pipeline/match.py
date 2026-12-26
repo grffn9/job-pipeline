@@ -183,6 +183,7 @@ class Target:
     level: str = ""
     variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
     ai_fields: bool | None = None  # set when titles came from survey fields: AI field chosen
+    degree: str = ""  # the person's highest degree in their own words (qualify.degree_level)
 
     @property
     def ai(self) -> bool:
@@ -263,7 +264,8 @@ def target_for_prefs(prefs: object) -> Target | None:
     scan then keeps today's AI/ML search at entry and mid level). Takes any object with those
     attributes, such as a prefs.Prefs. Titles with no experience_level impose no level
     restriction ("any"); an experience_level with no titles is today's AI/ML search at that
-    level (a Target with no titles)."""
+    level (a Target with no titles). Each carries the prefs' degree."""
+    degree = getattr(prefs, "degree", "") or ""
     titles = tuple(t for t in getattr(prefs, "titles", ()) or () if isinstance(t, str) and t)
     wanted = getattr(prefs, "experience_level", "") or ""
     if not titles:
@@ -273,9 +275,10 @@ def target_for_prefs(prefs: object) -> Target | None:
             # a field outside the built-in list (free text) is its own title keyword
             keywords = tuple(dict.fromkeys(k for f in fields for k in FIELD_TITLES.get(f, (f,))))
             ai = any(f == AI_FIELD or (f not in FIELD_TITLES and _ai_role(f)) for f in fields)
-            return Target(keywords, wanted if wanted in LEVELS else "any", ai_fields=ai)
-        return Target((), wanted) if wanted in LEVELS else None
-    return Target(titles, wanted if wanted in LEVELS else "any")
+            level = wanted if wanted in LEVELS else "any"
+            return Target(keywords, level, ai_fields=ai, degree=degree)
+        return Target((), wanted, degree=degree) if wanted in LEVELS else None
+    return Target(titles, wanted if wanted in LEVELS else "any", degree=degree)
 
 
 def prefilter(job: Job, ai_native: bool = False, target: Target | None = None) -> bool:

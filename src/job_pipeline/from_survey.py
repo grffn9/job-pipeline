@@ -39,7 +39,7 @@ from .onboarding import (
 from .prefs import WORKPLACES, Prefs, parse_prefs, read_mapping, write_keys
 
 PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "fields",
-              "experience_level", "skills", "certifications", "company_types",
+              "experience_level", "degree", "skills", "certifications", "company_types",
               "employer_types", "filters.workplace", "mission")  # fmt: skip
 _YES_NO_KEYS = ("work_authorization.", "relocate")  # yes/no answers, by dotted key or prefix
 
@@ -115,6 +115,7 @@ def _prefs_form(p: Prefs) -> dict:
         "titles": list(p.titles),
         "fields": list(p.fields),
         "experience_level": p.experience_level,
+        "degree": p.degree,
         "skills": list(p.skills),
         "certifications": list(p.certifications),
         "company_types": list(p.company_types),

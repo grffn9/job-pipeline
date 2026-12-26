@@ -19,6 +19,7 @@ from . import (
     llm,
     location,
     match,
+    qualify,
     rank,
     stability,
 )
@@ -56,8 +57,9 @@ class Result:
     matches: list[Job] = field(default_factory=list)
     error: str = ""
     notes: list[str] = field(default_factory=list)
-    # Postings left out, with the reason: the prefs filters (location or active clearance) or a
-    # link that doesn't open the posting (link_check).
+    # Postings left out, with the reason: the prefs filters (location or active
+    # clearance), minimums the person doesn't meet (qualify) or a link that doesn't open the
+    # posting (link_check).
     filtered: list[tuple[Job, str]] = field(default_factory=list)
     # Links of filtered postings whose job is saved all the same, through another posting of
     # its group that took its place (_promote): the job itself wasn't left out.
@@ -92,9 +94,19 @@ def _clearance(job: Job) -> str:
     return job.clearance if job.source == "llm" else match.clearance_status(job.description)
 
 
-def _keep(jobs: list[Job], prefs: Prefs, res: Result) -> list[Job]:
-    """The jobs the location and clearance filters keep, each judged on its own posting before
-    any folding; the rest go to res.filtered with the reason."""
+def _unmet(job: Job, target: match.Target | None) -> str:
+    """Why the person doesn't meet the posting's stated minimums (qualify.unmet), "" when they
+    do, it states none, or no target says what level and degree they have."""
+    if target is None:
+        return ""
+    return qualify.unmet(job.description, target.level, target.degree)
+
+
+def _keep(
+    jobs: list[Job], prefs: Prefs, res: Result, target: match.Target | None = None
+) -> list[Job]:
+    """The jobs the location, clearance and qualification filters keep, each judged on its own
+    posting before any folding; the rest go to res.filtered with the reason."""
     kept = []
     for j in jobs:
         verdict = _judge(j, prefs)
@@ -102,6 +114,8 @@ def _keep(jobs: list[Job], prefs: Prefs, res: Result) -> list[Job]:
             res.filtered.append((j, verdict.reason))
         elif prefs.drop_active_clearance and _clearance(j) == "active":
             res.filtered.append((j, ACTIVE_CLEARANCE))
+        elif why := _unmet(j, target):
+            res.filtered.append((j, why))
         else:
             kept.append(j)
     return kept
@@ -208,7 +222,12 @@ def _text(src: Source, job: Job, params: dict) -> str:
 
 
 def _describe(
-    buckets: list[list[Job]], src: Source, params: dict, prefs: Prefs, res: Result
+    buckets: list[list[Job]],
+    src: Source,
+    params: dict,
+    prefs: Prefs,
+    res: Result,
+    target: match.Target | None = None,
 ) -> tuple[list[list[Job]], set[int]]:
     """Describe, per same-title bucket, every posting whose place is still unknown (a Workday
     "2 Locations") and the posting whose own place judges best, unless it has a description
@@ -236,7 +255,7 @@ def _describe(
         for j, text in zip(need, texts, strict=True):
             j.description = text
             described.add(id(j))
-        dropped = {id(j) for j in need} - {id(j) for j in _keep(need, prefs, res)}
+        dropped = {id(j) for j in need} - {id(j) for j in _keep(need, prefs, res, target)}
         buckets = [[m for m in b if id(m) not in dropped] for b in buckets]
         buckets = [b for b in buckets if b]
     return buckets, {id(m) for b in buckets for m in b if settled(m)}
@@ -416,11 +435,13 @@ def _promote(
     prefs: Prefs,
     res: Result,
     company_stability: Callable[[], int | None] | None = None,
+    target: match.Target | None = None,
 ) -> Job | None:
     """rep can't be the row, for the reason why: its link doesn't open its posting, or it needs
-    an active clearance that only its details showed. Drop it, and make the next best member of
-    its group (fresh copies of the postings as merged) the row, once its own link is checked,
-    filled the same way and judged on its own clearance. The rest become the new row's variants.
+    an active clearance or a qualification that only its details showed. Drop it,
+    and make the next best member of its group (fresh copies of the postings as merged) the
+    row, once its own link is checked, filled the same way and judged on its own text. The
+    rest become the new row's variants.
     None when no member will do."""
     first = len(res.filtered)
     res.filtered.append((rep, why))
@@ -434,8 +455,11 @@ def _promote(
         if src is not None and src.describe and not alt.description:
             alt.description = _text(src, alt, params)  # only the best one was described
         _fill([alt], src, params, backend, prefs.mission, company_stability)
-        if prefs.drop_active_clearance and alt.clearance == "active":
-            res.filtered.append((alt, ACTIVE_CLEARANCE))
+        needs = (
+            ACTIVE_CLEARANCE if prefs.drop_active_clearance and alt.clearance == "active" else ""
+        )
+        if needs := needs or _unmet(alt, target):
+            res.filtered.append((alt, needs))
             others = [m for m in others if m is not alt]
             continue
         for m in others:
@@ -521,12 +545,12 @@ def scan_company(
                 j.company = company.name
             res.fetched = len(jobs)
             cands = [j for j in jobs if prefilter(j, company.ai_native, target)]
-        buckets = _buckets(_keep(cands, prefs, res))
+        buckets = _buckets(_keep(cands, prefs, res, target))
         if len(buckets) > MAX_CANDIDATES:
             res.notes.append(f"{len(buckets)} candidates, kept the first {MAX_CANDIDATES}")
             buckets = buckets[:MAX_CANDIDATES]
         if src is not None and src.describe:
-            buckets, settled = _describe(buckets, src, company.params, prefs, res)
+            buckets, settled = _describe(buckets, src, company.params, prefs, res, target)
         else:
             settled = {id(m) for b in buckets for m in b}
         # Copies of every posting before merging, in case a row's clearance (known only after
@@ -568,9 +592,12 @@ def scan_company(
             why = problems[id(j)]
             if not why and prefs.drop_active_clearance and j.clearance == "active":
                 why = ACTIVE_CLEARANCE
+            why = why or _unmet(j, target)  # its details may hold a fuller description
             if why:
                 group_members = members.get(id(j), [])
-                j = _promote(j, why, group_members, src, company.params, backend, prefs, res, judge)
+                j = _promote(
+                    j, why, group_members, src, company.params, backend, prefs, res, judge, target
+                )
                 if j is None:
                     continue
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))

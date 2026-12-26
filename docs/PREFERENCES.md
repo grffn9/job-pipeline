@@ -21,6 +21,8 @@ filters:
   workplace: [remote, hybrid]   # drop jobs known to be only other ways of working (empty: no filter)
 rank: [location, fde, comp, effort]   # default: [fde]
 titles: [Research Engineer, AI Engineer]   # job titles you want, most wanted first (for `title`)
+experience_level: entry    # internship, entry, mid, senior, lead or any
+degree: B.S.               # your highest degree: jobs that need a higher one are dropped
 company_types: [startup, midsize, large]   # kinds of company you want, most first (for `size`)
 employer_types: {Acme AI: startup, Fidelity: large}   # each employer's kind of company
 comp_band: 10000           # pay in the same $10K band counts as equal

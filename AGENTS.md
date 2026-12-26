@@ -34,6 +34,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
+  `qualify.py` whether a posting's stated minimum degree and years are ones the person meets
+  (`unmet`, rules over the full text; `match.Target` carries the level and degree; scans and
+  discovery drop what it names, on clear evidence only),
   `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key;
   a posting's 0 takes `llm.company_culture`, the company's own pages, kept with when it was
   read in `company_book`'s companies.json, the runs folder's without `--survey`, and asked
