@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -542,9 +542,9 @@ def _spans(lines: list[str]) -> tuple[list[tuple[int, str]], dict[str, tuple[int
 
 def _nested(text: str, key: str, old: object, new: dict) -> str | None:
     """key's block in text with only the entries of new that differ from old rewritten (new
-    ones last), every other line and comment in it kept; None when the block isn't an
-    indented mapping, or new drops one of old's entries."""
-    if not isinstance(old, dict) or set(old) - set(new):
+    ones last) and those new lacks taken out, every other line and comment in it kept; None
+    when the block isn't an indented mapping."""
+    if not isinstance(old, dict):
         return None
     lines = _lines(text)
     span = _spans(lines)[1].get(key)
@@ -557,13 +557,15 @@ def _nested(text: str, key: str, old: object, new: dict) -> str | None:
         return None
     inner = "".join(line.removeprefix(pad) for line in body)
     changed = {k: _dump({k: v}) for k, v in new.items() if k not in old or old[k] != v}
+    changed |= {k: "" for k in old if k not in new}
     spliced = _lines(_splice(inner, changed, at_end=True))
     return lines[span[0]] + "".join(pad + line if line.strip() else line for line in spliced)
 
 
 def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
     """Replace these top-level keys' blocks in YAML text, leaving every other line, comments
-    included, as it is; comments directly above a key stay with that key. A key the file
+    included, as it is; comments directly above a key stay with that key. An empty block takes
+    the key out, leaving the lines of comment above and inside it. A key the file
     lacks goes right after the one before it in `blocks`, else right above the one after it,
     else above the file's first key (at_end: after its last), else at the end."""
     lines = _lines(text)
@@ -578,7 +580,10 @@ def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
     edits: list[tuple[int, int, str]] = []  # (start, end, new text) over the original lines
     for n, key in enumerate(keys):
         if key in spans:
-            edits.append((*spans[key], blocks[key]))
+            start, end = spans[key]
+            inside = (line.lstrip() for line in lines[start + 1 : end])
+            comments = "".join(line for line in inside if line.startswith("#"))
+            edits.append((start, end, blocks[key] or comments))
             continue
         before = [spans[k][1] for k in keys[:n] if k in spans]
         after = [above(spans[k][0]) for k in keys[n + 1 :] if k in spans]
@@ -636,27 +641,33 @@ def read_mapping(path: Path) -> dict:
 
 
 def write_keys(
-    path: Path, values: dict, check: Callable[[dict], object], at_end: bool = False
+    path: Path,
+    values: dict,
+    check: Callable[[dict], object],
+    at_end: bool = False,
+    remove: Collection[str] = (),
 ) -> None:
-    """Set these top-level keys in the YAML file at path (made if missing), keeping every other
-    key and its comments; a key it lacks goes above its first key (at_end: after its last).
+    """Set these top-level keys in the YAML file at path (made if missing) and take out those in
+    remove, keeping every other key and its comments; a key it lacks goes above its first key
+    (at_end: after its last).
     A mapping already in the file has only its changed entries rewritten, so the comments in
     it stay too. check(the whole new mapping) raises on one that doesn't make sense, and then
     nothing is written. Written atomically."""
     text, bom, newline = _file_text(path)
     data = read_mapping(path)
-    check(data | values)
-    blocks = {
+    wanted = _without(data, *remove) | values
+    check(wanted)
+    blocks = dict.fromkeys(remove, "") | {
         k: (isinstance(v, dict) and _nested(text, k, data.get(k), v)) or _dump({k: v})
         for k, v in values.items()
     }
     new_text = _splice(text, blocks, at_end)
     try:
-        ok = yaml.load(new_text, Loader=_Loader) == data | values
+        ok = yaml.load(new_text, Loader=_Loader) == wanted
     except yaml.YAMLError:
         ok = False
     if not ok:  # a layout the splice can't handle (flow style, anchors...): plain dump
-        new_text = _dump(values | _without(data, *values))
+        new_text = _dump(values | _without(wanted, *values))
     _write_atomic(path, bom + new_text.replace("\n", newline))
 
 
