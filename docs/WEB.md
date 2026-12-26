@@ -513,6 +513,7 @@ The questions, in order:
    and end dates (month and year, or just the year; tick **Present** for one you still do), links
    (web links only) and files that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
    per experience). It starts with one card; **Add another experience** adds more (up to 25).
+   Your finished profile shows about the first 200 characters of each description; **Edit** has it all.
    A file is uploaded when you pick it and kept beside your other uploads; one you remove is
    deleted when you save. Your tailored resumes and cover letters are to be written from these.
    Asked in turn, but a survey finished before it was added stays finished.

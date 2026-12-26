@@ -1710,6 +1710,7 @@
     ["Eligibility and priorities", ["authorization", "priorities", "causes", "extra"]],
   ];
   const COMPANIES_SHOWN = 12;
+  const DESCRIPTION_SHOWN = 200; // characters of each experience's description; the editor has it all
 
   const tag = (text, extra = "") => el("span", { class: `tag${extra}`, text });
   const tags = (texts, extra) => el("span", { class: "tags" }, texts.map((t) => tag(t, extra)));
@@ -1883,6 +1884,15 @@
     render("#edit-cover_letter");
   }
 
+  // text cut to its first max characters, back to the last whole word, with "..." for the rest.
+  function shortened(text, max) {
+    const chars = [...text.trim()]; // by code point, so an emoji is never cut in half
+    if (chars.length <= max) return text;
+    const start = chars.slice(0, max).join("");
+    const whole = /\s/.test(chars[max]) ? start : start.replace(/\s\S*$/, "");
+    return `${whole.trimEnd()}...`;
+  }
+
   // One answer drawn for the summary: tags for picks, a numbered list for a ranking, label and
   // value pairs for a form, the file for an upload. Answer values are only ever set as text.
   function answerView(step) {
@@ -1943,7 +1953,7 @@
               x.company || datesOf(x)
                 ? el("span", { class: "muted small", text: [x.company, datesOf(x)].filter(Boolean).join(" · ") })
                 : null,
-              x.description ? el("p", { class: "summary-text", text: x.description }) : null,
+              x.description ? el("p", { class: "summary-text", text: shortened(x.description, DESCRIPTION_SHOWN) }) : null,
               shown.length ? tags(shown) : null,
             );
           }),
