@@ -19,11 +19,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 
 from . import http, model_backends, redact  # noqa: F401  (verifies TLS with the OS trust store)
-from .llm import Backend, LLMError, claude_plan_env
+from .llm import DEFAULT_MODELS, Backend, LLMError, claude_plan_env
 
 # Set by router.Router.run around each call: the account whose own AI the call runs on (its
 # `forUser` UserAi; None for the server's own AI).
@@ -260,6 +261,11 @@ def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
 
 # ---------------------------------------------------------------- CLI
 
+# What a CLI backend that names no model runs on through model-backends, which refuses one with
+# none. Claude Code's "default" is the default of the account it is signed in to, as with no
+# --model, except that it passes over a model saved in its settings or ANTHROPIC_MODEL.
+MB_DEFAULT_MODELS = {**DEFAULT_MODELS, "claude": "default"}
+
 
 @_keyless
 def run_cli(spec, prompt: str, web: bool) -> str:
@@ -268,7 +274,8 @@ def run_cli(spec, prompt: str, web: bool) -> str:
     adapters don't offer (they run tool-free), and the Gemini CLI run through the bridge's
     CLI runner (llm.Backend.run)."""
     if not web and spec.cli in ("claude", "copilot") and model_backends.available():
-        return _mb_run(spec, prompt, web=False)
+        named = spec if spec.model else replace(spec, model=MB_DEFAULT_MODELS[spec.cli])
+        return _mb_run(named, prompt, web=False)
     backend = Backend(spec.cli, spec.model or None, env=spec.login)
     try:
         return backend.run(prompt, web=web)

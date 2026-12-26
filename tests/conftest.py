@@ -222,7 +222,8 @@ class FakeBridge:
     needs neither Node nor the package, and no real key. `handlers` maps an action to a function
     of the request's fields that returns the reply's fields (or raises ModelBackendsError);
     `calls` is every (action, fields) the app sent. The defaults answer as model-backends does
-    for a key's shape and for a key it accepts."""
+    for a key's shape and for a key it accepts. A `run` on a backend with no model is refused, as
+    model-backends' checkBackend does."""
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -254,6 +255,8 @@ class FakeBridge:
 
     def __call__(self, action, *, timeout=60.0, env=None, **payload):
         self.calls.append((action, payload))
+        if action == "run" and not any(b["model"] for b in payload["connections"]["backends"]):
+            raise model_backends.ModelBackendsError("unavailable", "No backend is available")
         handler = self.handlers.get(action)
         if handler is None:
             raise model_backends.ModelBackendsError("unavailable", f"no fake for {action}")

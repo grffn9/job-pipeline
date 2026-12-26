@@ -113,3 +113,7 @@ web search. A task no model here can do says which key to set or CLI to install.
 moves the task on to the next model; other failures stop it after three fallbacks. Use your own
 list with `JOB_PIPELINE_AI_MODELS=path/to/models.yaml`, or pass an explicit chain such as
 `--llm copilot,claude` to use only those CLIs in that order.
+
+A signed-in Claude Code runs on its account's default model. Set `JOB_PIPELINE_CLAUDE_MODEL` (such
+as `opus`) to run its `--llm auto` tasks on another: without it, a model saved in Claude Code's own
+settings or `ANTHROPIC_MODEL` applies only to the tasks that search the web.

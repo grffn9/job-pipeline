@@ -9,6 +9,7 @@ have them); skipped elsewhere. The uv test also fetches a small package from PyP
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import agent, apply
+from job_pipeline import agent, ai_adapters, apply
 from job_pipeline.llm import OWN_AGENT_VAR, OWN_KEY_VAR, LLMError
 
 pytestmark = pytest.mark.skipif(
@@ -57,6 +58,7 @@ class Model(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Turn)
         self.commands, self.results, self.keys = [], [], set()
+        self.asked = []  # the model each request names
 
 
 class Turn(BaseHTTPRequestHandler):
@@ -78,6 +80,7 @@ class Turn(BaseHTTPRequestHandler):
         if not self.path.startswith("/v1/messages") or "count_tokens" in self.path:
             self.send_error(404)
             return
+        self.server.asked.append(body["model"])
         results = [
             part
             for message in body["messages"]
@@ -296,3 +299,16 @@ def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run
     replacing.join(10)
     assert "REPLACED" in read and "CANARY" not in read
     assert all(text in read for text in open_ones.values()), read
+
+
+def test_the_model_name_for_its_own_default_runs_the_model_it_runs_with_none(run):
+    # ai_adapters.run_cli names it to model-backends, which starts no CLI without a model
+    def asked(*args):
+        run.model.asked.clear()
+        argv = [shutil.which("claude"), "-p", "--tools", "", "--no-session-persistence", *args]
+        subprocess.run(argv, input="Hi.", text=True, cwd=run.packet, timeout=120, check=True)
+        return set(run.model.asked)
+
+    own = asked()
+    assert own and asked("--model", ai_adapters.MB_DEFAULT_MODELS["claude"]) == own
+    assert asked("--model", "haiku") != own

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 from cryptography.fernet import Fernet
@@ -451,6 +452,112 @@ def test_a_run_on_an_accounts_own_ai_never_falls_back_to_the_hosts_cli(model_bac
             user={"keys": {"OPENAI_API_KEY": OPENAI_KEY}},
             timeout=30,
         )
+
+
+# A Claude Code that writes down its arguments and prompt, and answers as `--output-format json`
+# does. Its reply is the file beside it.
+FAKE_CLAUDE = """#!/bin/sh
+here=$(dirname "$0")
+echo "$CLAUDE_CONFIG_DIR|$*" >> "$here/said.txt"
+cat > /dev/null
+cat "$here/reply.json"
+"""
+CLAUDE_ANSWER = {
+    "type": "result", "subtype": "success", "is_error": False, "result": '{"ok": true}',
+    "usage": {"input_tokens": 7, "output_tokens": 3},
+}  # fmt: skip
+CLAUDE_LIMIT = {
+    "type": "result", "subtype": "success", "is_error": True,
+    "result": "You've hit your session limit",
+}  # fmt: skip
+
+
+@pytest.fixture
+def fake_claude(model_backends_on, tmp_path, monkeypatch):
+    """The real bridge and package, with FAKE_CLAUDE first on PATH: gives its folder."""
+    if os.name == "nt":
+        pytest.skip("the fake claude is a shell script")
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "cli", ai_adapters.run_cli)  # conftest fakes it
+    monkeypatch.delenv("JOB_PIPELINE_CLAUDE_MODEL", raising=False)
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    (folder / "claude").write_text(FAKE_CLAUDE, encoding="utf-8")
+    (folder / "claude").chmod(0o755)
+    (folder / "reply.json").write_text(json.dumps(CLAUDE_ANSWER), encoding="utf-8")
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    return folder
+
+
+def _claude_router(tmp_path, own: bool) -> Router:
+    """The bundled list's router with Claude Code alone: an account's own plan, or the server's."""
+    login = {"claude": {"CLAUDE_CONFIG_DIR": str(tmp_path / "pat")}}
+    given = {"own": {}, "own_logins": login} if own else {"own": None}
+    r = Router.load(ledger=tmp_path / "ai-usage.jsonl", **given)
+    r.backends = [b for b in r.backends if b.id == "claude-cli"]
+    return r
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["own plan", "server's sign-in"])
+def test_the_real_package_runs_every_tool_free_task_on_claude_code_alone(
+    fake_claude, tmp_path, own
+):
+    # The bundled list names no model for Claude Code, and the package starts none without one.
+    r = _claude_router(tmp_path, own)
+    tasks = [t.name for t in r.tasks.values() if not t.web]
+    assert "classify" in tasks and "read_posting" in tasks
+    for task in tasks:
+        out = r.run("p", task=task)
+        assert out == '{"ok": true}'
+        assert (out.input_tokens, out.output_tokens) == (7, 3)
+    said = (fake_claude / "said.txt").read_text("utf-8").splitlines()
+    assert len(said) == len(tasks)
+    for line in said:
+        folder, args = line.split("|", 1)
+        assert "--model default " in args  # the account's own default, as with no --model
+        if own:
+            assert folder == str(tmp_path / "pat")
+
+
+def test_the_real_package_runs_claude_code_on_the_model_the_server_names(
+    fake_claude, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JOB_PIPELINE_CLAUDE_MODEL", "sonnet")
+    _claude_router(tmp_path, own=True).run("p", task="classify")
+    assert "--model sonnet " in (fake_claude / "said.txt").read_text("utf-8")
+
+
+def test_a_claude_code_limit_through_the_real_package_pauses_the_plan(fake_claude, tmp_path):
+    (fake_claude / "reply.json").write_text(json.dumps(CLAUDE_LIMIT), encoding="utf-8")
+    r = _claude_router(tmp_path, own=True)
+    with pytest.raises(LLMError, match="session limit"):
+        r.run("p", task="classify")
+    assert r.ledger.paused("claude-code")  # the key every earlier version used
+    assert _claude_router(tmp_path, own=True).ranked("classify") == []
+
+
+@pytest.mark.parametrize(
+    ("cli", "model", "sent"),
+    [
+        ("claude", "", "default"),
+        ("claude", "opus", "opus"),
+        ("copilot", "", llm.DEFAULT_MODELS["copilot"]),
+        ("copilot", "m", "m"),
+    ],
+)
+def test_a_cli_with_no_model_goes_to_model_backends_with_its_default(fake_bridge, cli, model, sent):
+    fake_bridge.handlers["run"] = lambda **kw: {"text": "ok"}
+    spec = replace(_cli_spec(cli), model=model)
+    assert ai_adapters.run_cli(spec, "p", False) == "ok"
+    (request,) = fake_bridge.sent("run")
+    (backend,) = request["connections"]["backends"]
+    assert backend["model"] == sent
+
+
+def test_a_claude_web_task_with_no_model_still_leaves_it_to_the_cli(fake_bridge, monkeypatch):
+    monkeypatch.setattr(llm.shutil, "which", lambda name: f"/bin/{name}")
+    fake_bridge.handlers["cli_exec"] = lambda **kw: {"code": 0, "stdout": "ok"}
+    assert ai_adapters.run_cli(replace(_cli_spec("claude"), model=""), "p", True) == "ok"
+    assert "--model" not in fake_bridge.sent("cli_exec")[0]["argv"]
 
 
 def test_router_binds_each_call_on_an_accounts_own_ai_to_that_account(

@@ -13,7 +13,6 @@ import os
 import shutil
 import subprocess
 import threading
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -565,8 +564,6 @@ def test_the_real_bridge_starts_claude_after_the_switch_on_the_plan_alone(
     monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(llm.shutil, "which", REAL_WHICH)  # model_backends has to find Node
     r = over_openrouters_cap(tmp_path)
-    # model-backends starts no backend without a model name, which the bundled list leaves out
-    r.backends = [replace(b, model="sonnet") if b.id == "claude-cli" else b for b in r.backends]
     with pytest.raises(llm.LLMError) as failed:  # it only wrote down its environment
         r.run("p", task="classify")
     assert said.exists(), f"claude wasn't started: {failed.value}"
