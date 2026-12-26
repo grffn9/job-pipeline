@@ -629,5 +629,6 @@ applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
 Each answer is checked by the server and saved in the signed-in account's own folder, as
 `profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
 set; `<account>` is a hash of the email), with uploads beside it as `resume.<ext>` and
-`cover_letter.<ext>`. No other account reads them, and the profiles folder is gitignored.
+`cover_letter.<ext>` (or `resume-2.<ext>` and `cover_letter-2.<ext>`: a new upload is saved beside
+the one it replaces, which is deleted only once the new one is recorded). No other account reads them, and the profiles folder is gitignored.
 Reloading the page picks up where you left off.
