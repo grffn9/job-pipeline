@@ -219,6 +219,25 @@ def test_the_server_answers_every_request_and_no_notification(tmp_path):
     assert json.loads(replies.getvalue()) == {"jsonrpc": "2.0", "id": 7, "result": {}}
 
 
+def test_the_server_answers_on_after_a_call_it_cant_do(tmp_path):
+    (tmp_path / "a.md").write_text("kept", encoding="utf-8")
+    calls = [
+        ("write_file", {"path": "a.md", "content": "half \ud83d"}),
+        ("edit_file", {"path": "a.md", "old": "kept", "new": "half \ud83d"}),
+        ("read_file", {"path": "a.md", "part": "9" * 5000}),
+        ("read_file", {"path": "a.md"}),
+    ]
+    lines = [
+        json.dumps({"id": i, "method": "tools/call", "params": {"name": name, "arguments": given}})
+        for i, (name, given) in enumerate(calls)
+    ]
+    replies = io.BytesIO()
+    packet_tools.serve(tmp_path, io.BytesIO("\n".join(lines).encode("ascii")), replies)
+    results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
+    assert [r["isError"] for r in results] == [True, True, True, False]
+    assert results[-1]["content"][0]["text"] == "kept"
+
+
 def test_the_server_starts_as_the_settings_say(tmp_path):
     (tmp_path / "é.md").write_text("x", encoding="utf-8")
     server = gemini_agent.settings(tmp_path, "m")["mcpServers"]["packet"]
