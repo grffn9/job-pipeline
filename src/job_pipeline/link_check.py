@@ -44,11 +44,32 @@ CLOSED = "posting has closed"
 UNREADABLE = "link couldn't be checked"
 REASONS = (MISSING, OTHER_PAGE, CLOSED, UNREADABLE)
 
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
 _CLOSED_RE = re.compile(
     r"\b(?:job|position|posting|role|requisition|vacancy|opening)\b[^.!?\n]{0,40}"
     r"\b(?:no longer (?:available|open|active|accepting)|(?:has|have) been (?:filled|closed)"
     r"|(?:has|is|was) (?:now )?(?:closed|expired))\b"
     r"|\bno longer accepting applications\b",
+    re.I,
+)
+# A closing an open posting only looks ahead to: "until the position has been filled", "if the
+# job is closed or has been filled". It runs from its first word to the closing itself, within
+# one clause (a line break before a small letter is only a wrapped line). "Until filled", a date
+# ("until 5 June") and "if you ..." are complete without a closing, so one that follows them is a
+# real notice; so is one after "but" or "because", or with "now" in it.
+_CLAUSE = (
+    r"(?:(?!\b(?:but|because|since|(?<!time )as)\b| - )"
+    r"(?:[^.!?,;:|()\n\u2013\u2014]|\([^()\n]*\)|(?-i:\n(?=\s*[a-z]))))"
+)
+_ENDED = (
+    r"\b(?:no longer (?:available|open|active|accepting)|(?:has|have) been (?:filled|closed)"
+    r"|(?:has|is|was) (?:closed|expired))\b"
+)
+_NOT_YET_RE = re.compile(
+    r"\b(?:until|till?|unless|if|once|when(?:ever)?|before|whether|as soon as|in case"
+    r"|after(?= th))\b"
+    rf"(?!\s+(?:you|filled|closed|(?:the )?\d+\S*\s+(?:of )?{_MONTH}|{_MONTH}\s+\d+|\d+[/.-]\d+)\b)"
+    rf"{_CLAUSE}{{0,80}}?{_ENDED}(?: or\b{_CLAUSE}{{0,40}}?{_ENDED})*",
     re.I,
 )
 _BRACKETED = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
@@ -97,6 +118,11 @@ def _names(page: Page, title: str) -> bool:
     return any(w <= _words(name) for name in parser.found for w in wanted)
 
 
+def _closed(text: str) -> bool:
+    """Whether a page's text says its posting has closed, not only what happens once it does."""
+    return bool(_CLOSED_RE.search(_NOT_YET_RE.sub(" ", text)))
+
+
 def _lost_id(job: Job, final: str) -> bool:
     """Whether following the link dropped the posting's id from the address: it fell back to a
     page about something else, such as the list of openings."""
@@ -119,7 +145,7 @@ def problem(job: Job, *, listed: bool = False) -> str:
         return MISSING
     if _names(page, job.title):
         # A board that just listed the job knows better than a phrase on its page.
-        closed = not listed and _CLOSED_RE.search(html_to_text(page.html))
+        closed = not listed and _closed(html_to_text(page.html))
         return CLOSED if closed else ""
     if listed and not _lost_id(job, page.url):
         return ""
