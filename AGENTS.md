@@ -216,7 +216,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`), the scan's job titles and level (`target_for_answers`, a
   `match.Target`) and the company-type mix (`company_mix`), and runs the background
-  company pull (`Pull`, with a per-company fetch seam; `board_scanner` scans and saves each
+  company pull (`Pull`, with a per-company fetch seam, kept in the account's pull.json until it
+  ends so `Pull.resume` carries on after a restart; `board_scanner` scans and saves each
   company with a board, after `boards.Finder` finds any board sources.yaml lacks with
   `llm.find_board`, probes it, and appends it to sources.yaml and companies.md);
   `llm.suggest_companies` drafts the

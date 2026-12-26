@@ -2391,7 +2391,13 @@ def _ui_workspace(
     rescan_fetch = onboarding.board_scanner(
         on_file, scan_for_survey, save, find=own_boards_first(rescan_finder), saving=book.saving
     )
-    pull = onboarding.Pull(fetch, on_done=book.record_scan, wanted=book.wanted)
+    pull = onboarding.Pull(
+        fetch,
+        on_done=book.record_scan,
+        wanted=book.wanted,
+        saved=paths.folder / onboarding.PULL_FILE,  # not the survey's, which a download zips
+    )
+    pull.resume()  # one a restart cut short carries on
     rescans = ui.CompanyScans(
         rescan_fetch, slots=limits.slots, usage=usage, on_done=book.record_scan
     )
@@ -2556,6 +2562,7 @@ def _clean_saved(profiles: Path, ledger: Path) -> None:
     steps = (
         lambda folder: onboarding.Onboarding(folder / "onboarding").clean_saved(),
         lambda folder: book(folder).clean_saved(),
+        lambda folder: redact.clean_files(folder, [onboarding.PULL_FILE], keys, until, whole=True),
         lambda folder: redact.clean_files(folder / "runs", _RUN_RECORDS, keys, until, whole=True),
         lambda folder: agent.clean_logs(folder / "applications", folder / "runs", until=until),
     )

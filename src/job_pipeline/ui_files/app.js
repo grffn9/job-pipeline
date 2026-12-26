@@ -122,6 +122,10 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+// How long to wait before each new try at a read the server was down for: it is back within
+// seconds of a restart.
+const RETRY_WAITS = [1000, 2000, 3000, 4000, 5000];
+
 async function api(path, body) {
   const opts =
     body === undefined
@@ -131,12 +135,21 @@ async function api(path, body) {
           headers: { "Content-Type": "application/json", "X-Job-Pipeline-Token": TOKEN },
           body: JSON.stringify(body),
         };
-  const resp = await fetch(path, opts);
-  let data = {};
-  try {
-    data = await resp.json();
-  } catch {
-    // not JSON: the status line says what happened
+  let resp;
+  let data;
+  for (let tries = 0; ; tries++) {
+    resp = await fetch(path, opts);
+    data = {};
+    try {
+      data = await resp.json();
+    } catch {
+      // not JSON: the status line says what happened
+    }
+    // A 502 with no error of the server's own comes from the proxy in front of it, which can't
+    // reach it: it is restarting. Only a read is asked again, as a change may have been made.
+    const down = resp.status === 502 && !data.error && body === undefined;
+    if (!down || tries >= RETRY_WAITS.length) break;
+    await new Promise((resolve) => setTimeout(resolve, RETRY_WAITS[tries]));
   }
   if (resp.status === 401) {
     // signed out (the session ended, or the owner turned this sign-in off): sign in again
