@@ -189,7 +189,8 @@
 
   // An upload to step was refused: say so on that question only, as it may have been left since.
   function showUploadError(step, message) {
-    if (currentStep() === step) showStepError(message);
+    const shown = currentStep(); // compared by id: each reply brings new step objects
+    if (shown && shown.id === step.id) showStepError(message);
   }
 
   function option(label, pressed, onclick, extra = {}) {

@@ -1632,8 +1632,10 @@ def test_back_during_the_save_that_sets_the_profile_up_still_starts_the_scan():
 def refused_upload(step_id: str, path: str, *actions: str) -> dict:
     """An upload on the step's question, refused only at a "release" action."""
     before = {i: ["x"] for i in IDS[: IDS.index(step_id)]}
+    before["companies"] = [{"name": "Elm Works", "selected": True}]
     views = {
         "*": survey_view(before, at=step_id),
+        "POST /api/onboarding/answer": survey_view(before, at=step_id),
         f"POST /api/onboarding/{path}": {"held": {"fails": "too big"}},
     }
     return run_survey(views, ["upload", *actions])
@@ -1644,6 +1646,10 @@ def refused_upload(step_id: str, path: str, *actions: str) -> dict:
 )
 def test_an_uploads_error_shows_only_on_its_own_question(step_id, path):
     shown = refused_upload(step_id, path, "release")
+    assert "too big" in shown["error"]
+    # Left and come back to (the save in between answers with new step objects): shown there.
+    shown = refused_upload(step_id, path, "click:Back", "submit", "release")
+    assert shown["question"] == question(step_id)
     assert "too big" in shown["error"]
     shown = refused_upload(step_id, path, "click:Back", "release")
     assert shown["question"] == question(IDS[IDS.index(step_id) - 1])
