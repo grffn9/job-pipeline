@@ -1585,6 +1585,144 @@ def test_adding_a_company_already_listed_ticks_it_again(site):
     assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme", "Zeta"]
 
 
+MORE = "/api/companies/more"
+
+
+def find_more(site, count=20):
+    """Ask for more companies with the field and job title the search needs answered."""
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    return post(site, MORE, {"count": count})
+
+
+def test_more_companies_are_found_beyond_every_one_on_the_companies_page(site):
+    # Acme was unticked and Zeta is only in the stored jobs: both are on the page already.
+    list_companies(site, company("Acme", selected=False), company("Hooli"))
+    assert call(site, "GET", MORE)[2] == {"state": "idle", "error": "", "companies": []}
+    status, _, data = find_more(site, 15)
+    assert status == 202 and data["state"] == "done"
+    (basis,) = site.suggest.calls
+    assert basis["count"] == 15 and basis["listed"] == ["Acme", "Hooli", "Zeta"]
+    assert basis["fields"] == ["Finance & Banking"] and basis["titles"] == ["Financial Analyst"]
+    assert site.suggest.backends == [site.ws.own_ai()]
+    assert [c["name"] for c in data["companies"]] == ["Fidelity", "Vanguard"]
+    assert call(site, "GET", MORE)[2] == data
+    # Only shown: the list, the survey's suggestions and its number stay as they were.
+    assert [c["name"] for c in saved_companies(site)] == ["Acme", "Hooli"]
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["suggested"] is None and "company_count" not in view["answers"]
+
+
+def test_finding_more_again_keeps_the_ones_found_and_asks_beyond_them(site):
+    list_companies(site)
+    find_more(site)
+    site.suggest.companies = [{"name": "vanguard"}, {"name": "Schwab"}]
+    data = find_more(site)[2]
+    assert site.suggest.calls[1]["listed"] == ["Acme", "Zeta", "Fidelity", "Vanguard"]
+    assert [c["name"] for c in data["companies"]] == ["Fidelity", "Vanguard", "Schwab"]
+
+
+def test_the_found_companies_picked_are_added_checked_and_scanned(site):
+    list_companies(site)
+    site.suggest.companies = [
+        {"name": "Fidelity", "why": "asset manager", "type": "large",
+         "careers": "https://fidelity.example.com/jobs"},
+        {"name": "Vanguard", "why": "index funds"},
+    ]  # fmt: skip
+    find_more(site)
+    status, _, data = post(site, f"{MORE}/add", {"names": ["fidelity"]})
+    assert status == 201 and data["added"] == data["queued"] == ["Fidelity"]
+    assert [c["name"] for c in data["more"]["companies"]] == ["Vanguard"]
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Fidelity"]
+    assert saved_companies(site)[-1] == {
+        "name": "Fidelity", "why": "asset manager", "selected": True, "custom": False,
+        "type": "large", "careers": "https://fidelity.example.com/jobs",
+    }  # fmt: skip
+    assert site.kinds.calls == []  # its kind came with it
+
+
+def test_a_found_company_added_another_way_meanwhile_is_left_as_it_is(site):
+    list_companies(site)
+    find_more(site)
+    list_companies(site, company("Acme"), company("Vanguard", selected=False))
+    assert [c["name"] for c in call(site, "GET", MORE)[2]["companies"]] == ["Fidelity"]
+    status, _, data = post(site, f"{MORE}/add", {"names": ["Vanguard", "Fidelity"]})
+    assert status == 201 and data["added"] == ["Fidelity"]
+    assert companies_of(site)["Vanguard"]["selected"] is False
+
+
+def test_a_found_companys_unusable_link_is_dropped_so_it_can_still_be_added(site):
+    list_companies(site)
+    site.suggest.companies = [
+        {"name": "Fidelity", "why": "w" * 300, "careers": "http://10.0.0.5/jobs"},
+        {"name": "Acme"}, {"name": "Vanguard", "careers": "https://www.linkedin.com/x"},
+    ]  # fmt: skip
+    found = find_more(site)[2]["companies"]
+    assert [(c["name"], c["careers"]) for c in found] == [("Fidelity", ""), ("Vanguard", "")]
+    assert post(site, f"{MORE}/add", {"names": ["Fidelity", "Vanguard"]})[0] == 201
+
+
+def test_a_running_search_for_more_companies_carries_on_instead_of_starting_again(site):
+    list_companies(site)
+    find_more(site)
+    held = []
+    site.app.background = held.append
+    assert post(site, MORE, {"count": 5})[2]["state"] == "running"
+    assert post(site, MORE, {"count": 5})[2]["state"] == "running"
+    assert len(held) == 1
+    held[0]()
+    assert call(site, "GET", MORE)[2]["state"] == "done"
+
+
+def test_a_failed_search_for_more_companies_says_why_and_keeps_the_ones_found(site):
+    list_companies(site)
+    find_more(site)
+    site.suggest.error = f"timed out reading {site.tmp_path / 'secret.txt'}"
+    data = find_more(site)[2]
+    assert data["state"] == "failed" and "timed out" in data["error"]
+    assert server_paths(data, site.tmp_path) == []
+    assert [c["name"] for c in data["companies"]] == ["Fidelity", "Vanguard"]
+
+
+@pytest.mark.parametrize("body", [{}, {"count": 0}, {"count": 101}, {"count": "5"}, [5]])
+def test_a_search_for_more_companies_needs_a_number_from_1_to_100(site, body):
+    list_companies(site)
+    status, _, data = post(site, MORE, body)
+    assert status == 400 and "1 to 100" in data["error"]
+    assert site.suggest.calls == []
+
+
+def test_a_search_for_more_companies_needs_the_accounts_ai(site):
+    list_companies(site)
+    site.ws.ai = False
+    assert find_more(site)[0] == 403
+    assert site.suggest.calls == []
+
+
+def test_a_search_for_more_companies_asks_for_no_more_than_the_list_has_room_for(site):
+    many = [company(f"Co {n}") for n in range(onboarding.COMPANY_LIMIT)]
+    list_companies(site, *many[:-3])
+    find_more(site, 50)
+    assert site.suggest.calls[0]["count"] == 3
+    list_companies(site, *many)
+    status, _, data = find_more(site, 50)
+    assert status == 409 and str(onboarding.COMPANY_LIMIT) in data["error"]
+
+
+@pytest.mark.parametrize("body", [{}, {"names": []}, {"names": "Fidelity"}, {"names": [1]}, []])
+def test_adding_found_companies_needs_their_names(site, body):
+    list_companies(site)
+    assert post(site, f"{MORE}/add", body)[0] == 400
+
+
+def test_adding_a_company_that_wasnt_found_is_refused(site):
+    list_companies(site)
+    status, _, data = post(site, f"{MORE}/add", {"names": ["Globex"]})
+    assert status == 404 and "Globex" in data["error"]
+    assert list(companies_of(site)) == ["Acme", "Zeta"]
+
+
 def test_a_company_typed_in_gets_its_kind_from_the_ai_and_it_is_saved(site):
     list_companies(site)
     site.kinds.kinds["Globex Corp"] = "large"
@@ -6900,8 +7038,9 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     labels = dict(onboarding.COMPANY_TYPES)
     assert kw["company_types"] == [("startup", labels["startup"], 67),
                                    ("large", labels["large"], 33)]  # fmt: skip
-    app.suggest(basis | {"count": 20})
+    app.suggest(basis | {"count": 20, "listed": ["Globex"]})
     _, _, kw = asked["companies"]
+    assert list(kw["listed"]) == ["Globex"]
     assert kw["limit"] == 20  # only as many as the person chose, split the same way
     assert kw["company_types"] == [("startup", labels["startup"], 13),
                                    ("large", labels["large"], 7)]  # fmt: skip

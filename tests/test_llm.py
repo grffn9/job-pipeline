@@ -1149,6 +1149,26 @@ def test_suggest_companies_keeps_what_it_has_when_a_later_call_fails():
     assert suggested_for(backend) == {"startup": 1, "large": 1}
 
 
+def test_suggest_companies_goes_beyond_the_companies_already_listed():
+    backend = Employers({"Startups": names("S", 9), "Large enterprises": names("L", 9)})
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=TYPES,
+                                      listed=["S0", "S1", "L0"])  # fmt: skip
+    assert {c["name"] for c in companies} == {"S2", "S3", "L1", "L2", "L3"}  # the full number
+
+
+def test_suggest_companies_drops_a_listed_company_the_ai_names_anyway():
+    reply = [{"name": "FIDELITY  investments"}, {"name": "Vanguard"}]
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], FakeBackend(reply),
+                                      listed=["Fidelity Investments"])  # fmt: skip
+    assert [c["name"] for c in companies] == ["Vanguard"]
+
+
+def test_suggest_companies_with_nothing_beyond_the_listed_ones_is_an_error():
+    with pytest.raises(llm.LLMError, match="no companies"):
+        llm.suggest_companies(["Finance"], ["Analyst"], FakeBackend([{"name": "Vanguard"}]),
+                              listed=["vanguard"])  # fmt: skip
+
+
 def test_suggest_companies_without_types_asks_for_the_rest_too():
     known = names("Co", 9)
 

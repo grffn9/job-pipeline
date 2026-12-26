@@ -96,6 +96,8 @@ const state = {
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
   companyQuery: "",
+  more: null, // the search for more companies, as /api/companies/more last gave it
+  moreUnticked: new Set(), // the found companies (companyKey) you unticked, left out of Add
   companiesStale: false, // a redraw waits while you type a note
   // Interview Prep, as /api/interviews last gave it: {stages, jobs (tracked, with their
   // interviews and prep), others (to start tracking)}, the upcoming interview being edited
@@ -332,7 +334,7 @@ function statusOptions() {
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
 const DIALOGS = [
   "#add-job-dialog", "#discover-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog",
-  "#links-dialog", "#left-out-dialog",
+  "#links-dialog", "#left-out-dialog", "#more-dialog",
 ];
 
 function showError(message) {
@@ -4623,7 +4625,9 @@ async function companyChange(path, body, done, jobs = true) {
     schedulePoll(); // poll at the busy pace while a company it queued is scanned
     return data;
   } catch (e) {
-    const target = body.name || body.url || body.careers || (body.names && body.names.join(", ")) || "companies";
+    const names = body.names || [];
+    const several = names.length > 3 ? plural(names.length, "company", "companies") : names.join(", ");
+    const target = body.name || body.url || body.careers || several || "companies";
     showError(`Couldn't change ${target}: ${e.message}`);
     renderCompanies(); // the box or note back as the server has it
     return null;
@@ -4676,6 +4680,151 @@ async function addCompany(event) {
     $("#company-add-name").value = "";
     $("#company-add-careers").value = "";
   }
+}
+
+// --- Find more companies: the AI's search for ones beyond the page's, to add the ones you pick ---
+
+let moreTimer;
+let moreAsked = 0; // only the latest read asked for is shown; a search started or a close ends it
+
+function stopMore() {
+  clearTimeout(moreTimer);
+  moreAsked += 1;
+}
+
+async function openMore() {
+  state.more = null;
+  openDialog($("#more-dialog"));
+  showAiSetup("more-ai-setup", state.ai ? "" : "Finding more companies needs AI: connect yours first.");
+  renderMore();
+  await refreshMore();
+}
+
+function closeMore() {
+  stopMore();
+  closeDialog($("#more-dialog"));
+}
+
+function followMore() {
+  if (state.more.state === "running" && $("#more-dialog").hasAttribute("open")) {
+    moreTimer = setTimeout(refreshMore, POLL_ACTIVE);
+  }
+}
+
+// The search as the server has it now; while it runs and the dialog is open, again shortly. A
+// read that fails is asked again a few times (failed: how many just did, in a row).
+async function refreshMore(failed = 0) {
+  stopMore();
+  const asked = moreAsked;
+  try {
+    const more = await api("/api/companies/more");
+    if (asked !== moreAsked) return;
+    state.more = more;
+  } catch (e) {
+    if (asked !== moreAsked) return;
+    if (pollAgain(e, failed)) {
+      moreTimer = setTimeout(() => refreshMore(failed + 1), retryWait(POLL_ACTIVE, failed));
+      return;
+    }
+    const companies = state.more ? state.more.companies : [];
+    state.more = { state: "failed", error: e.message, companies }; // so it can be started again
+  }
+  renderMore();
+  followMore();
+}
+
+async function startMore(event) {
+  event.preventDefault();
+  if (!state.ai || (state.more && state.more.state === "running")) return;
+  stopMore();
+  $("#more-start").disabled = true;
+  try {
+    state.more = await api("/api/companies/more", { count: Number($("#more-count").value) });
+  } catch (e) {
+    state.more = { state: "failed", error: e.message, companies: state.more ? state.more.companies : [] };
+  }
+  stopMore(); // a read asked for before the search started may hold the one before it
+  renderMore();
+  followMore();
+}
+
+function morePicked() {
+  const companies = state.more ? state.more.companies : [];
+  return companies.map((c) => c.name).filter((name) => !state.moreUnticked.has(companyKey(name)));
+}
+
+function moreSummary(more) {
+  if (!more) return "Loading…";
+  if (more.state === "running") {
+    return "Looking for more companies… This can take a few minutes. You can close this and come back.";
+  }
+  if (more.state === "failed") return more.error || "Couldn't find more companies.";
+  if (more.companies.length) {
+    return `${plural(more.companies.length, "company", "companies")} found. Untick any you don't want.`;
+  }
+  return more.state === "done" ? "No companies left to add. Press Find to look for more." : "";
+}
+
+function moreItem(c) {
+  const key = companyKey(c.name);
+  return el(
+    "li",
+    {},
+    el("input", {
+      type: "checkbox",
+      "data-name": c.name,
+      "aria-label": `Add ${c.name}`,
+      checked: !state.moreUnticked.has(key),
+      onchange: (e) => {
+        if (e.target.checked) state.moreUnticked.delete(key);
+        else state.moreUnticked.add(key);
+        renderMoreAdd();
+      },
+    }),
+    el(
+      "span",
+      { class: "removed-name" },
+      WEB_LINK.test(c.careers || "")
+        ? el("a", { href: c.careers, target: "_blank", rel: "noopener noreferrer", title: "Open its careers page", text: c.name })
+        : el("span", { text: c.name }),
+      el("span", { class: "muted small", text: [c.type, c.why].filter(Boolean).join(" · ") }),
+    ),
+  );
+}
+
+function renderMoreAdd() {
+  const n = morePicked().length;
+  $("#more-add").disabled = !n;
+  $("#more-add").textContent = n ? `Add ${plural(n, "company", "companies")}` : "Add companies";
+}
+
+function renderMore() {
+  const more = state.more;
+  $("#more-start").disabled = !state.ai || Boolean(more && more.state === "running");
+  $("#more-status").textContent = moreSummary(more);
+  $("#more-status").className = more && more.state === "failed" ? "survey-error" : "muted";
+  const companies = more ? more.companies : [];
+  $("#more-list").hidden = !companies.length;
+  $("#more-list").replaceChildren(...companies.map(moreItem));
+  renderMoreAdd();
+}
+
+async function addMore() {
+  const names = morePicked();
+  if (!names.length) return;
+  $("#more-add").disabled = true;
+  const data = await companyChange("/api/companies/more/add", { names }, (d) =>
+    d.added.length
+      ? `Added ${plural(d.added.length, "company", "companies")}` + (d.queued.length ? ": scanning for jobs now" : "")
+      : "Those companies were already on your list",
+  );
+  if (data) {
+    stopMore();
+    state.more = data.more;
+  }
+  renderMore();
+  if (data && !data.more.companies.length && data.more.state !== "running") closeMore();
+  else if (data) followMore();
 }
 
 async function loadCompanies() {
@@ -5305,6 +5454,11 @@ function wire() {
   $("#scan-selected").addEventListener("click", () => scanSelected().catch(() => {}));
   $("#refresh-checked-companies").addEventListener("click", () => refreshCheckedCompanies());
   $("#company-add-form").addEventListener("submit", addCompany);
+  $("#find-more").addEventListener("click", () => openMore());
+  $("#more-form").addEventListener("submit", startMore);
+  $("#more-add").addEventListener("click", () => addMore());
+  $("#more-close").addEventListener("click", closeMore);
+  $("#more-dialog").addEventListener("close", stopMore);
   $("#companies-refresh").addEventListener("click", () => loadCompanies());
   $("#interview-track-form").addEventListener("submit", trackJob);
   $("#interviews-refresh").addEventListener("click", () => loadInterviews());

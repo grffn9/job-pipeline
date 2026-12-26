@@ -755,6 +755,27 @@ def _company_list(value) -> list[dict]:
     return list(out.values())
 
 
+def tidy_found(companies: list[dict]) -> list[dict]:
+    """Companies an AI found, as the list would save them ticked. A reason, kind or careers link
+    the list would refuse is left blank, so one bad answer never keeps the company, or others
+    added with it, off the list; one whose name it would refuse is left out."""
+    out = []
+    for c in companies:
+        kept = {"name": c.get("name")}
+        try:
+            _company_list([kept])
+        except SurveyError:
+            continue
+        for key in ("why", "type", "careers"):
+            try:
+                _company_list([kept | {key: c.get(key)}])
+            except SurveyError:
+                continue
+            kept[key] = c.get(key)
+        out += _company_list([kept])
+    return out
+
+
 def _merge_companies(base: list[dict], mine: list[dict], now: list[dict]) -> list[dict]:
     """now, the saved list, with the changes that turned base (the list a page showed) into
     mine: only what the person changed there is changed, so what was added, removed, ticked or

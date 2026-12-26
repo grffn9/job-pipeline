@@ -2673,6 +2673,7 @@ def cmd_ui(args) -> int:
             limit=count,
             company_types=[(value, types.get(value, value), n) for value, n in mix],
             home=basis["home"],
+            listed=basis.get("listed", ()),  # the Companies tab's Find more companies
         )
 
     app = ui.App(

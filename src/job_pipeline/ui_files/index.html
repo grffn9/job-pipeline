@@ -153,6 +153,7 @@
         </div>
         <div class="page-actions">
           <button type="button" class="quiet" id="companies-refresh">Refresh</button>
+          <button type="button" id="find-more" title="Ask the AI for companies that aren't on this page yet">Find more companies</button>
           <button type="button" id="refresh-checked-companies" title="Refresh all checked companies">Refresh checked</button>
           <button type="button" id="scan-selected">Scan checked companies</button>
         </div>
@@ -353,6 +354,27 @@
       <div class="left-out-groups" id="left-out-groups"></div>
       <div class="dialog-actions">
         <button type="button" class="primary" id="left-out-close">Done</button>
+      </div>
+    </div>
+  </dialog>
+  <!-- Find more companies: the AI's search for ones beyond the Companies tab's, each with a tick
+       for Add (app.js openMore). Names, reasons and links are set as text. -->
+  <dialog id="more-dialog" aria-labelledby="more-title">
+    <div class="questions">
+      <h2 id="more-title">Find more companies</h2>
+      <p class="muted">The AI looks for employers that aren't on your Companies page yet, from
+        your profile's fields, job titles, company types and home. You choose which to add.</p>
+      <form class="suggest-row" id="more-form">
+        <label for="more-count">Companies to find</label>
+        <input type="number" id="more-count" min="1" max="100" value="20" required>
+        <button type="submit" id="more-start">Find</button>
+      </form>
+      <div class="ai-setup" id="more-ai-setup" role="alert" hidden></div>
+      <p id="more-status" role="status"></p>
+      <ul class="removed-list" id="more-list" hidden></ul>
+      <div class="dialog-actions">
+        <button type="button" id="more-close">Close</button>
+        <button type="button" class="primary" id="more-add" disabled>Add companies</button>
       </div>
     </div>
   </dialog>

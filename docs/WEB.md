@@ -53,6 +53,11 @@ The page has three tabs:
   for a removed one saves nothing. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
   you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
+  **Find more companies** asks the AI for as many as you choose (1 to 100) that aren't on this page
+  yet, from your profile's fields, job titles, company types and home. Nothing is added until you
+  press Add: untick the ones you don't want, and the rest join your list ticked and are scanned.
+  Searching again looks past the ones already found, which stay listed until you add them or the
+  server restarts. The list holds at most 200 companies.
   A scan leaves out a job whose link doesn't open its posting; under its Status each company
   says how many its last scan left out, by reason (the link leads nowhere, opens another page,
   the posting has closed, or the link couldn't be checked: some sites turn scans away, so those

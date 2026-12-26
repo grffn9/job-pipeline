@@ -1864,6 +1864,7 @@ SET_UP_GETS = (
             "/api/jobs/links",
             "/api/runs",
             "/api/companies",
+            "/api/companies/more",
             "/api/discover",
         }
     )
@@ -1873,6 +1874,8 @@ SET_UP_GETS = (
 COMPANY_POSTS = frozenset(
     {
         "/api/companies/add",
+        "/api/companies/more",
+        "/api/companies/more/add",
         "/api/companies/select",
         "/api/companies/toggle",
         "/api/companies/notes",
@@ -2207,6 +2210,9 @@ class App:
     _drafting: set = field(default_factory=set, init=False)
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
+    # folder -> its latest search for more companies (the Companies tab): {"state":
+    # running|done|failed, "error", "companies": every one found since the server started}
+    _finding: dict = field(default_factory=dict, init=False)
     # folder -> its latest mission re-rating: {"state": running|done|failed, "rated": jobs given
     # a new score}
     _rerating: dict = field(default_factory=dict, init=False)
@@ -2710,6 +2716,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/companies":
             self._json(self._companies())
+        elif path == "/api/companies/more":
+            self._json(self._found_companies())
         elif path == "/api/onboarding":
             # with what a finished survey's sync would keep, so a reload still shows it
             view = self._ws().sync_profile(self._onboarding().view(), dry_run=True)
@@ -2965,6 +2973,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._discover(body), HTTPStatus.ACCEPTED)
         elif path == "/api/companies/add":
             self._json(self._add_company(body), HTTPStatus.CREATED)
+        elif path == "/api/companies/more":
+            self._json(self._find_companies(body), HTTPStatus.ACCEPTED)
+        elif path == "/api/companies/more/add":
+            self._json(self._add_found(body), HTTPStatus.CREATED)
         elif path == "/api/companies/select":
             self._json(self._select_company(body))
         elif path == "/api/companies/toggle":
@@ -3896,6 +3908,97 @@ class Handler(BaseHTTPRequestHandler):
             else []
         )
         return self._companies() | {"added": added, "queued": queued, "company": added_view}
+
+    def _found_companies(self) -> dict:
+        """The account's latest search for more companies: {"state": idle, running, done or
+        failed, "error", "companies"}, the companies found that aren't on the page yet."""
+        with self.app._drafting_lock:
+            job = dict(self.app._finding.get(str(self._onboarding().folder)) or {})
+        have = {norm(c["name"]) for c in self._companies()["companies"]}
+        return {
+            "state": job.get("state", "idle"),
+            "error": job.get("error", ""),
+            "companies": [c for c in job.get("companies", []) if norm(c["name"]) not in have],
+        }
+
+    def _find_companies(self, body) -> dict:
+        """Ask the AI for {"count": n} companies beyond every one on the Companies tab and the
+        ones found before, in the background as _suggest does; the page polls _found_companies.
+        Nothing is added to the list: the person picks (_add_found). A search already running
+        carries on."""
+        count = survey.check_count(body.get("count") if isinstance(body, dict) else None)
+        store = self._onboarding()
+        answers = store.answers()
+        basis = survey.suggest_basis(answers)
+        if not basis["fields"] or not basis["titles"]:
+            raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
+        room = survey.COMPANY_LIMIT - len(answers.get("companies") or [])
+        if room < 1:
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"your list is full at {survey.COMPANY_LIMIT} companies: remove some first",
+            )
+        self._need_ai("Finding more companies")
+        own_ai = self._ws().own_ai
+        key = str(store.folder)
+        shown = [c["name"] for c in self._companies()["companies"]]
+        with self.app._drafting_lock:
+            job = self.app._finding.get(key) or {}
+            running = job.get("state") == "running"
+            found = list(job.get("companies", []))
+            if not running:
+                self.app._finding[key] = {"state": "running", "error": "", "companies": found}
+        if running:
+            return self._found_companies()
+        listed = list({norm(n): n for n in [*shown, *(c["name"] for c in found)]}.values())
+        basis |= {"count": min(count, room), "listed": listed}
+
+        def work() -> None:
+            companies, error = found, ""
+            try:
+                known = {norm(n) for n in listed}
+                new = survey.tidy_found(self.app.suggest(basis, own_ai()))
+                companies = found + [c for c in new if norm(c["name"]) not in known]
+            except Exception as e:  # noqa: BLE001 - shown on the page, which can ask again
+                logging.getLogger(__name__).exception("couldn't find more companies")
+                error = f"couldn't find more companies: {redact.paths(str(e))}"
+            with self.app._drafting_lock:
+                self.app._finding[key] = {
+                    "state": "failed" if error else "done", "error": error, "companies": companies,
+                }  # fmt: skip
+
+        self.app.background(work)
+        return self._found_companies()
+
+    def _add_found(self, body) -> dict:
+        """Add the {"names": [...]} picked from the companies found to the list, ticked, with
+        the kind, reason and careers link the AI gave, and queue their first scan. One added
+        another way meanwhile is left as it is; one that wasn't found is refused."""
+        names = body.get("names") if isinstance(body, dict) else None
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"names": [companies]}')
+        ws, store = self._ws(), self._onboarding()
+        with self.app._drafting_lock:
+            job = self.app._finding.get(str(store.folder)) or {}
+        found = {norm(c["name"]): c for c in job.get("companies", [])}
+        for name in names:
+            if norm(name) not in found:
+                raise _Refused(HTTPStatus.NOT_FOUND, f"{name} isn't one of the companies found")
+        picked = [found[key] for key in dict.fromkeys(map(norm, names))]
+        added: list[str] = []
+
+        def add(companies: list[dict]) -> list[dict]:
+            have = {norm(c.get("name")) for c in companies}
+            new = [c for c in picked if norm(c["name"]) not in have]
+            added.extend(c["name"] for c in new)
+            return companies + new
+
+        ws.sync_profile(store.update_companies(add))
+        scans = ws.company_scans
+        queued = scans.submit(added) if scans is not None and added else []
+        return self._companies() | {
+            "added": added, "queued": queued, "more": self._found_companies(),
+        }  # fmt: skip
 
     def _select_company(self, body) -> dict:
         """Tick a company (its jobs show on the Jobs tab and it is scanned) or untick it (its

@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -1353,6 +1353,7 @@ def suggest_companies(
     limit: int = SUGGEST_LIMIT,
     company_types: list[tuple[str, str, int]] = (),
     home: str = "",
+    listed: Iterable[str] = (),
 ) -> list[dict]:
     """Employers that hire for these job titles in these fields or industries, best fits
     first, as [{"name", "why", "type", "careers"}], each name once and at most limit.
@@ -1364,6 +1365,8 @@ def suggest_companies(
     are asked again for the missing ones, naming those already listed, up to SUGGEST_TOP_UPS
     times; a type with no more to add leaves its share to the highest-ranked one that has. An
     error only when every type's first call fails.
+    listed names companies the person already has: the calls are told to leave them out, one
+    named anyway is dropped, and limit counts only the others.
     home leans the list toward employers near them. The model may browse (job boards
     included) to see who is hiring, but a careers link is kept only when it is the company's
     own site. The answers are fenced like a posting, so a stray instruction stays data."""
@@ -1375,7 +1378,9 @@ def suggest_companies(
     kinds = [kind for kind in kinds if kind[2] > 0] or [("", "", limit)]
     total = min(limit, sum(n for _, _, n in kinds))
     found: list[list[dict]] = [[] for _ in kinds]  # each kind's companies, best first
-    names: dict[str, str] = {}  # every name found, by its lowercase
+    # every name listed or found, by its lowercase
+    names = {name.lower(): name for name in map(one_line, listed) if name}
+    before = len(names)
     errors = []
     dry: set[int] = set()  # kinds asked again that had nothing to add
     asking = {i: n for i, (_, _, n) in enumerate(kinds)}  # how many more each kind is asked for
@@ -1388,7 +1393,7 @@ def suggest_companies(
                 )
                 for i, n in asking.items()
             }  # fmt: skip
-        first_round = not names
+        first_round = len(names) == before
         for i, future in futures.items():  # in rank order, so a shared name goes to the higher
             try:
                 companies = future.result()
@@ -1400,12 +1405,12 @@ def suggest_companies(
             found[i] += new
             if not new and not first_round:
                 dry.add(i)
-        if not names:
+        if len(names) == before:
             raise LLMError("the AI suggested no companies: " + " | ".join(errors))
         # Each kind is asked for what it lacks, and the highest-ranked one that hasn't run out
         # for what the ones that have left.
         live = [i for i in range(len(kinds)) if i not in dry]
-        missing = total - len(names)
+        missing = total - (len(names) - before)
         if missing <= 0 or not live:
             break
         asking = {i: max(0, kinds[i][2] - len(found[i])) for i in live}

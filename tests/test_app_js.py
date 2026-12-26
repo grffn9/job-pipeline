@@ -2610,6 +2610,75 @@ def test_adding_a_company_lists_it_and_says_it_is_being_scanned():
     assert any("Added Globex: scanning it for jobs now" in s for s in shown["text"])
 
 
+MORE = "/api/companies/more"
+
+
+def found(*names: str, state: str = "done", error: str = "") -> dict:
+    """The search for more companies as the server answers it, with these found so far."""
+    companies = [{"name": n, "why": f"{n} hires analysts", "type": "large", "selected": True,
+                  "careers": f"https://{n.lower()}.example/jobs"} for n in names]  # fmt: skip
+    return {"state": state, "error": error, "companies": companies}
+
+
+def more_calls(shown: dict, path: str = MORE) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == path and c["method"] == "POST"]
+
+
+def test_finding_more_companies_lists_them_and_adds_only_the_ticked_ones():
+    after = {"companies": [firm("Acme"), firm("Globex", "queued")], "added": ["Globex"],
+             "queued": ["Globex"], "more": found("Initech")}  # fmt: skip
+    page = company_views([firm("Acme")]) | {
+        MORE: [found(state="idle"), found(state="running"), found("Globex", "Initech")],
+        f"{MORE}/add": after,
+    }
+    search = [{"press": "find-more"}, {"findMore": 5}, {"wait": 10_000}]
+    shown = run_page(page, clock=True, actions=search)
+    assert "more-dialog" in shown["opened"]
+    assert more_calls(shown) == [{"count": 5}]
+    assert "large · Globex hires analysts" in shown["text"] and "Add 2 companies" in shown["text"]
+    assert shown["companies"] == ["acme"]  # nothing is added until you say so
+    assert_no_cli_details(shown["text"])
+
+    shown = run_page(
+        page, clock=True, actions=[*search, {"untickMore": "Initech"}, {"press": "more-add"}]
+    )
+    assert more_calls(shown, f"{MORE}/add") == [{"names": ["Globex"]}]
+    assert shown["companies"] == ["acme", "globex"]
+    assert any("Added 1 company: scanning for jobs now" in s for s in shown["text"])
+
+
+def test_a_failed_search_for_more_companies_says_why_and_can_be_asked_again():
+    page = company_views([firm("Acme")]) | {
+        MORE: [found(state="idle"), found(state="failed", error="the AI timed out")]
+    }
+    shown = run_page(page, actions=[{"press": "find-more"}, {"findMore": 5}, {"findMore": 6}])
+    assert "the AI timed out" in shown["text"]
+    assert more_calls(shown) == [{"count": 5}, {"count": 6}]
+
+
+def test_a_refused_search_for_more_companies_shows_the_reason_in_the_dialog():
+    refused = {"failsWith": 409, "error": "your list is full"}
+    page = company_views([firm("Acme")]) | {MORE: [found(state="idle"), refused]}
+    shown = run_page(page, actions=[{"press": "find-more"}, {"findMore": 5}])
+    assert "your list is full" in shown["text"]
+
+
+def test_a_search_can_start_before_the_last_one_has_loaded():
+    page = company_views([firm("Acme")]) | {MORE: [found(state="idle"), found("Globex")]}
+    release = {"release": MORE, "n": 1}
+    shown = run_page(page, held=[MORE], actions=[{"press": "find-more"}, {"findMore": 5},
+                                                 {"release": MORE, "n": 2}, release])  # fmt: skip
+    assert "Add 1 company" in shown["text"]  # the late first read doesn't replace the search
+
+
+def test_finding_more_companies_without_an_ai_offers_to_connect_one():
+    page = company_views([firm("Acme")]) | {MORE: found(state="idle")}
+    page["/api/jobs"] = page["/api/jobs"] | {"ai": False}
+    shown = run_page(page, actions=[{"press": "find-more"}, {"findMore": 5}])
+    assert "Finding more companies needs AI: connect yours first." in shown["text"]
+    assert more_calls(shown) == []
+
+
 def test_an_unlisted_company_shows_not_on_your_list_and_can_be_added_or_removed():
     unlisted = firm("Beta", "unlisted", type="", why="")
     shown = run_page(
