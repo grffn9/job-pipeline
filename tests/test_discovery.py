@@ -206,6 +206,35 @@ def test_discover_resolves_ats_and_career_sites_and_discards_aggregator_only_hit
     assert all("aggregator" in reason for _, reason in res.discarded)
 
 
+def test_discover_keeps_a_job_whose_link_starts_like_a_policy_page():
+    def hit(company, url):
+        return {"title": "Privacy Engineer", "company": company, "url": url, "location": "Boston"}
+
+    kept = [
+        hit("Acme", "https://careers.acme.example/careers/privacy-engineer"),
+        hit(
+            "Globex",
+            "https://globex.wd1.myworkdayjobs.com/en-US/Careers/job/Boston/Privacy-Engineer_R1",
+        ),
+        hit("Cloudflare", "https://www.cloudflare.com/careers/jobs/123"),
+        hit("Discord", "https://discord.com/jobs/123"),
+        hit("Reddit", "https://www.reddit.com/careers/123"),
+    ]
+    dropped = [
+        hit("Acme", "https://careers.acme.example/privacy"),
+        hit("Acme", "https://careers.acme.example/privacy-policy"),
+        hit("Acme", "https://careers.acme.example/terms-of-use"),
+        hit("Discord", "https://discord.com/invite/jobs"),
+        hit("Reddit", "https://www.reddit.com/r/jobs"),
+        hit("LinkedIn", "https://www.linkedin.com/jobs/view/999999"),
+    ]
+    res = discover(
+        SearchQuery(keywords=("Privacy",)), adapters=[FixtureAdapter("board", kept + dropped)]
+    )
+    assert [d.canonical_url for d in res.discovered] == [h["url"] for h in kept]
+    assert [h.url for h, _ in res.discarded] == [h["url"] for h in dropped]
+
+
 def test_discover_resolves_aggregator_hit_against_known_ats_board():
     board_jobs = [
         Job(

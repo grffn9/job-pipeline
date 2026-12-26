@@ -126,6 +126,11 @@ def test_html_to_text_handles_escaped_html():
     )
 
 
+def test_html_to_text_separates_table_cells_and_keeps_a_row_on_one_line():
+    table = "<tr><th>Role</th><th>City</th></tr><tr><td>Welder</td><td>Springfield</td></tr>"
+    assert html_to_text(f"<table>{table}</table>") == "Role City\nWelder Springfield"
+
+
 def fake_registry(jobs):
     def fetch(params, queries):
         return [

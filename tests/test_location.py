@@ -875,3 +875,33 @@ def test_parse_new_york_state_is_shared_by_alternatives():
 def test_judge_tier_town_with_new_york_spelled_out(location, bucket):
     prefs = Prefs(commute=(("Near", ("Port Washington, NY",)),))
     assert judge([location], prefs).bucket == bucket
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Non-Remote, Boston, MA",
+        "Not remote, Boston, MA",
+        "NON REMOTE - Boston, MA",
+        "Nonremote, Boston, MA",
+        "Boston, MA (Not Remote)",
+        "Boston, MA - Not remote eligible",
+    ],
+)
+def test_parse_not_remote_is_onsite(text):
+    [place] = parse(text)
+    assert (place.city, place.region, place.country) == ("Boston", "MA", "US")
+    assert (place.remote, place.hybrid, place.onsite) == (False, False, True)
+    # The same rank and filtering as "Boston, MA (On-site)".
+    assert judge([text], PREFS).bucket == "tier:C:onsite"
+    assert judge([text], Prefs(workplace=frozenset({"remote"}))).reason == "onsite, not remote"
+
+
+def test_parse_not_remote_beside_hybrid_is_hybrid():
+    assert judge(["Boston, MA (Hybrid, not remote)"], PREFS).bucket == "tier:C"
+
+
+@pytest.mark.parametrize("text", ["Oslo, NO - Remote", "Oslo, NO Remote"])
+def test_parse_norway_code_before_remote_stays_remote(text):
+    [place] = parse(text)
+    assert (place.city, place.country, place.remote) == ("Oslo", "NO", True)

@@ -229,7 +229,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
-  (with the experiences in setup-answers.json and only the files they list copied beside it),
+  (with the experiences in setup-answers.json and only the files they list copied beside it; with a
+  resume upload the `education` answer stays out, but its skills go in as a top-level `skills` list),
   which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style; a `cover_letter.docx` an earlier build drafted is kept when the step is skipped again, and `/api/onboarding/letter-draft` downloads it or, + `/remove`, discards it; the uploads themselves download from `/api/onboarding/files/<step>`, `Onboarding.uploaded`); `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets (its
   frontmatter `uses:` the `resume-bullets` prompt for the bullets: `prompts.compose` adds it), and
@@ -307,7 +308,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   The prompt gets the packet's saved posting, else the one `Workspace.read_posting` reads again
   (tests that ask for prep through the ui stub `posting.read`), and the person's background, whose
   survey part is `survey_background.py` (education, skills, experiences; never companies or
-  priorities): use it for any AI prompt that needs who the person is.
+  priorities): use it for any AI prompt that needs who the person is, and its `cut` to shorten
+  any of that text, so a figure never reaches the AI in half.
 - Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Without an `upload_id` its prompts get `_read_background`: `survey_background`, the uploaded resume's and `resume/` text, then contact details, each under its own limit. Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Every prompt holds the posting (`_posting_text`: the request's, else `apply.saved_posting`, else `Workspace.read_posting`), and with none the route answers 409 `posting_missing` and asks nothing (tests that build through the ui stub `posting.read`). Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. A preview's `digest` is of the bytes it read (`Previews.preview`); approve takes it and refuses (409 `packet_changed`) when the files differ, so the page always sends the digest of the preview it shows. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
 - `README.md` is the overview; the reference guides are in `docs/` (one page per topic).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.

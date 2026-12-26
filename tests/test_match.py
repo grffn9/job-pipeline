@@ -659,3 +659,70 @@ def test_large_boards_search_the_titles_first_then_the_variants_within_the_limit
     searched = many.queries([])
     assert len(searched) == QUERY_LIMIT and searched[:10] == list(many.titles)
     assert searched[10:20] == [f"Role {n} v0" for n in range(10)]  # each title's first variant
+
+
+# "Preferred" is about the clearance in its own clause: a higher one that is only preferred leaves
+# the required one standing, in whichever order and punctuation the sentence puts them.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Active Secret clearance required, TS/SCI preferred",
+        "Must have an active Secret clearance (TS/SCI preferred).",
+        "Must have an active Secret clearance (TS preferred).",
+        "Must have an active Secret clearance [TS/SCI preferred].",
+        "Must have an active Secret clearance, Top Secret or TS/SCI preferred.",
+        "Must have an active Secret clearance (TS/SCI is a plus, polygraph desired).",
+        "Active Secret clearance required; TS/SCI preferred.",
+        "Active Secret clearance required (Top Secret strongly preferred).",
+        "Active Secret clearance (TS/SCI highly preferred) is required.",
+        "Active Secret clearance required - TS/SCI desired.",
+        "Active Secret clearance required \u2013 TS/SCI desired.",
+        "Active Secret clearance is required and TS/SCI is preferred.",
+        "Active Secret clearance required or TS/SCI preferred.",
+        "Active security clearance required, Top Secret a plus.",
+        "Must hold an active Secret clearance, with TS/SCI a plus.",
+        "Must hold an active Secret clearance with TS/SCI preferred.",
+        "Must hold an active Secret clearance but Top Secret is desired.",
+        "Must have an active Secret clearance, or higher clearance preferred.",
+        "Must have an active TS/SCI clearance with polygraph preferred.",
+        "Requires a degree, Python and an active Secret clearance, TS/SCI nice to have.",
+        "Currently holds a Secret clearance, active TS/SCI desired.",
+        "Must have an active Secret clearance, ability to obtain TS/SCI preferred.",
+        "Must have an active Secret clearance, preferred: active TS/SCI.",
+        "TS/SCI preferred, active Secret clearance required.",
+        "Active TS/SCI preferred, active Secret clearance required.",
+        "TS/SCI is a plus; must have an active Secret clearance.",
+        "TS/SCI desired, but an active Secret clearance is required.",
+        "Polygraph preferred, active Secret clearance required.",
+    ],
+)
+def test_clearance_required_stands_when_a_higher_one_is_preferred(text):
+    assert clearance_status(text) == "active"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Active Secret clearance preferred, TS/SCI a plus.",
+        "Active Secret or TS/SCI clearance preferred.",
+        "Active Secret clearance (TS/SCI preferred) a plus.",
+        "Must have an active Secret clearance (preferred).",
+        "Must have an active Secret clearance (strongly preferred).",
+        "Must have an active Secret (or TS/SCI) clearance preferred.",
+        "Must have a Secret clearance (active clearance preferred).",
+        "Must be a US citizen with an active Secret clearance preferred.",
+        "Requires a degree, active Secret clearance preferred.",
+        "Requires a degree, active Secret clearance desired, active TS/SCI a plus.",
+        "Requires a degree, active Secret or TS/SCI clearance desired.",
+        "Requires a degree, active Secret, Top Secret or TS/SCI clearance desired.",
+        "Requires a degree, active TS clearance with SCI preferred.",
+        "Requires a degree (active Secret clearance a plus).",
+        "Requires a degree, nice to have: active Secret clearance.",
+        "Active Secret clearance preferred, degree required.",
+        "Preferred: active Secret clearance, degree required.",
+        "Must have an active Secret clearance, or be eligible for a Secret clearance preferred.",
+        "Must hold an active Secret clearance or be able to obtain one, TS/SCI preferred.",
+    ],
+)
+def test_clearance_that_is_itself_only_preferred_is_obtainable(text):
+    assert clearance_status(text) == "obtainable"

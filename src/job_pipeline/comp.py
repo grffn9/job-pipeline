@@ -115,6 +115,20 @@ _NON_BASE_AFTER_RE = re.compile(
 )
 _NON_BASE_BRACKET_RE = re.compile(rf"^\s*[(\[]\s*{_NON_BASE_ADJ}{_NON_BASE_NOUN}\s*[)\],;]", re.I)
 _INTERVALS = (("hour", _HOUR_RE), ("month", _MONTH_RE), ("year", _YEAR_RE))
+# Words that may stand between an amount and its interval: "$25 - $30 USD (base pay) per hour".
+_BEFORE_INTERVAL_RE = re.compile(
+    rf"(?:[\s,:()\[\]+*–—-]|\b(?:{_CODE}|base|salary|pay|wages?|rate|compensation|gross|doe"
+    r"|and up)\b)*",
+    re.I,
+)
+_SENTENCE_END_RE = re.compile(r"[.!?;](?=\s|$)")
+# Where the text after an amount turns to something else: "$90,000 plus monthly stipend",
+# "$50 to $60, annual bonus".
+_OTHER_PAY_RE = re.compile(
+    rf"{_SENTENCE_END_RE.pattern}|\s\+\s|\b(?:plus|with|and(?!\s+up\b))\b"
+    rf"|\b(?:hourly|monthly|annual|yearly)\s+{_NON_BASE_ADJ}(?:{_NON_BASE_NOUN}|equity\b)",
+    re.I,
+)
 _EQUITY_RE = re.compile(
     r"\bequity\b|\brsus?\b|restricted stock|stock options?|stock (?:awards?|grants?)", re.I
 )
@@ -151,18 +165,32 @@ def _tokens(text: str) -> list[_Tok]:
 
 
 def _interval(text: str, start: int, end: int, top: float, floor: int, ceil: int) -> str | None:
-    """Interval stated right after the amount, else earlier on the line, else by magnitude.
+    """Interval next to the amount: right after it, else before it in its sentence.
+
+    With neither, an amount the size of a salary is yearly. A smaller one takes an interval
+    from the rest of its sentence, else from earlier on the line.
 
     Only text between this range and its neighbouring amounts (`floor`, `ceil`) is read, so
     "$40/hr; salary: $120,000" does not make the salary hourly.
     """
-    after = text[end : min(end + 30, ceil)].split("\n", 1)[0]
-    found = [(m.start(), name) for name, rx in _INTERVALS for m in [rx.search(after)] if m]
-    if found:
-        return min(found)[1]
+    after = text[end:ceil].split("\n", 1)[0]
+    if other := _OTHER_PAY_RE.search(after):
+        after = after[: other.start()]
+    skipped = _BEFORE_INTERVAL_RE.match(after).end()
+    for name, rx in _INTERVALS:
+        if rx.match(after, skipped):
+            return name
     line_start = text.rfind("\n", 0, start) + 1
     before = text[max(line_start, start - 80, floor) : start]
+    sentence = max((m.end() for m in _SENTENCE_END_RE.finditer(before)), default=0)
     found = [(m.start(), name) for name, rx in _INTERVALS for m in rx.finditer(before)]
+    if found and max(found)[0] >= sentence:
+        return max(found)[1]
+    if top >= _MIN_ANNUAL:
+        return "year"
+    later = [(m.start(), name) for name, rx in _INTERVALS for m in [rx.search(after[:30])] if m]
+    if later:
+        return min(later)[1]
     if found:
         return max(found)[1]
     return "year" if top >= 1000 else None

@@ -2139,6 +2139,33 @@ def test_index_html_puts_profile_data_and_sign_out_in_the_account_menu():
     assert 'id="tab-data"' in page and 'id="download-data"' in page
 
 
+def sign_out(status: int) -> dict:
+    view = views([])
+    view["/api/auth/me"] |= {"provider": "app"}
+    return run_page(
+        view,
+        actions=["menu", {"press": "menu-sign-out"}],
+        statuses={"/api/auth/signout": {"status": status, "body": {"error": "no"}}},
+    )
+
+
+def test_sign_out_opens_the_sign_in_page():
+    shown = sign_out(200)
+    assert shown["assigned"] == ["/signin"] and shown["banner"] == ""
+
+
+def test_a_refused_sign_out_stays_on_the_page_and_says_so():
+    # the server restarted since the page was opened: the session is kept, the token is new
+    shown = sign_out(403)
+    assert shown["assigned"] == []
+    assert shown["banner"].startswith("Sign out didn't work, so you may still be signed in")
+
+
+def test_signing_out_when_signed_out_already_opens_the_sign_in_page_once():
+    shown = sign_out(401)
+    assert shown["assigned"] == ["/signin"] and shown["banner"] == ""
+
+
 def requested(shown: dict, path: str) -> int:
     return sum(c["path"] == path for c in shown["calls"])
 
