@@ -1792,3 +1792,24 @@ def test_a_posting_promoted_for_clearance_needs_a_working_link_too(monkeypatch):
         ("https://x/1", link_check.MISSING),
     ]
     assert res.link_left_out() == []  # its group's job is saved from https://x/2
+
+
+def test_only_postings_with_the_same_title_in_any_script_are_merged():
+    titles = [
+        "C Developer", "C++ Developer", "C# Developer", "c++ developer", "Инженер", "Бухгалтер",
+        "Инженер", "किसान", "कोसेन", "Cafe\u0301 Manager", "Caf\u00e9 Manager",
+    ]  # fmt: skip
+    buckets = scan._buckets([Job("Acme", t, "https://x/1") for t in titles])
+    assert [[titles.index(j.title) for j in b] for b in buckets] == [
+        [0], [1, 3], [2], [4, 4], [5], [7], [8], [9, 10],
+    ]  # fmt: skip
+
+
+def test_c_cpp_and_c_sharp_jobs_at_one_company_stay_apart(monkeypatch):
+    titles = ["C Developer", "C++ Developer", "C# Developer"]
+    postings = [posting(t, "Boston, MA") for t in titles]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    target = match.Target(tuple(titles))
+    found = scan.scan_company(ACME, None, target=target).matches
+    assert sorted((j.title, j.category) for j in found) == sorted(zip(titles, titles, strict=True))
+    assert not any(j.variants or j.extra_locations for j in found)

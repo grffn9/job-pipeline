@@ -7,6 +7,7 @@ exclusions are applied here because titles state them reliably.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .models import Job
@@ -45,6 +46,36 @@ SENIOR_RE = re.compile(_SENIOR, re.I)
 INTERN_RE = re.compile(_INTERN, re.I)
 MEMBER_OF_STAFF_RE = re.compile(_MEMBER_OF_STAFF, re.I)
 
+_ACCENTS = re.compile(r"[\u0300-\u036f]")  # not the marks other scripts spell words with
+_TRADEMARKS = re.compile(r"[\u2120\u2122]")  # NFKD would spell these out: "iOS™" is no "iostm"
+_LATIN = r"a-z0-9\u00df-\u02af"  # Latin letters and digits, once folded
+_SIGNED = re.compile(rf"(?<![{_LATIN}])([a-z](?:\+\+|#))")  # "C++", "C#", "F#"
+# Japanese and others write no space beside a Latin word ("AIエンジニア"), so it ends there.
+_WORD = re.compile(rf"[{_LATIN}]+|[^\s{_LATIN}]+")
+
+
+def fold(text: str) -> str:
+    """text in one case and one Unicode form: no Latin accents, and full-width letters as
+    plain ones."""
+    text = _ACCENTS.sub("", unicodedata.normalize("NFKD", _TRADEMARKS.sub(" ", text)))
+    return unicodedata.normalize("NFC", text.casefold())
+
+
+def title_words(text: str) -> list[str]:
+    """The words of a title in any script, folded and in order. Punctuation only separates
+    them, except in names like C++ and C#, which are not C."""
+    out: list[str] = []
+    for n, part in enumerate(_SIGNED.split(fold(text))):
+        if n % 2:  # what _SIGNED found
+            out.append(part)
+            continue
+        # A combining mark is part of its word ("इंजीनियर"), though isalnum() is False for it.
+        kept = "".join(
+            ch if ch.isalnum() or unicodedata.category(ch)[0] == "M" else " " for ch in part
+        )
+        out += [w for w in _WORD.findall(kept) if any(map(str.isalnum, w))]
+    return out
+
 
 def excluded_level(title: str, level: str = "", within: str = "") -> str | None:
     """Return why a title is out of scope for a search at this level (a LEVELS value; "" is
@@ -53,6 +84,7 @@ def excluded_level(title: str, level: str = "", within: str = "") -> str | None:
     no manager's job), nor does the "Staff" of "Member of Technical Staff"."""
     if level == "any":
         return None
+    title, within = fold(title), fold(within)
     t, members = MEMBER_OF_STAFF_RE.subn(" ", title)
     if members:  # so a "Staff" left in the title is a level, even when within has the phrase too
         within = MEMBER_OF_STAFF_RE.sub(" ", within)
@@ -113,7 +145,7 @@ _STOP_WORDS = {"a", "an", "and", "of", "the", "for", "in", "to", "with", "at", "
 def _words(text: str) -> set[str]:
     """A title's words, lower case and singular, without filler ("and", "of")."""
     out = set()
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
+    for w in title_words(text):
         if w in _STOP_WORDS:
             continue
         out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
@@ -130,7 +162,7 @@ def is_variant(variant: str, title: str) -> bool:
         return False
     if excluded_level(title):
         return True  # the title names its level itself
-    return not excluded_level(re.sub(r"\bstaff\b", " ", variant, flags=re.I), within=title)
+    return not excluded_level(re.sub(r"\bstaff\b", " ", fold(variant)), within=title)
 
 
 AI_FIELD = "AI / Machine Learning"
@@ -238,7 +270,7 @@ class Target:
         matches (or today's AI category for an AI target), None when it isn't one or isn't at
         an internship level the survey asks for."""
         level = self.level or "any"
-        intern = bool(INTERN_RE.search(title))
+        intern = bool(INTERN_RE.search(fold(title)))
         if level != "any" and (level == "internship") != intern:
             return None
         category = self.title_match(title) or (rule_category(title) if self.ai else None)
