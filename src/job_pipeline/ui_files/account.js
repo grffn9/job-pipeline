@@ -38,7 +38,9 @@ async function api(path, body) {
   }
   if (resp.status === 401) {
     location.assign("/signin");
-    throw new Error(data.error || "You're signed out.");
+    const error = new Error(data.error || "You're signed out.");
+    error.status = resp.status;
+    throw error;
   }
   if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
   return data;
@@ -684,7 +686,15 @@ async function saveAiCap(p, typed) {
 
 function wire() {
   $("#sign-out").addEventListener("click", async () => {
-    await act(() => api("/api/auth/signout", {}));
+    showError("");
+    try {
+      await api("/api/auth/signout", {});
+    } catch (e) {
+      if (e.status === 401) return; // signed out already: api opened the sign-in page
+      // refused: a page opened before the server restarted has an old token
+      showError("Sign out didn't work, so you may still be signed in. Reload the page and try again.");
+      return;
+    }
     location.assign("/signin");
   });
   $("#password-form").addEventListener("submit", async (e) => {

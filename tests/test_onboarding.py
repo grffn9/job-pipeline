@@ -609,6 +609,49 @@ def test_without_a_resume_upload_the_header_and_education_come_from_the_profile(
     store.copy_sources(dest)
     context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
     assert "personal" not in context and "education" not in context
+    assert "skills" not in context  # none typed
+
+
+@pytest.mark.parametrize(
+    ("name", "data"), [("cv.docx", DOCX), ("cv.pdf", PDF)], ids=["docx", "pdf"]
+)
+def test_with_a_resume_upload_the_education_steps_skills_still_reach_the_answers(
+    tmp_path, name, data
+):
+    store = Onboarding(tmp_path / "survey")
+    store.answer("personal", PERSONAL)
+    store.answer("education", {**SCHOOL, "skills": "Python, oil painting, Python"})
+    store.answer(
+        "experiences", [{"title": "ML intern, Acme", "description": "Built it.", "skills": ["Go"]}]
+    )
+    store.save_file("resume", name, data)
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["skills"] == ["Python", "oil painting"]  # the step's own, each once
+    assert context["experiences"][0]["skills"] == ["Go"]  # an experience's stay with it
+
+
+def test_with_a_resume_upload_the_education_answer_stays_out_even_with_skills(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.answer("personal", PERSONAL)
+    store.answer("education", {**SCHOOL, "skills": "Python"})
+    store.save_file("resume", "cv.docx", DOCX)
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context == {"skills": ["Python"]}  # no school or header lines: the upload has them
+
+
+def test_without_a_resume_upload_the_skills_stay_in_the_education_answer(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.answer("education", {**SCHOOL, "skills": "Python"})
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    store.skip("resume")
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["education"]["skills"] == "Python" and "skills" not in context
 
 
 def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(tmp_path):

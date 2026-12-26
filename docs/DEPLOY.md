@@ -346,7 +346,7 @@ sign-in:
    refused, naming OpenRouter.
 
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
-copy them into your account once, before it has jobs of its own:
+copy them into your account once, before it has jobs of its own (removed ones count):
 
 ```sh
 docker compose exec app job-pipeline import-account you@example.com

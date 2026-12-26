@@ -10,6 +10,12 @@ API = "https://api.smartrecruiters.com/v1/companies/{company}/postings"
 MAX_PER_QUERY = 300
 
 
+def _workplace(loc: dict) -> str:
+    """From a location's remote and hybrid flags. Neither set stays unknown: the board has no flag
+    that says a job is on site."""
+    return "hybrid" if loc.get("hybrid") else "remote" if loc.get("remote") else ""
+
+
 def fetch(params: dict, queries: list[str]) -> list[Job]:
     company = params["company"]
     seen: dict[str, Job] = {}
@@ -34,6 +40,7 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
                     or ", ".join(x for x in (loc.get("city"), loc.get("country")) if x),
                     source="smartrecruiters",
                     job_id=f"sr:{company}:{pid}",
+                    workplace=_workplace(loc),
                 )
             offset += 100
     return list(seen.values())
@@ -47,6 +54,7 @@ def describe(job: Job, params: dict) -> str:
         if not e.gone:
             raise
         return ""
+    job.workplace = _workplace(data.get("location") or {}) or job.workplace
     sections = (data.get("jobAd") or {}).get("sections") or {}
     return "\n".join(html_to_text((s or {}).get("text", "")) for s in sections.values())
 

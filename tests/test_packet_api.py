@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import zipfile
 from http import HTTPStatus
@@ -708,6 +709,26 @@ def test_long_experiences_and_resume_files_leave_room_for_each_other(tmp_path):
     for part in ("Uploaded resume line.", "Experience: 3 years Python/ML.", "jane@example.com"):
         assert part in prompt
     assert len(prompt) < 20_000
+
+
+@pytest.mark.parametrize("pad", range(12))
+def test_long_resume_files_and_facts_are_cut_at_a_word_and_marked(tmp_path, pad):
+    folder, _ = _setup_user(tmp_path, "alice")
+    sales = "x" * pad + " $1,250,000" * 1000
+    _save_survey(folder, **SURVEY).save_file("resume", "mine.txt", sales.encode())
+    (folder / "applicant.yaml").write_text(f"summary: {sales}\n", encoding="utf-8")
+    text = packet_api._read_background(folder)
+    figures = re.findall(r"\$\S*", text)
+    assert set(figures) == {"$1,250,000", "$1,250,000…"}
+    assert figures.count("$1,250,000…") == 2  # the resume's and the facts'
+
+
+@pytest.mark.parametrize("limit", range(30, 42))
+def test_a_block_of_untrusted_text_is_cut_at_a_word_and_marked(limit):
+    block = packet_api._untrusted("uploaded_resume", "$1,250,000 " * 10, limit)
+    body = block.split("\n")[1]
+    assert set(body.rstrip("…").split()) == {"$1,250,000"}
+    assert body.endswith("…") and len(body) <= limit
 
 
 def test_an_unreadable_uploaded_resume_is_left_out(tmp_path):

@@ -452,6 +452,65 @@ def test_extract_canonical_links_ignores_policy_social_and_same_host_links():
     ) == ["https://careers.acme.example/jobs/42"]
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://careers.acme.example/careers/privacy-engineer",
+        "https://careers.acme.example/jobs/privacy-policy-manager",
+        "https://careers.acme.example/jobs/terms-analyst.html",
+        "https://careers.acme.example/jobs/cookie-decorator",
+        "https://acme.wd1.myworkdayjobs.com/en-US/Careers/job/Boston/Privacy-Engineer_R1",
+        "https://acme.wd1.myworkdayjobs.com/Careers/job/Boston/Data-Engineer_R1",
+        # A posting on a board counts whatever its folders are called.
+        "https://acme.wd1.myworkdayjobs.com/Careers/job/Privacy/Counsel_R2",
+        # The careers pages of the social and web-service companies themselves.
+        "https://www.cloudflare.com/careers/jobs/",
+        "https://www.cloudflare.com/en-gb/careers",
+        "https://www.reddit.com/careers",
+        "https://discord.com/jobs/123",
+        "https://careers.tiktok.com/position/123/detail",
+        "https://careers.x.com/en",
+    ],
+)
+def test_job_links_and_the_social_hosts_own_careers_pages_are_career_urls(url):
+    assert not posting.is_non_career_url(url)
+    assert posting.resolve_canonical_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://acme.example/privacy",
+        "https://acme.example/privacy-policy",
+        "https://acme.example/privacy-policy.html",
+        "https://acme.example/careers/privacy-notice-for-applicants",
+        "https://acme.example/privacy-notice-california",
+        "https://acme.example/terms-of-use",
+        "https://acme.example/terms-and-conditions",
+        "https://acme.example/cookie-settings",
+        "https://careers.acme.example/login",
+        # Social posts, invites, member names, communities, customers and short links.
+        "https://www.reddit.com/r/jobs/comments/abc/hiring",
+        "https://jobs.reddit.com/",
+        "https://discord.com/invite/jobs",
+        "https://discord.gg/careers",
+        "https://x.com/jobs",
+        "https://x.com/acme/status/1",
+        "https://www.facebook.com/jobs/123",
+        "https://www.facebook.com/acme/jobs",
+        "https://www.instagram.com/careers",
+        "https://careers.sentry.io/issues/1",
+        "https://community.cloudflare.com/careers",
+        "https://www.cloudflare.com/products",
+        "https://www.cloudflare.com/careers/privacy-policy",
+        "https://bit.ly/careers",
+    ],
+)
+def test_policy_social_and_short_links_are_not_career_urls(url):
+    assert posting.is_non_career_url(url)
+    assert posting.resolve_canonical_url(url) is None
+
+
 def test_resolve_canonical_url_rejects_unverified_redirect_params():
     privacy_redir = "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fexample.org%2Fprivacy"
     assert posting.resolve_canonical_url(privacy_redir) is None
