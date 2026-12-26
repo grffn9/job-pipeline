@@ -2200,6 +2200,7 @@ class Handler(BaseHTTPRequestHandler):
     server: UIServer
     server_version = "job-pipeline-ui"
     sys_version = ""
+    _space: Workspace | None = None  # the account's, once this request asks for it (_ws)
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002 - the base class's name
         pass  # quiet: the terminal is for the apply runs' messages
@@ -2241,7 +2242,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self, route: Callable[[str], None]) -> None:
         self._unread = _declared_size(self.headers.get("Content-Length"))
         self._answering = False  # whether any of the answer has been sent
-        self._space = None  # the account's Workspace, once this request asks for it (_ws)
+        self._space = None  # a connection can carry more than one request
         try:
             self._route(route)
         finally:
