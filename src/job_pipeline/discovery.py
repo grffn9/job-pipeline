@@ -99,7 +99,9 @@ class AggregatorAdapter(Protocol):
 
     name: str
 
-    def search(self, query: SearchQuery) -> Sequence[CandidateHit | Mapping[str, Any]]: ...
+    def search(self, query: SearchQuery) -> Sequence[CandidateHit | Mapping[str, Any]]:
+        """The hits for query. An adapter may list what failed on the way in its own errors."""
+        ...
 
 
 def _dedupe_texts(values: Sequence[str]) -> tuple[str, ...]:
@@ -350,18 +352,30 @@ class TheMuseAdapter:
 
 
 class RemotiveAdapter:
-    """Public unauthenticated job search via Remotive's public API."""
+    """Public unauthenticated job search via Remotive's public API, one request per keyword. A
+    keyword that fails leaves the others' hits and is noted in errors; when every one fails,
+    search raises the last failure."""
 
     name = "remotive"
     endpoint = "https://remotive.com/api/remote-jobs"
+
+    def __init__(self) -> None:
+        self.errors: list[str] = []  # the last search's failed keywords
 
     def search(self, query: SearchQuery) -> list[CandidateHit]:
         queries = query.keywords[:5] if query.keywords else ("",)
         seen: set[str] = set()
         hits: list[CandidateHit] = []
+        self.errors = []
         for kw in queries:
             params = {"search": kw} if kw else None
-            data = http.get_json(self.endpoint, params=params)
+            try:
+                data = http.get_json(self.endpoint, params=params)
+            except http.FetchError as e:
+                self.errors.append(f"{kw}: {e}" if kw else str(e))
+                if len(self.errors) == len(queries):
+                    raise
+                continue
             for item in (data.get("jobs") or []) if isinstance(data, dict) else []:
                 if not isinstance(item, dict):
                     continue
@@ -687,6 +701,8 @@ def discover(
         except Exception as e:  # noqa: BLE001 - one failing adapter does not stop discovery
             result.errors.append((name, str(e) or type(e).__name__))
             continue
+        # Part of a search may fail and the rest still have hits.
+        result.errors.extend((name, str(e)) for e in getattr(adapter, "errors", None) or ())
 
         for raw in raw_hits:
             result.fetched += 1

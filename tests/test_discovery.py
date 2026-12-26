@@ -478,6 +478,51 @@ def test_builtin_public_adapters_are_mockable_and_parse_diverse_roles(monkeypatc
     assert res.discarded[0][0].aggregator == "remotive"
 
 
+def _remotive(monkeypatch, failing):
+    def fake_get_json(url, params=None, headers=None):
+        kw = params["search"]
+        if kw in failing:
+            raise http.FetchError(f"HTTP 503 for {kw}")
+        job = {
+            "title": f"{kw} Coordinator",
+            "company_name": "Acme",
+            "url": f"https://remotive.com/remote-jobs/{kw}",
+            "description": f'<a href="https://careers.acme.example/jobs/{kw}">Apply</a>',
+        }
+        return {"jobs": [job]}
+
+    monkeypatch.setattr(http, "get_json", fake_get_json)
+
+
+def test_one_failed_remotive_keyword_keeps_the_others_hits(monkeypatch):
+    _remotive(monkeypatch, {"nurse"})
+    query = SearchQuery(keywords=("welder", "nurse", "tutor"))
+    res = discover(query, adapters=[RemotiveAdapter()])
+    assert [j.title for j in res.jobs] == ["welder Coordinator", "tutor Coordinator"]
+    assert res.errors == [("remotive", "nurse: HTTP 503 for nurse")]
+
+
+def test_a_remotive_search_whose_every_keyword_fails_is_one_error(monkeypatch):
+    _remotive(monkeypatch, {"welder", "nurse"})
+    res = discover(SearchQuery(keywords=("welder", "nurse")), adapters=[RemotiveAdapter()])
+    assert res.jobs == []
+    assert res.errors == [("remotive", "HTTP 503 for nurse")]
+
+
+def test_another_employers_gh_jid_link_does_not_hide_the_companys_own(monkeypatch):
+    page = (
+        '<a href="https://careers.globex.example/jobs?gh_jid=7">Apply</a>'
+        '<a href="https://careers.acme.example/jobs?gh_jid=42">Apply</a>'
+    )
+    resolved, reason = resolve_hit(
+        {"title": "Welder", "company": "Acme", "url": "https://www.themuse.com/jobs/acme/welder"},
+        sources={"Acme": {"source": "greenhouse", "board": "acmehq"}},
+        fetch_page=lambda _u: page,
+    )
+    assert reason == ""
+    assert resolved.canonical_url == "https://careers.acme.example/jobs?gh_jid=42"
+
+
 def test_public_json_and_rss_adapters_offline(monkeypatch):
     rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0"><channel>
