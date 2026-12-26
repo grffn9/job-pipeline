@@ -2085,6 +2085,7 @@ def test_profile_in_the_menu_opens_the_profile_page_and_closes_the_menu():
     shown = run_page(views([job(1)]), actions=["menu", {"menu": "setup"}])
     assert shown["views"] == ["tab-setup"]
     assert shown["menu"]["open"] is False
+    assert shown["profileReads"] == 1  # the Companies tab may have changed what it shows
 
 
 def test_data_in_the_menu_opens_the_data_page():
