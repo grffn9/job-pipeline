@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import unquote
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -95,13 +96,19 @@ def _is_log(ws) -> bool:
 
 
 def _link_target(cell) -> str:
-    """A cell's hyperlink: a web/file target, or "#Sheet!A1" for a place in the workbook."""
+    """A cell's hyperlink: a web/file target, or "#Sheet!A1" for a place in the workbook.
+
+    Excel keeps the part of a link after # apart from its target, as the location."""
     hl = getattr(cell, "hyperlink", None)
     if hl is None:
         return ""
-    if hl.target:
-        return hl.target.strip()
-    return f"#{hl.location}" if hl.location else ""
+    target = (hl.target or "").strip()
+    location = (hl.location or "").strip().removeprefix("#")
+    base, _, fragment = target.partition("#")
+    if not location or unquote(fragment) == unquote(location):
+        return target  # nothing to add, or the target already ends with it
+    # A different fragment on the target is kept too, so nothing is lost.
+    return f"{target}#{location}" if fragment else f"{base}#{location}"
 
 
 def _has_content(cell, formula_cell=None) -> bool:
