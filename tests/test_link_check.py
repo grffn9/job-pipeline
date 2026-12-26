@@ -78,6 +78,28 @@ def test_a_missing_page_fails_even_when_the_board_lists_the_job(site, status):
     assert problem(board_job(site), listed=True) == MISSING
 
 
+@pytest.mark.parametrize(
+    ("path", "asked"),
+    [
+        ("/jobs/ingénieur", "/jobs/ing%C3%A9nieur"),
+        ("/jobs/ML Engineer", "/jobs/ML%20Engineer"),
+        ("/jobs?title=ML Ingénieur", "/jobs?title=ML%20Ing%C3%A9nieur"),
+        ("/jobs/ing%C3%A9nieur 1?a=b%20c+d", "/jobs/ing%C3%A9nieur%201?a=b%20c+d"),
+    ],
+)
+def test_a_link_with_a_raw_accent_or_space_is_opened_as_a_browser_would(site, path, asked):
+    site.pages[asked] = (200, POSTING.format("ML Engineer"))
+    assert problem(ai_job(site, path)) == ""
+    assert site.asked == [asked]
+
+
+@pytest.mark.parametrize("path", ["/jobs/\n1", "/jobs/1\r\nX-A: é", "/jobs/\t1", "/jobs/\x7f1"])
+def test_a_malformed_link_still_fails_without_being_asked_for(site, path):
+    assert problem(ai_job(site, path)) == MISSING
+    assert problem(board_job(site, path), listed=True) == MISSING
+    assert site.asked == []
+
+
 def test_a_search_page_that_only_lists_the_title_fails(site):
     """Google's dead links open its search page, whose results may name the job."""
     site.pages["/jobs/1"] = (200, SEARCH)
