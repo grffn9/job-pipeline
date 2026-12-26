@@ -637,6 +637,12 @@ def read_result(out: str) -> tuple[str, float | None]:
     )
 
 
+def last_line(text: str) -> str:
+    """The last non-blank line, tidied and cut to a readable length."""
+    line = next((s.strip() for s in reversed((text or "").splitlines()) if s.strip()), "")
+    return line if len(line) <= 200 else line[:197] + "..."
+
+
 def run_headless(
     argv: list[str],
     prompt: str,

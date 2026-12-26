@@ -696,6 +696,21 @@ def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
     assert (env.folder() / apply.ANSWERS).is_file()
 
 
+def test_a_build_flags_a_form_read_whose_agent_failed(env, monkeypatch):
+    from job_pipeline import agent, agent_fill
+
+    res = agent.RunResult(returncode=1, timed_out=False, out="Invalid API key", err="")
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: res)
+    monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda *a, **kw: ["claude"])
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True, essays=True)
+    assert out.status == "built"
+    said = "application form read failed: the browser agent exited with code 1: Invalid API key"
+    assert said in out.flags
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+    assert said in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
 FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
 
 
@@ -2760,6 +2775,57 @@ def test_revising_the_essay_answers_recounts_their_lengths(env):
     text = path.read_text(encoding="utf-8")
     assert "Acme ships agents." in text and "Length: 3 of 200 words" in text
     assert "Save the result as exactly `answers.md`" in runner.prompts[0]
+
+
+def rewrite_answers(env, path, *changes):
+    """Revise the answers, the agent making each (old, new) change in answers.md: what the
+    revision flagged, which notes.md lists too."""
+
+    def edit():
+        text = path.read_text(encoding="utf-8")
+        for old, new in changes:
+            assert old in text
+            text = text.replace(old, new)
+        path.write_text(text, encoding="utf-8")
+
+    out, _ = revise(env, "answers", "Reword it", FakeRunner([Run(save=False, during=edit)]))
+    assert out.status == "revised", out.message
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    revision = notes.rsplit("answers: Reword it\n", 1)[1]
+    assert re.findall(r"^  - (.+)$", revision, re.M) == out.flags
+    return out.flags
+
+
+def test_a_clean_revision_of_the_answers_flags_no_blank(env):
+    path = essays_built(env)
+    flags = rewrite_answers(env, path, (WHY, "I want to build agents at Acme."))
+    assert "fill each [placeholder]" in path.read_text(encoding="utf-8")  # answers.md's intro
+    assert flags == []
+
+
+def test_a_revision_flags_the_blanks_its_drafts_have(env):
+    path = essays_built(env)
+    flags = rewrite_answers(env, path, (WHY, "I led [team size] people."))
+    assert flags == ["answers.md has blanks to fill: [team size]"]
+
+
+def test_a_revised_answer_over_its_limit_is_flagged_as_a_build_flags_it(env):
+    long = " ".join(["word"] * 250)
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(), Run(answers=answers(long, STORY))]), essays=True)
+    over = "answers.md question 1 runs over its limit: 250 of 200 words: 50 over"
+    assert over in out.flags
+    path = env.folder() / "answers.md"
+    assert rewrite_answers(env, path, (long, WHY)) == ["answers.md has blanks to fill: [product]"]
+    assert rewrite_answers(env, path, (WHY, long)) == [over]
+    assert "Length: 250 of 200 words: 50 over\n" in path.read_text(encoding="utf-8")
+
+
+def test_a_revision_flags_a_question_left_without_a_draft(env):
+    path = essays_built(env)
+    fenced = f"```text\n{STORY}\n```"
+    flags = rewrite_answers(env, path, (WHY, "Agents."), (fenced, apply.NO_DRAFT))
+    assert flags == ["answers.md has no draft for question 2: write it yourself"]
 
 
 def test_revising_a_survey_packets_answers_uses_the_prompt_that_drafted_them(env):

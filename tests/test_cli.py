@@ -3834,6 +3834,44 @@ def test_a_failed_read_keeps_the_agents_prompt_and_output(applying, monkeypatch,
     assert str(log) in capsys.readouterr().out
 
 
+def agent_that_fails(monkeypatch):
+    """The browser agent as a real process that says its key is refused and exits 1."""
+    from job_pipeline import agent, agent_fill
+
+    code = "import sys; sys.stdin.read(); print('Invalid API key'); sys.exit(1)"
+    monkeypatch.setattr(
+        agent_fill, "agent_fill_argv", lambda *a, **kw: [sys.executable, "-c", code]
+    )
+    monkeypatch.setattr(agent, "_exe", lambda name: name)
+
+
+def test_a_read_whose_agent_fails_says_so_and_not_that_the_form_has_no_fields(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline import progress
+
+    agent_that_fails(monkeypatch)
+    give_public_link(applying)
+    out, folder = applying.tmp / "forms" / "1.json", applying.tmp / "run6"
+    assert run_read_form(applying, "1", "--out", str(out), "--progress", str(folder)) == 1
+    assert not out.exists()
+    result = progress.read(folder)["results"]["1"]
+    assert result["state"] == "failed"
+    assert result["message"] == "the browser agent exited with code 1: Invalid API key"
+    shown = capsys.readouterr().out
+    assert result["message"] in shown and "no form fields" not in shown
+    [log] = cli._runs_root().glob("*/read-form-1-*/agent_read")
+    assert str(log) in shown
+
+
+def test_apply_agent_fill_never_fills_a_form_whose_read_failed(blocked, monkeypatch, capsys):
+    agent_that_fails(monkeypatch)
+    unread_form_packet("3_Acme_AIEngineer")
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert "the browser agent exited with code 1: Invalid API key" in capsys.readouterr().out
+    assert blocked.agent_runs == [] and blocked.holds == []
+
+
 def test_apply_agent_fill_uses_a_saved_browser_read_for_a_packet_whose_form_was_unread(
     blocked, monkeypatch, capsys
 ):
