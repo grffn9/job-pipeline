@@ -8,6 +8,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -360,6 +362,60 @@ def test_a_stand_in_agent_is_held_by_the_real_sandbox(real, tmp_path, monkeypatc
     assert not (outside / "made.txt").exists()
     assert not (real["secret"].parent / "made.txt").exists()
     assert not (real["other"] / "made.txt").exists()
+
+
+REPLACED = """
+import json, pathlib, sys, time
+pathlib.Path("started").touch()
+end = time.monotonic() + 30
+while not pathlib.Path("replaced").exists() and time.monotonic() < end:
+    time.sleep(0.05)
+found = {"replaced": pathlib.Path("replaced").exists()}
+for name in sys.argv[1:]:
+    try:
+        found[name] = pathlib.Path(name).read_text()
+    except OSError:
+        found[name] = "refused"
+print(json.dumps(found))
+"""
+
+
+@posix_only
+def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_copilot_runs(real, tmp_path):
+    """A new file renamed over it, as Claude Code does with ~/.claude.json and the server with its
+    own files; one first written during the run too. What is beside them stays readable."""
+    home, secret, packet = real["home"], real["secret"], real["packet"]
+    hidden = [home / ".claude.json", home / ".netrc", secret, secret.with_name("jobs.db-journal")]
+    for path in hidden[:-1]:
+        path.write_text("CANARY", encoding="utf-8")
+    beside = {home / "notes.txt": "notes", home / ".config" / "tool" / "settings": "settings",
+              secret.with_name("sources.yaml"): "sources"}  # fmt: skip
+    for path, text in beside.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (home / "link").symlink_to(home / "notes.txt")
+
+    def replace():
+        end = time.monotonic() + 60
+        while not (packet / "started").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        for path in hidden:
+            new = path.with_name(path.name + ".new")
+            new.write_text("CANARY", encoding="utf-8")
+            new.replace(path)
+        (packet / "replaced").touch()
+
+    replacing = threading.Thread(target=replace, daemon=True)
+    replacing.start()
+    wrapper = agent.copilot_sandbox(packet, (real["profiles"], *hidden[2:]))
+    paths = [str(p) for p in (*hidden, *beside, home / "link")]
+    argv = [*wrapper, sys.executable, "-c", REPLACED, *paths]
+    result = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", 60, dict(os.environ))
+    replacing.join(10)
+    assert result.returncode == 0, result.err
+    found = json.loads(result.out)
+    assert found["replaced"] and "CANARY" not in result.out
+    assert {p: found[str(p)] for p in beside} == beside and found[str(home / "link")] == "notes"
 
 
 @posix_only

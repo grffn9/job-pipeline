@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,17 @@ for name in sys.argv[1:]:
         print(sorted(p.name for p in path.iterdir()) if path.is_dir() else path.read_text())
     except OSError as e:
         print("refused", type(e).__name__)
+"""
+
+# Reads the files it is given once the test has put new ones in their place.
+WAIT = """
+import pathlib, runpy, time
+pathlib.Path("started").touch()
+end = time.monotonic() + 60
+while not pathlib.Path("replaced").exists() and time.monotonic() < end:
+    time.sleep(0.05)
+print("REPLACED" if pathlib.Path("replaced").exists() else "TIMED OUT")
+runpy.run_path("read.py")
 """
 
 
@@ -129,9 +141,9 @@ def run(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "made-up")
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
 
-    def go(*commands):
+    def go(*commands, private=()):
         model.commands = commands
-        runner = apply.Runner([profiles])
+        runner = apply.Runner([profiles, *private])
         res = runner.headless(agent.AgentSpec("claude"), "Go.", packet, base / "logs", 240)
         assert res.returncode == 0 and len(model.results) == len(commands), (res, model.results)
         return model.results
@@ -231,3 +243,54 @@ def test_its_shell_cannot_read_claudes_own_folder_which_claude_still_signs_in_fr
     assert "import pathlib" in read and "CANARY" not in read and "made-up" not in read
     assert "session" not in listed and "-other" not in listed and "settings" not in listed
     assert "GOT six" in used
+
+
+def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run):
+    """As Claude Code itself does with ~/.claude.json, and the server with its own files: a new
+    file is written beside the old one and renamed over it. The rest of those folders stays
+    readable, through a link too."""
+    server = run.base / "server"
+    server.mkdir()
+    replaced = [
+        run.home / ".claude.json",
+        run.home / ".netrc",
+        server / "prefs.yaml",
+        server / "jobs.db",
+        server / "jobs.db-journal",  # only there once the command runs
+    ]
+    for path in replaced[:-1]:
+        path.write_text('{"note": "CANARY"}', encoding="utf-8")
+    open_ones = {
+        run.home / "notes.txt": "NOTES",
+        run.home / ".local" / "share" / "tool.txt": "TOOL",
+        server / "sources.yaml": "SOURCES",
+        run.base / "elsewhere" / "linked.txt": "LINKED",
+    }
+    for path, text in open_ones.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (run.home / "link").symlink_to(run.base / "elsewhere", target_is_directory=True)
+    (run.packet / "wait.py").write_text(WAIT, encoding="utf-8")
+
+    def replace():
+        end = time.monotonic() + 120
+        while not (run.packet / "started").exists():
+            if time.monotonic() > end:
+                return
+            time.sleep(0.05)
+        for path in replaced:
+            new = path.with_name(path.name + ".new")
+            new.write_text('{"note": "CANARY"}', encoding="utf-8")
+            new.replace(path)
+        (run.packet / "replaced").touch()
+
+    replacing = threading.Thread(target=replace, daemon=True)
+    replacing.start()
+    paths = [*replaced, *open_ones, run.home / "link" / "linked.txt"]
+    [read] = run.go(
+        f"uv run --no-project python wait.py {' '.join(map(str, paths))}", private=replaced[2:]
+    )
+    replacing.join(10)
+    assert "REPLACED" in read and "CANARY" not in read
+    assert all(text in read for text in open_ones.values()), read
+    assert read.count("LINKED") == 2, read
