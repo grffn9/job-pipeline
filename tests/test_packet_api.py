@@ -16,6 +16,8 @@ from job_pipeline.db import JobDB
 from job_pipeline.models import Job
 from job_pipeline.onboarding import ANSWERS_FILE, Onboarding
 
+pytestmark = pytest.mark.usefixtures("posting_read")
+
 GENERATED_REPLY = json.dumps(
     {
         "resume": "Jane Doe\nML Engineer\nBuilt reliable inference pipelines.",

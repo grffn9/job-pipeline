@@ -15,6 +15,8 @@ from job_pipeline import ai_adapters, ai_usage, apply, packet_api, router
 from job_pipeline.onboarding import Onboarding
 from job_pipeline.router import BackendSpec, Router
 
+pytestmark = pytest.mark.usefixtures("posting_read")
+
 SENTINEL = "ZEBRA-SENTINEL-4471"
 RESUME_TEXT = f"Jane Doe\nML Engineer\nBuilt pipelines. {SENTINEL}"
 TAILORED = json.dumps(

@@ -20,6 +20,7 @@ from job_pipeline import (
     link_check,
     llm,
     model_backends,
+    packet_api,
     pages,
     plans_agent,
 )
@@ -161,6 +162,18 @@ def links_open(monkeypatch):
     """Have every job's link open its posting, so no scan or discovery test asks the made-up
     sites its jobs link to. A test of dead links fakes link_check.problem itself."""
     monkeypatch.setattr(link_check, "problem", lambda job, *, listed=False: "")
+
+
+@pytest.fixture
+def posting_read(monkeypatch):
+    """Have the packet handlers read every job's posting, for tests that call them without
+    read_posting: with no posting they write nothing."""
+    find = packet_api._posting_text
+    monkeypatch.setattr(
+        packet_api,
+        "_posting_text",
+        lambda body, row, folder, read: find(body, row, folder, read or (lambda row: "A posting.")),
+    )
 
 
 @pytest.fixture

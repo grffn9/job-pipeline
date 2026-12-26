@@ -4182,6 +4182,25 @@ def test_packet_ai_actions_show_the_setup_prompt_linking_to_the_account(route, a
     assert shown["banner"] == ""
 
 
+@pytest.mark.parametrize(
+    "route, actions, shown_in",
+    [
+        ("/api/review/generate", ["generate-packet"], "packetBuild"),
+        ("/api/review/questions", [{"question": "Why?"}, "answer-questions"], "packetBuild"),
+        ("/api/review/revise", [{"packetRevise": "Shorter"}], "packetRevise"),
+    ],
+)
+def test_a_packet_action_with_no_posting_to_read_says_so(route, actions, shown_in):
+    missing = {"error": "this job's posting couldn't be read", "code": "posting_missing"}
+    shown = run_page(
+        review_views(),
+        actions=[OPEN_REVIEW, *actions],
+        statuses={route: {"status": 409, "body": missing}},
+    )
+    assert "this job's posting couldn't be read" in shown[shown_in]["error"]
+    assert shown["aiSetups"]["packet-ai-setup"]["shown"] is False
+
+
 def test_a_packet_failure_that_is_not_setup_shows_its_error_not_the_prompt():
     shown = run_page(
         review_views(),
