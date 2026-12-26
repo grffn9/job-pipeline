@@ -45,6 +45,7 @@ from . import (
     agent_fill,
     applicant,
     codex_agent,
+    docx_page,
     field_conventions,
     forms,
     gemini_agent,
@@ -2690,15 +2691,20 @@ class _Job:
         _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
 
     def _final_text(self, output: str) -> str:
-        """A document's text once every run is done: the letter run can delete or rewrite the
-        resume checked before it, so the files as they are now are checked and reviewed."""
+        """A document's text once every run is done, with all the review shows of it (footnotes,
+        headers): the letter run can delete or rewrite the resume checked before it, so the files
+        as they are now are checked and reviewed."""
         path = self.folder / output
         if not plain_file(path):
             raise _Failed(f"{output} was deleted by a later run")
         try:
-            return docx_text(path)
+            text = docx_text(path)
         except ValueError:
             raise _Failed(f"{output} isn't a readable Word file: a later run changed it") from None
+        try:
+            return f"{text}\n{docx_page.text(docx_page.read(path))}"
+        except ValueError:
+            return text  # what the review shows of it then too
 
     def _review(self, docs: list[tuple[str, str, str]]) -> None:
         """Flag what the person must check: blanks left in each document (found in it or

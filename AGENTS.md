@@ -134,7 +134,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   between their lines by the same rules unless they can't split and repeating its header rows,
   never leaving those alone at a sheet's bottom, `planPages`; its images come from
   `/api/review/<id>/image/<piece>/<name>`, which `docx_page.image` reads from that document's
-  `word/media/` only, raster types only, size-capped), and
+  `word/media/` only, raster types only, size-capped; what the layout can't draw, such as a chart or a
+  first page's own header, is in its `notes`, which the review shows, and `docx_page.text` gives
+  the packet API preview its text, notes included), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.

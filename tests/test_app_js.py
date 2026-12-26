@@ -889,6 +889,17 @@ def test_the_review_draws_a_word_document_as_its_page():
     assert any("Word may break a line" in s for s in shown["text"])
 
 
+def test_the_review_says_what_the_drawn_page_leaves_out_until_the_pdf_shows():
+    views = page_views()
+    views["/api/review/12"]["pieces"][0]["page"]["notes"] = ["A chart <b>isn't</b> shown."]
+    shown = run_page(views, actions=[{"click": "review", "id": 12}])
+    assert any(s.endswith("differently. A chart <b>isn't</b> shown.") for s in shown["text"])
+    views = page_views(pdf=True)
+    views["/api/review/12"]["pieces"][0]["page"]["notes"] = ["A chart isn't shown."]
+    shown = run_page(views, actions=[{"click": "review", "id": 12}])
+    assert not any("A chart" in s for s in shown["text"])
+
+
 def test_every_sheet_has_the_documents_header_and_footer():
     views = page_views(breaks=(1,))
     layout = views["/api/review/12"]["pieces"][0]["page"]

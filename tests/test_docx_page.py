@@ -719,3 +719,222 @@ def test_an_image_packed_in_a_way_word_never_uses_is_not_served(tmp_path):
         z.writestr("word/media/image1.png", PNG)
     with pytest.raises(ValueError):
         docx_page.image(path, "image1.png")
+
+
+# --- all of a document's text is drawn, or said not to be ---
+
+M = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def sdt(content):
+    return f"<w:sdt><w:sdtPr/><w:sdtContent>{content}</w:sdtContent></w:sdt>"
+
+
+def table(*rows):
+    return f"<w:tbl><w:tblGrid/>{''.join(rows)}</w:tbl>"
+
+
+def notes_part(kind, **texts):
+    """A footnotes (or endnotes) part with a note of each text, by id ("n1": id 1)."""
+    own = "".join(
+        f'<w:{kind} w:id="{key[1:]}"><w:p><w:r><w:{kind}Ref/></w:r><w:r><w:t>{text}</w:t></w:r>'
+        f"</w:p></w:{kind}>"
+        for key, text in texts.items()
+    )
+    return margin_xml(f"{kind}s", own)
+
+
+def reference(kind, note_id, attrs=""):
+    return f'<w:r><w:{kind}Reference w:id="{note_id}" {attrs}/></w:r>'
+
+
+def test_rows_and_cells_in_content_controls_are_in_the_table_in_order(tmp_path):
+    cell = "<w:tc>{}</w:tc>".format
+    wrapped = f"<w:tr>{cell(para('b1'))}{sdt(cell(para('b2')))}</w:tr>"
+    body = table(row("a"), sdt(wrapped), f"<w:customXml>{row('c')}</w:customXml>", row("d"))
+    layout = docx_page.read(docx(tmp_path, body))
+    cells = [[texts(c["blocks"]) for c in r["cells"]] for r in layout["blocks"][0]["rows"]]
+    assert cells == [[["a"]], [["b1"], ["b2"]], [["c"]], [["d"]]]
+    assert docx_page.text(layout) == "a\nb1 | b2\nc\nd"
+
+
+def test_the_text_has_headers_footers_nested_tables_and_list_numbers(tmp_path):
+    nested = f"<w:tr><w:tc>{para('out')}{table(row('in 1'), row('in 2'))}{para('')}</w:tc></w:tr>"
+    body = item("First") + item("Second") + table(nested) + (
+        '<w:sectPr><w:headerReference r:id="r1"/><w:footerReference r:id="r2"/></w:sectPr>'
+    )  # fmt: skip
+    path = package(
+        tmp_path, body,
+        **{"numbering.xml": margin_xml("numbering", numbering(fmt="decimal", text="%1."))},
+        **{"header1.xml": margin_xml("hdr", para("Jane Doe"))},
+        **{"footer1.xml": margin_xml("ftr", para("Page foot"))},
+        **{"_rels/document.xml.rels": rels(r1="header1.xml", r2="footer1.xml")},
+    )  # fmt: skip
+    layout = docx_page.read(path)
+    assert docx_page.text(layout).split("\n") == [
+        "Jane Doe", "1. First", "2. Second", "out in 1 in 2", "Page foot"
+    ]  # fmt: skip
+    assert layout["notes"] == []
+
+
+def test_footnotes_and_endnotes_follow_the_document_under_their_numbers(tmp_path):
+    body = (
+        f"<w:p><w:r><w:t>Grew 5</w:t></w:r>{reference('footnote', 7)}{reference('footnote', 3)}"
+        f"{reference('endnote', 1)}</w:p>" + para("Last")
+    )
+    path = package(
+        tmp_path, body,
+        **{"footnotes.xml": notes_part("footnote", n3="second [metric]", n7="first", n9="unused")},
+        **{"endnotes.xml": notes_part("endnote", n1="at the end")},
+    )  # fmt: skip
+    layout = docx_page.read(path)
+    assert texts(layout["blocks"]) == [
+        "Grew 512i", "Last", "1first", "2second [metric]", "iat the end"
+    ]  # fmt: skip
+    assert all(r["valign"] == "super" for r in layout["blocks"][0]["runs"][1:])
+    assert "top" in layout["blocks"][2]["border"]
+    assert layout["sections"][-1]["block_end"] == 5
+    assert docx_page.text(layout).split("\n") == [
+        "Grew 5(note 1)(note 2)(note i)", "Last", "(note 1)first", "(note 2)second [metric]",
+        "(note i)at the end",
+    ]  # fmt: skip
+
+
+def test_a_footnote_with_a_sign_of_its_own_takes_no_number(tmp_path):
+    own = '<w:r><w:footnoteReference w:customMarkFollows="1" w:id="1"/><w:t>*</w:t></w:r>'
+    path = package(
+        tmp_path, f"<w:p>{own}{reference('footnote', 2)}</w:p>",
+        **{"footnotes.xml": notes_part("footnote", n1="* starred", n2="counted")},
+    )  # fmt: skip
+    assert texts(blocks(path)) == ["*1", "* starred", "1counted"]
+
+
+def test_a_footnote_that_refers_to_another_or_itself_is_read_once(tmp_path):
+    inner = "x</w:t></w:r>" + "".join(reference("footnote", n) for n in (1, 2)) + "<w:r><w:t>"
+    parts = {"footnotes.xml": notes_part("footnote", n1=inner, n2="y")}
+    path = package(tmp_path, f"<w:p>{reference('footnote', 1)}</w:p>", **parts)
+    assert texts(blocks(path)) == ["1", "1x12", "2y"]
+
+
+def test_a_footnote_whose_text_is_missing_is_noted(tmp_path):
+    path = package(tmp_path, f"<w:p>{reference('footnote', 1)}</w:p>")
+    assert docx_page.read(path)["notes"] == ["The text of footnote 1 is missing."]
+
+
+def test_an_equations_text_is_shown_and_noted_in_a_paragraph_or_out_of_one(tmp_path):
+    def math(*said):
+        return f"<m:oMath {M}>" + "".join(f"<m:r><m:t>{t}</m:t></m:r>" for t in said) + "</m:oMath>"
+
+    body = f"<w:p>{math('x', '=', '2')}</w:p><m:oMathPara {M}>{math('y')}</m:oMathPara>"
+    layout = docx_page.read(package(tmp_path, body))
+    assert texts(layout["blocks"]) == ["x = 2", "y"]
+    [note] = layout["notes"]
+    assert "Equations" in note and docx_page.text(layout).endswith(f"\nNote: {note}")
+
+
+def test_ruby_text_follows_what_it_is_set_above_in_brackets(tmp_path):
+    ruby = (
+        "<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>reading</w:t></w:r></w:rt>"
+        "<w:rubyBase><w:r><w:t>base</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+    )
+    assert texts(blocks(docx(tmp_path, f"<w:p>{ruby}</w:p>"))) == ["base(reading)"]
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        "<mc:AlternateContent><mc:Choice Requires='w14'>{}</mc:Choice><mc:Fallback><w:p/>"
+        "</mc:Fallback></mc:AlternateContent>",
+        "<mc:AlternateContent><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>",
+    ],
+)
+def test_alternate_content_around_blocks_and_rows_is_read(tmp_path, wrap):
+    body = wrap.format(para("a")) + table(wrap.format(row("b")))
+    assert docx_page.text(docx_page.read(package(tmp_path, body))) == "a\nb"
+
+
+def test_alternate_content_in_a_paragraph_with_only_a_fallback_is_read(tmp_path):
+    run = "<w:r><w:t>kept</w:t></w:r>"
+    alt = f"<mc:AlternateContent><mc:Fallback>{run}</mc:Fallback></mc:AlternateContent>"
+    assert texts(blocks(package(tmp_path, f"<w:p>{alt}</w:p>"))) == ["kept"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData uri="http://schemas.'
+        'openxmlformats.org/drawingml/2006/chart"/></a:graphic></wp:inline></w:drawing></w:r></w:p>',
+        '<w:p><w:r><w:pict><v:shape><v:textpath string="DRAFT"/></v:shape></w:pict></w:r></w:p>',
+        "<w:p><w:r><w:object/></w:r></w:p>",
+        '<w:altChunk r:id="r1"/>',
+    ],
+    ids=["chart", "WordArt", "embedded file", "inserted file"],
+)
+def test_what_cannot_be_shown_is_noted_once(tmp_path, content):
+    [note] = docx_page.read(package(tmp_path, content * 2))["notes"]
+    assert "shown" in note
+
+
+def test_headers_and_footers_that_are_not_drawn_are_noted_with_their_text(tmp_path):
+    body = para("Body") + (
+        '<w:sectPr><w:headerReference w:type="first" r:id="r1"/>'
+        '<w:headerReference r:id="r2"/><w:headerReference w:type="even" r:id="r3"/>'
+        '<w:footerReference w:type="first" r:id="gone"/><w:titlePg/></w:sectPr>'
+    )
+    layout = docx_page.read(
+        package(
+            tmp_path, body,
+            **{"header1.xml": margin_xml("hdr", para("Jane Doe") + para("[phone]"))},
+            **{"header2.xml": margin_xml("hdr", para("Page two"))},
+            **{"header3.xml": margin_xml("hdr", para("never shown"))},
+            **{
+                "_rels/document.xml.rels": rels(
+                    r1="header1.xml", r2="header2.xml", r3="header3.xml"
+                )
+            },
+        )
+    )  # fmt: skip
+    assert layout["notes"] == [
+        "The first page's header isn't drawn. It says: Jane Doe / [phone]",
+        "The first page's footer couldn't be read.",
+    ]
+
+
+def test_a_document_cut_for_its_length_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(docx_page, "MAX_BLOCKS", 2)
+    path = docx(tmp_path, para("a") * 3)
+    layout = docx_page.read(path)
+    assert len(layout["blocks"]) == 2 and "too long" in layout["notes"][0]
+
+
+def overridden(*overrides, start=1):
+    return numbering(fmt="decimal", text="%1.").replace(
+        "</w:num>", f'<w:lvlOverride w:ilvl="0">{"".join(overrides)}</w:lvlOverride></w:num>'
+    ).replace('<w:start w:val="1"/>', f'<w:start w:val="{start}"/>', 1)  # fmt: skip
+
+
+LEVEL = (
+    '<w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="upperRoman"/>'
+    '<w:lvlText w:val="(%1)"/></w:lvl>'
+)
+
+
+@pytest.mark.parametrize(
+    "given,markers",
+    [
+        (overridden('<w:startOverride w:val="5"/>'), ["5.", "6."]),
+        (overridden(LEVEL), ["(III)", "(IV)"]),
+        (overridden('<w:startOverride w:val="5"/>', LEVEL), ["(V)", "(VI)"]),
+        (overridden('<w:startOverride w:val="1e300"/>'), ["1.", "2."]),
+    ],
+    ids=["start", "format", "both", "absurd"],
+)
+def test_a_lists_own_start_and_format_are_followed(tmp_path, given, markers):
+    got = blocks(docx(tmp_path, item("a") + item("b"), numbering=given))
+    assert [p["marker"]["text"] for p in got] == markers
+
+
+def test_a_sublevel_before_any_item_of_the_level_above_has_that_levels_start(tmp_path):
+    given = overridden(start=5).replace('w:val="%2)"', 'w:val="%1.%2"')
+    [p] = blocks(docx(tmp_path, item("a", 1), numbering=given))
+    assert p["marker"]["text"] == "5.a"

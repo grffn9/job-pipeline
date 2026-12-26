@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 from test_docx_page import docx as make_docx
-from test_docx_page import para
+from test_docx_page import item, margin_xml, numbering, para, rels
+from test_docx_page import package as make_package
 from test_pages import failing, unavailable, write_pdf
 
 from job_pipeline import pages, previews
@@ -504,3 +505,27 @@ def test_concurrent_approval_updates_use_distinct_staging_files(tmp_path, monkey
         "A",
         "B",
     )
+
+
+def test_the_approve_box_has_all_of_a_documents_text(tmp_path):
+    """Its header, list numbers, nested tables and wrapped rows, and what can't be shown."""
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    cell = "<w:tr><w:tc>{}</w:tc></w:tr>".format
+    inner = f"<w:tbl>{cell(para('Inner'))}</w:tbl>"
+    nested = f"<w:tbl>{cell(para('Outer') + inner)}</w:tbl>"
+    wrapped = f"<w:tbl><w:sdt><w:sdtContent>{cell(para('Wrapped'))}</w:sdtContent></w:sdt></w:tbl>"
+    make_package(
+        packet,
+        item("Built") + nested + wrapped + "<w:p><w:r><w:object/></w:r></w:p>"
+        '<w:sectPr><w:headerReference r:id="r1"/></w:sectPr>',
+        **{"numbering.xml": margin_xml("numbering", numbering(fmt="decimal", text="%1."))},
+        **{"header1.xml": margin_xml("hdr", para("Jane Doe"))},
+        **{"_rels/document.xml.rels": rels(r1="header1.xml")},
+    )
+    [doc] = previews.Previews(tmp_path / "previews").preview(packet, include_layout=False)[
+        "documents"
+    ]
+    *lines, note = doc["text"].split("\n")
+    assert lines == ["Jane Doe", "1. Built", "Outer Inner", "Wrapped"]
+    assert note.startswith("Note: ") and "isn't shown" in note
