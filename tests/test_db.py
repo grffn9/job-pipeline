@@ -1146,6 +1146,25 @@ def test_remove_company_keeps_a_job_with_only_a_contact_or_a_submitted_date(
         assert db.list() == [before]
 
 
+def test_remove_company_keeps_a_job_with_only_a_corrected_field(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        titles = ("Corrected", "Blanked", "Reset", "Rescanned")
+        db.add([make(t, company="Acme") for t in titles], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.update(ids["Corrected"], pay="$120,000/year")
+        db.update(ids["Blanked"], level="")  # clearing a wrong value is a correction too
+        db.update(ids["Reset"], pay="$120,000/year")
+        db.unmark_edited(ids["Reset"], "pay")  # handed back to the scans
+        # What a scan fills in isn't the person's.
+        db.add([make("Rescanned", company="Acme", mission=4)], "2026-11-15")
+        assert db.get(ids["Rescanned"])["mission"] == 4
+        before = [db.get(ids["Corrected"]), db.get(ids["Blanked"])]
+        assert not any(started(r) for r in before)  # scans and link checks still cover them
+        assert db.remove_company("Acme") == (2, 2)
+        assert [db.get(r["id"]) for r in before] == before
+        assert len(db.list()) == 2
+
+
 def test_remove_company_with_no_jobs_deletes_nothing(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         db.add([make("Other", company="Zeta")], "2026-11-14")
