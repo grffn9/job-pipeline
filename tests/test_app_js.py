@@ -4004,6 +4004,29 @@ def test_the_interview_history_shows_oldest_first_with_outcomes_and_notes():
     assert texts.index("Phone screen") < texts.index("Take-home") < texts.index("Final round")
 
 
+@pytest.mark.parametrize("zone", ["UTC", "America/Los_Angeles", "Asia/Tokyo"])
+def test_interviews_with_utc_offsets_show_in_time_order(monkeypatch, zone):
+    monkeypatch.setenv("TZ", zone)  # the browser's own zone must not change the order
+    # As the store keeps them, in the store's order (test_interviews.IN_TIME_ORDER).
+    in_order = [
+        ("midnight", "2026-12-20"),
+        ("eastern", "2026-12-20T09:00:00-05:00"),
+        ("no offset", "2026-12-20T15:00:00"),
+        ("utc", "2026-12-20T16:00:00+00:00"),
+        ("pacific", "2026-12-20T13:00:00-08:00"),
+        ("india", "2026-12-21T05:00:00+05:30"),
+    ]
+    mixed = list(enumerate(reversed(in_order), 1))
+    blank = {"job_id": 7, "round": "", "format": "", "interviewer": ""}
+    coming = [blank | {"id": i, "scheduled_at": at, "notes": f"next {n}"} for i, (n, at) in mixed]
+    had = [prior(i, at, "", f"past {n}") for i, (n, at) in mixed]
+    shown = open_interviews(interview_views([interview_job(upcoming=coming, prior=had)]))
+    texts = shown["interviews"]["cards"]["7"]
+    for when in ("next", "past"):
+        notes = [t for t in texts if t.startswith(f"{when} ")]
+        assert notes == [f"{when} {name}" for name, _ in in_order]
+
+
 def test_picking_a_stage_and_tracking_a_job_send_the_stage_endpoint():
     page = interview_views([interview_job()], [{"id": 9, "company": "Globex", "title": "DS"}])
     page["/api/interviews/stage"] = {"job_id": 7, "stage": "offer"}
