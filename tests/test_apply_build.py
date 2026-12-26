@@ -696,6 +696,21 @@ def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
     assert (env.folder() / apply.ANSWERS).is_file()
 
 
+def test_a_build_flags_a_form_read_whose_agent_failed(env, monkeypatch):
+    from job_pipeline import agent, agent_fill
+
+    res = agent.RunResult(returncode=1, timed_out=False, out="Invalid API key", err="")
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: res)
+    monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda *a, **kw: ["claude"])
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True, essays=True)
+    assert out.status == "built"
+    said = "application form read failed: the browser agent exited with code 1: Invalid API key"
+    assert said in out.flags
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+    assert said in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
 FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
 
 

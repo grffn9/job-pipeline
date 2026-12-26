@@ -1096,6 +1096,7 @@ def cmd_read_form(args) -> int:
         _print(f"  ↗ {label}: reading {url} with the browser agent (Claude Code + Playwright MCP)")
         stamp = f"{datetime.now():%H%M%S}"
         log_dir = _runs_root() / date.today().isoformat() / f"read-form-{args.id}-{stamp}"
+        logs = f"    What the agent was told and said is in {log_dir / 'agent_read'}"
         try:
             with agent.hangup_interrupts():
                 fields, page_text, blocker = agent_fill.read_form(
@@ -1110,10 +1111,13 @@ def cmd_read_form(args) -> int:
         except KeyboardInterrupt:
             _print("Stopped.")
             return 130
+        except agent_fill.ReadFailed as e:
+            _print(logs)
+            return failed(label, str(e))
         except (llm.LLMError, OSError) as e:
             return failed(label, f"the browser agent couldn't run: {e}")
         if blocker or not fields:
-            _print(f"    What the agent was told and said is in {log_dir / 'agent_read'}")
+            _print(logs)
         if blocker:
             return failed(label, f"the browser agent stopped at {blocker}")
         if not fields:

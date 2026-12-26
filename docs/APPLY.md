@@ -428,6 +428,9 @@ build goes on with the form unread (notes.md flags `application form read stoppe
 step right after reads the form again first, handing that step to you as above and checking its
 AI rule before it fills. Essays aren't drafted for that build, since its form wasn't read; a
 later build with `--agent-fill` reads it on the same profile, where you're now signed in.
+When the agent itself ends with an error (a refused key, say), the build goes on the same way
+(notes.md flags `application form read failed`, with the agent's message), and a form that can't
+be read before its fill isn't filled: the run says why.
 
 **Agent lockdown & safety constraints**:
 - **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
