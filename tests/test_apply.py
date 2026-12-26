@@ -378,6 +378,16 @@ def test_docx_text_turns_a_damaged_zip_into_a_value_error(tmp_path, monkeypatch,
         apply.docx_text(path)
 
 
+def test_docx_text_reads_words_own_tabs_and_hyphens_but_not_tab_settings(tmp_path):
+    path = make_docx(
+        tmp_path / "resume.docx",
+        '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr>'
+        '<w:r><w:t>Jane Doe</w:t><w:ptab w:alignment="right"/><w:t>555</w:t>'
+        "<w:noBreakHyphen/><w:t>0100</w:t></w:r></w:p>",
+    )
+    assert apply.docx_text(path) == "Jane Doe\t555\u20110100"
+
+
 def test_docx_text_keeps_tabs_breaks_and_text_boxes_once(tmp_path):
     box = "<w:txbxContent><w:p><w:r><w:t>Skills box</w:t></w:r></w:p></w:txbxContent>"
     path = make_docx(

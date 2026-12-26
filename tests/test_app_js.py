@@ -4777,6 +4777,18 @@ def test_the_same_jobs_review_opened_again_keeps_its_packet_notes_and_details():
 REVISE, APPROVE = "/api/review/revise", "/api/review/approve"
 
 
+def test_the_packet_revision_form_says_first_that_formatting_is_replaced():
+    form = INDEX.read_text(encoding="utf-8").partition('id="packet-revise-form"')[2]
+    form = form.partition("</form>")[0]
+    note, _, submit = form.partition('id="packet-revise-submit"')
+    tag, _, words = note.partition('id="packet-revise-note"')[2].partition(">")
+    assert "hidden" not in tag
+    words = " ".join(words.partition("</p>")[0].split())
+    assert "its formatting is replaced" in words
+    assert "Revise with AI above, which edits the document itself" in words
+    assert 'aria-describedby="packet-revise-note"' in submit
+
+
 def _packet_buttons_off(shown: dict) -> list[bool]:
     return [shown["packetRevise"]["disabled"], shown["reviewApprove"]["disabled"]]
 

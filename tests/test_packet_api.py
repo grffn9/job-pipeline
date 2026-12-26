@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from test_pages import failing, unavailable, write_pdf
 
-from job_pipeline import packet_api
+from job_pipeline import apply, docx_page, packet_api
 from job_pipeline.db import JobDB
 from job_pipeline.models import Job
 from job_pipeline.onboarding import ANSWERS_FILE, Onboarding
@@ -787,6 +787,231 @@ def test_a_linked_piece_is_never_sent_to_the_ai(tmp_path, make_link, piece):
     assert status == HTTPStatus.CONFLICT and f"no {piece} to revise" in body["error"]
     assert packet_api._pieces(packet, [piece]) == {piece: None}
     assert outside.read_bytes() == before
+
+
+# --- a revised document's page headers ---
+
+_NS = (
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+)
+CONTACT = "Jane Doe\n555-0100 | jane@example.com"
+
+
+def _paras(text: str) -> str:
+    return "".join(f"<w:p><w:r><w:t>{line}</w:t></w:r></w:p>" for line in text.split("\n"))
+
+
+def _word_file(path: Path, headers: dict[str, str], sections: list[str], *, even=False) -> None:
+    """A .docx whose header parts hold the XML in headers by name, with one section for each of
+    sections: "type=name ..." for the headers it names, "title" for a first page of its own."""
+    rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+    sects = []
+    for words in sections:
+        refs = "".join(
+            f'<w:headerReference w:type="{kind}" r:id="{name}"/>'
+            for kind, _, name in (word.partition("=") for word in words.split())
+            if name
+        )
+        title = "<w:titlePg/>" if "title" in words.split() else ""
+        sects.append(f"<w:sectPr>{refs}{title}</w:sectPr>")
+    body = "".join(f"<w:p><w:pPr>{sect}</w:pPr></w:p>" for sect in sects[:-1])
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr(
+            "word/document.xml",
+            f"<w:document {_NS}><w:body>{_paras('Built kilns.')}{body}{sects[-1]}</w:body>"
+            "</w:document>",
+        )
+        for name, xml in headers.items():
+            z.writestr(f"word/{name}.xml", f"<w:hdr {_NS}>{xml}</w:hdr>")
+        rels = "".join(f'<Relationship Id="{n}" Target="{n}.xml"/>' for n in headers)
+        rels += '<Relationship Id="gone" Target="gone.xml"/>'
+        z.writestr(
+            "word/_rels/document.xml.rels", f'<Relationships xmlns="{rel}">{rels}</Relationships>'
+        )
+        if even:
+            z.writestr(
+                "word/settings.xml", f"<w:settings {_NS}><w:evenAndOddHeaders/></w:settings>"
+            )
+
+
+def _revise_document(tmp_path: Path, make, reply: dict, piece: str = "resume"):
+    """Revise the packet's resume (or letter) as make(path) wrote it: the status, the body, the
+    document's path and the AI."""
+    folder, job_id = _setup_user(tmp_path, "alice")
+    packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=FakeAI(GENERATED_REPLY), ai_configured=lambda: True
+    )
+    packet = next(p for p in (folder / "applications").iterdir() if p.is_dir())
+    path = packet / apply.piece_file(packet, piece)
+    make(path)
+    assert _approve(folder, job_id)[0] == HTTPStatus.OK
+    ai = FakeAI(json.dumps(reply))
+    status, body = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": piece, "notes": "Shorter"},
+        ai=ai,
+        ai_configured=lambda: True,
+    )
+    return status, body, path, ai
+
+
+_CELLS = "".join(f"<w:tc>{_paras(cell)}</w:tc>" for cell in ("Jane Doe", CONTACT.split("\n")[1]))
+
+
+@pytest.mark.parametrize(
+    "headers, sections, even, kept",
+    [
+        ({"h1": _paras(CONTACT)}, ["default=h1"], False, {"default": CONTACT}),
+        (
+            {"h1": f"<w:tbl><w:tr>{_CELLS}</w:tr></w:tbl><w:p/>"},
+            ["default=h1"],
+            False,
+            {"default": CONTACT},
+        ),
+        (  # contact details on the first page alone
+            {"h1": _paras(CONTACT), "h2": _paras("Resume of Jane Doe")},
+            ["default=h2 first=h1 title"],
+            False,
+            {"default": "Resume of Jane Doe", "first": CONTACT},
+        ),
+        ({"h1": _paras(CONTACT)}, ["first=h1 title"], False, {"default": "", "first": CONTACT}),
+        ({"h1": _paras(CONTACT)}, ["default=h1 title"], False, {"default": CONTACT, "first": ""}),
+        (
+            {"h1": _paras(CONTACT), "h2": _paras("Even")},
+            ["default=h1 even=h2"],
+            True,
+            {"default": CONTACT, "even": "Even"},
+        ),
+        (  # Word shows neither without its switch
+            {"h1": _paras(CONTACT), "h2": _paras("Hidden")},
+            ["default=h1 even=h2 first=h2"],
+            False,
+            {"default": CONTACT},
+        ),
+        ({"h1": _paras(CONTACT)}, ["default=h1", "", ""], False, {"default": CONTACT}),
+        (  # unlinked sections holding the same words
+            {"h1": _paras(CONTACT), "h2": _paras(CONTACT)},
+            ["default=h1", "default=h2 first=h1 title"],
+            False,
+            {"default": CONTACT},
+        ),
+    ],
+    ids=["plain", "table", "first and rest", "first only", "all but first", "even", "switched off",
+         "linked sections", "same in each section"],
+)  # fmt: skip
+def test_a_revised_document_keeps_its_page_headers(tmp_path, headers, sections, even, kept):
+    status, body, path, ai = _revise_document(
+        tmp_path,
+        lambda path: _word_file(path, headers, sections, even=even),
+        {"resume": "Built better kilns."},
+    )
+    assert status == HTTPStatus.OK, body
+    prompt = ai.calls[0]["prompt"]
+    assert all(f"Header {kind} " in prompt and text in prompt for kind, text in kept.items())
+    assert "Hidden" not in prompt
+    assert apply.docx_text(path) == "Built better kilns."
+    assert packet_api._page_headers(path, "resume") == kept
+    if kept["default"]:  # and the review draws it
+        drawn = docx_page.read(path)["header"]["blocks"]
+        texts = ["".join(run["text"] for run in block["runs"]) for block in drawn]
+        assert texts == kept["default"].split("\n")
+
+
+def test_a_letters_page_header_is_kept_too(tmp_path):
+    status, body, path, ai = _revise_document(
+        tmp_path,
+        lambda path: _word_file(path, {"h1": _paras(CONTACT)}, ["default=h1"]),
+        {"cover_letter": "Dear Acme,"},
+        "letter",
+    )
+    assert status == HTTPStatus.OK, body
+    assert CONTACT in ai.calls[0]["prompt"]
+    assert packet_api._page_headers(path, "letter") == {"default": CONTACT}
+
+
+@pytest.mark.parametrize(
+    "reply, kept",
+    [
+        ({"default": "Jane Doe\n555-0199"}, "Jane Doe\n555-0199"),
+        ({"default": "R&D <jane@example.com>"}, "R&D <jane@example.com>"),
+        ({"default": " \n"}, CONTACT),
+        ({"default": ["555-0199"], "first": "Extra"}, CONTACT),
+        ("555-0199", CONTACT),
+    ],
+)
+def test_the_ai_can_reword_a_page_header_but_never_drop_it(tmp_path, reply, kept):
+    status, body, path, _ = _revise_document(
+        tmp_path,
+        lambda path: _word_file(path, {"h1": _paras(CONTACT)}, ["default=h1"]),
+        {"resume": "Built better kilns.", "headers": reply},
+    )
+    assert status == HTTPStatus.OK, body
+    assert packet_api._page_headers(path, "resume") == {"default": kept}
+
+
+@pytest.mark.parametrize(
+    "headers, sections, why",
+    [
+        (
+            {"h1": _paras(CONTACT), "h2": _paras("Portfolio")},
+            ["default=h1", "default=h2"],
+            "changes from one section",
+        ),
+        (
+            {"h1": _paras(CONTACT), "h2": _paras("Portfolio")},
+            ["default=h2 first=h1 title", ""],
+            "changes from one section",
+        ),
+        (
+            {
+                "h1": '<w:p><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r>'
+                "</w:fldSimple></w:p>"
+            },
+            ["default=h1"],
+            "has page numbers",
+        ),
+        (
+            {
+                "h1": '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                "<w:r><w:instrText> NUM</w:instrText></w:r><w:r><w:instrText>PAGES </w:instrText>"
+                '</w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+            },
+            ["default=h1"],
+            "has page numbers",
+        ),
+        ({}, ["default=gone"], "can't be read"),
+        ({}, ["default=unnamed"], "can't be read"),
+        ({"h1": "<w:p>"}, ["default=h1"], "can't be read"),
+    ],
+    ids=["sections", "first page's section", "page", "split code", "no part", "no rel", "damaged"],
+)
+def test_a_page_header_that_cant_be_kept_refuses_the_revision(tmp_path, headers, sections, why):
+    before = []
+
+    def make(path):
+        _word_file(path, headers, sections)
+        before.append(path.read_bytes())
+
+    status, body, path, ai = _revise_document(tmp_path, make, {"resume": "Built better kilns."})
+    assert status == HTTPStatus.CONFLICT
+    assert f"the resume's page header {why}" in body["error"]
+    assert "Revise with AI" in body["error"]
+    assert ai.calls == [] and path.read_bytes() == before[0]
+    folder = tmp_path / "profiles" / "alice"
+    assert packet_api.preview_packet(folder, {"job_id": 1})[1]["approved"] is True
+
+
+def test_a_document_without_a_page_header_is_revised_as_before(tmp_path):
+    status, _, path, ai = _revise_document(
+        tmp_path,
+        lambda path: _word_file(path, {"h1": "<w:p/>"}, ["default=h1"]),
+        {"resume": "Built better kilns.", "headers": {"default": "Made up"}},
+    )
+    assert status == HTTPStatus.OK and "header" not in ai.calls[0]["prompt"].lower()
+    with zipfile.ZipFile(path) as z:
+        assert z.namelist() == ["[Content_Types].xml", "_rels/.rels", "word/document.xml"]
 
 
 # answers.md with what apply and a person put in it: a heading, help text, limits, gaps in the

@@ -454,8 +454,12 @@
             <option value="answers">Answers</option>
           </select>
           <textarea id="packet-revise-notes" rows="3" maxlength="2000"></textarea>
+          <p class="review-note muted" id="packet-revise-note">This rebuilds a resume or cover
+            letter as plain text, page header included: its formatting is replaced, so its styles,
+            bullets, tables, pictures, links, footer and footnotes are lost. To keep them, use
+            Revise with AI above, which edits the document itself. Answers keep theirs.</p>
           <p class="survey-error" id="packet-revise-error" role="alert" hidden></p>
-          <button type="submit" id="packet-revise-submit">Revise packet</button>
+          <button type="submit" id="packet-revise-submit" aria-describedby="packet-revise-note">Revise packet</button>
         </form>
         <button type="button" id="review-approve" class="primary">Approve packet</button>
       </section>

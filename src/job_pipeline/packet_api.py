@@ -49,12 +49,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 import yaml
 
 from . import (
     apply,
+    docx_page,
     from_survey,
     onboarding,
     pages,
@@ -123,6 +125,18 @@ _DOCX_RELS = (
     'Target="word/document.xml"/>'
     "</Relationships>"
 )
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W = f"{{{_W_NS}}}"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_WORD_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+# Where each kind of page header (docx_page.headers) shows, as the AI is told.
+_HEADER_PAGES = {
+    "default": "every page without a header of its own below",
+    "first": "the first page only",
+    "even": "even-numbered pages only",
+}
+# Fields whose text differs from page to page: as plain text they would say the same on each.
+_PAGE_FIELD = re.compile(r"\s*(?:PAGE|NUMPAGES|SECTION|SECTIONPAGES|STYLEREF)\b", re.I)
 _DOCX_SECT = (
     '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>'
     '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>'
@@ -503,29 +517,133 @@ def _resume_texts(folder: Path) -> str:
     return "\n\n".join(t for t in survey_background.shared(texts, room) if t)
 
 
-def _write_docx(path: Path, text: str) -> None:
-    """Write plain text as a valid OOXML .docx atomically."""
+def _page_headers(path: Path, piece: str) -> dict[str, str]:
+    """The text of the page headers of a packet's .docx by kind ("default", and "first" or
+    "even" where those pages show another), {} when they say nothing. Refuses one that a file
+    rebuilt from plain text, with one section, can't keep whole."""
+
+    def refuse(why: str) -> _Refusal:
+        return _Refusal(
+            HTTPStatus.CONFLICT,
+            f"the {piece}'s page header {why}, so a rebuilt document would lose it and "
+            "nothing was changed: ask for the change with Revise with AI, which edits the "
+            "document itself",
+        )
+
+    try:
+        sections = docx_page.headers(path)
+    except ValueError:
+        raise refuse("can't be read") from None
+    found: list[dict[str, str]] = []
+    for section in sections:
+        for root in section.values():
+            if root is not None and _numbers_pages(root):
+                raise refuse("has page numbers or other text that Word fills in for each page")
+        texts = {
+            kind: "" if root is None else _header_text(apply.part_text(root))
+            for kind, root in section.items()
+        }
+        usual = texts["default"]
+        found.append({k: text for k, text in texts.items() if k == "default" or text != usual})
+    if any(texts != found[0] for texts in found):
+        raise refuse("changes from one section of the document to the next")
+    return found[0] if found and any(found[0].values()) else {}
+
+
+def _numbers_pages(root: ElementTree.Element) -> bool:
+    if root.find(f".//{_W}pgNum") is not None:
+        return True
+    if any(_PAGE_FIELD.match(f.get(f"{_W}instr") or "") for f in root.iter(f"{_W}fldSimple")):
+        return True
+    # Word may split a field's code over several runs, between its begin and separate marks
+    code = ""
+    for elem in root.iter():
+        if elem.tag == f"{_W}fldChar":
+            code = ""
+        elif elem.tag == f"{_W}instrText":
+            code += elem.text or ""
+            if _PAGE_FIELD.match(code):
+                return True
+    return False
+
+
+def _header_text(text: str) -> str:
+    """A header's text without the empty lines around it (a layout table's empty cells)."""
+    return "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
+
+
+def _revised_headers(current: Mapping[str, str], reply: object) -> dict[str, str]:
+    """current with the headers the AI's reply rewrote. One it left out or blank stays as it is:
+    a header, often the only place with the contact details, is never dropped unasked."""
+    new = reply if isinstance(reply, Mapping) else {}
+    texts = {k: _header_text(v) if isinstance(v := new.get(k), str) else "" for k in current}
+    return {k: texts[k] if texts[k].strip() else text for k, text in current.items()}
+
+
+def _docx_paragraphs(text: str) -> str:
     cleaned = _CONTROL_CHARS.sub("", text).replace("\r\n", "\n")
-    paragraphs = [line for line in cleaned.split("\n")]
-    if not paragraphs:
-        paragraphs = [""]
-    body_xml = "".join(
-        f'<w:p><w:r><w:t xml:space="preserve">{escape(p)}</w:t></w:r></w:p>' for p in paragraphs
+    return "".join(
+        f'<w:p><w:r><w:t xml:space="preserve">{escape(p)}</w:t></w:r></w:p>'
+        for p in cleaned.split("\n")
     )
+
+
+def _with_headers(parts: dict[str, str], headers: Mapping[str, str]) -> dict[str, str]:
+    """The parts of a _write_docx file with a page header of each kind in headers added."""
+    declared = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    added, types, rels, refs = {}, "", "", ""
+
+    def add(rid: str, name: str, kind: str, xml: str) -> None:
+        nonlocal types, rels
+        added[f"word/{name}.xml"] = declared + xml
+        types += f'<Override PartName="/word/{name}.xml" ContentType="{_WORD_TYPE}.{kind}+xml"/>'
+        rels += f'<Relationship Id="{rid}" Type="{_R_NS}/{kind}" Target="{name}.xml"/>'
+
+    for n, (kind, text) in enumerate(headers.items(), 1):
+        xml = f'<w:hdr xmlns:w="{_W_NS}">{_docx_paragraphs(text)}</w:hdr>'
+        add(f"rId{n}", f"header{n}", "header", xml)
+        refs += f'<w:headerReference xmlns:r="{_R_NS}" w:type="{kind}" r:id="rId{n}"/>'
+    if "even" in headers:
+        xml = f'<w:settings xmlns:w="{_W_NS}"><w:evenAndOddHeaders/></w:settings>'
+        add("rIdSettings", "settings", "settings", xml)
+    sect = _DOCX_SECT.replace("<w:sectPr>", f"<w:sectPr>{refs}")
+    if "first" in headers:
+        sect = sect.replace("</w:sectPr>", "<w:titlePg/></w:sectPr>")
+    ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    return {
+        "[Content_Types].xml": parts["[Content_Types].xml"].replace("</Types>", f"{types}</Types>"),
+        "_rels/.rels": parts["_rels/.rels"],
+        "word/document.xml": parts["word/document.xml"].replace(_DOCX_SECT, sect),
+        "word/_rels/document.xml.rels": (
+            f'{declared}<Relationships xmlns="{ns}">{rels}</Relationships>'
+        ),
+        **added,
+    }
+
+
+def _write_docx(path: Path, text: str, headers: Mapping[str, str] | None = None) -> None:
+    """Write plain text, and the page headers given by kind (_page_headers), as a valid OOXML
+    .docx atomically."""
     doc_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        f"<w:body>{body_xml}{_DOCX_SECT}</w:body></w:document>"
+        f"<w:body>{_docx_paragraphs(text)}{_DOCX_SECT}</w:body></w:document>"
     )
+    parts = {
+        "[Content_Types].xml": _DOCX_CONTENT_TYPES,
+        "_rels/.rels": _DOCX_RELS,
+        "word/document.xml": doc_xml,
+    }
+    if headers:
+        parts = _with_headers(parts, headers)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
     os.close(fd)
     part = Path(tmp_name)
     try:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("[Content_Types].xml", _DOCX_CONTENT_TYPES)
-            zf.writestr("_rels/.rels", _DOCX_RELS)
-            zf.writestr("word/document.xml", doc_xml)
+            for name, xml in parts.items():
+                zf.writestr(name, xml)
         part.replace(path)
     finally:
         part.unlink(missing_ok=True)
@@ -1006,6 +1124,7 @@ def _build_revise_prompt(
     notes: str,
     background: str,
     posting_text: str,
+    headers: Mapping[str, str] | None = None,
 ) -> str:
     key_hint = {
         "resume": '"resume": revised resume plain text (string)',
@@ -1027,6 +1146,14 @@ def _build_revise_prompt(
         "",
         f"Current {piece}:\n{current_text}",
     ]
+    if headers:
+        parts.append(
+            "\nIts page headers, printed at the top of the pages and kept as they are: don't "
+            f"repeat them in the {piece}'s text. Only when the notes ask for a change to one, add "
+            f'"headers" to the JSON object, with that header\'s name ({", ".join(headers)}) and '
+            "its whole new text (string)."
+        )
+        parts += [f"Header {k} ({_HEADER_PAGES[k]}):\n{text}" for k, text in headers.items()]
     if background:
         parts.append(f"\nCandidate background:\n{background}")
     parts.append(_posting_block(posting_text))
@@ -1418,7 +1545,10 @@ def revise_packet(
 ) -> Result:
     """``POST /api/review/revise``: revise a packet piece with user notes; clears prior approval.
     Of the answers file, only the answers the AI changed are replaced: the rest of it stays byte
-    for byte, and a reply that changes none is an error that leaves the approval alone."""
+    for byte, and a reply that changes none is an error that leaves the approval alone. A resume
+    or letter is rebuilt from its text, without its formatting; the text of its page headers goes
+    to the AI and into the new file, and one that can't be kept is refused before the AI is asked
+    (_page_headers)."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1443,6 +1573,7 @@ def revise_packet(
         if not apply.plain_file(target_path):
             raise _NoPacket(f"packet has no {piece} to revise")
 
+        headers: dict[str, str] = {}
         if piece == "answers":
             current = based_on[piece] or b""
             lines = _answer_lines(current)
@@ -1454,6 +1585,7 @@ def revise_packet(
             current_text = "\n".join(lines)
         else:
             current_text = apply.docx_text(target_path)
+            headers = _page_headers(target_path, "cover letter" if piece == "letter" else piece)
 
         prompt = _build_revise_prompt(
             row,
@@ -1462,6 +1594,7 @@ def revise_packet(
             notes=notes,
             background=_read_background(root),
             posting_text=_posting_text(body, row, packet_dir, read_posting),
+            headers=headers,
         )
         parsed = _call_ai(ai, prompt, task=TASK)  # type: ignore[arg-type]
         if not isinstance(parsed, Mapping):
@@ -1485,6 +1618,7 @@ def revise_packet(
             updated = next((text for text in texts if text), "")
             if not updated:
                 raise PacketError(f"AI response did not include revised {piece} content")
+            headers = _revised_headers(headers, parsed.get("headers"))
 
         cache = _previews(root, exporters=exporters)
         with _writing(root, job_id, packet_dir, working, based_on) as row:
@@ -1496,7 +1630,7 @@ def revise_packet(
                 if piece == "answers":
                     _write_bytes_atomic(target_path, _with_revisions(current, revised))
                 else:
-                    _write_docx(target_path, updated)
+                    _write_docx(target_path, updated, headers)
 
         data = _sanitize_preview(cache.preview(packet_dir, job=row))
         return HTTPStatus.OK, data
