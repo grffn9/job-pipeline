@@ -11,7 +11,8 @@ questions, essays and everything else are left. blocker() spots a CAPTCHA or bot
 sign-in or account step, or a verification code, which stop the fill: it never tries one.
 run() does the typing with Playwright (the optional "fill" extra) in a dedicated browser
 profile, one form per tab of one browser, then hands the browser over. Nothing here ever
-clicks Submit, and while it fills, any form submission the page would make is blocked.
+clicks Submit, and while it fills, any form submission the page would make is blocked, also on a
+page it goes on to.
 """
 
 from __future__ import annotations
@@ -566,35 +567,16 @@ _ON_REWRITE = """relisten => {
     };
   }
 }"""
-# While job-pipeline fills, block every form submission (a yes/no button of type submit, an Enter
-# in a text box), on a page that rewrites itself too: the person submits, once they have the
-# browser.
-_GUARD = (
-    """on => {
-  if (!window.__jobPipelineGuard) {
-    const stop = e => {
-      if (guard.on) { e.preventDefault(); e.stopImmediatePropagation(); }
-    };
-    const guard = { on: true, listen: () => window.addEventListener('submit', stop, true) };
-    window.__jobPipelineGuard = guard;
-    guard.listen();
-    // the document may be a frame's, whose window has no guard
-    ("""
-    + _ON_REWRITE
-    + """)(doc => { try { doc.defaultView.__jobPipelineGuard.listen(); } catch {} });
-  }
-  window.__jobPipelineGuard.on = on;
-}"""
-)
-# --agent-fill's block on submitting (Shared.no_submit), in every document of the browser from
-# before its own scripts run. A form's submit event is stopped before the page hears it, so a
-# script that sends from it doesn't either; form.submit() makes no such event, and nor does the
-# window hear one from inside a shadow root (where web components draw their forms). Navigation
-# events catch any other form a page posts. A page that sends from a script of its own, with no
-# form submitted, looks no different from one saving or uploading, so there it is the press on a
-# button that is stopped, when its name is plainly a final submit (FINAL). Every event of the
-# press is, as a page may act on any of them; docs/APPLY.md lists the names. A page that rewrites
-# itself gets its window's listeners back (_ON_REWRITE); the rest of the block outlives that.
+# The block on submitting: --agent-fill's (Shared.no_submit), in every document of the browser from
+# before its own scripts run, and --fill's (_GUARD). A form's submit event is stopped before the
+# page hears it, so a script that sends from it doesn't either; form.submit() makes no such event,
+# and nor does the window hear one from inside a shadow root (where web components draw their
+# forms). Navigation events catch any other form a page posts. A page that sends from a script of
+# its own, with no form submitted, looks no different from one saving or uploading, so there it is
+# the press on a button that is stopped, when its name is plainly a final submit (FINAL). Every
+# event of the press is, as a page may act on any of them; docs/APPLY.md lists the names. A page
+# that rewrites itself gets its window's listeners back (_ON_REWRITE); the rest of the block
+# outlives that.
 _BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
 _NO_SUBMIT = (
     r"""(_, on) => {
@@ -670,6 +652,17 @@ _NO_SUBMIT = (
     watch(root);
     return root;
   };
+  // the same root, or a closed one, when a script outside it sends its form
+  for (const [proto, name] of [
+    [HTMLFormElement.prototype, 'requestSubmit'], [HTMLElement.prototype, 'click'],
+  ]) {
+    const native = proto[name];
+    proto[name] = function (...args) {
+      const root = this instanceof Node && this.getRootNode();
+      if (root instanceof ShadowRoot) watch(root);
+      return native.apply(this, args);
+    };
+  }
   const submit = HTMLFormElement.prototype.submit;
   HTMLFormElement.prototype.submit = function () {
     if (state.on) tell();
@@ -681,19 +674,47 @@ _NO_SUBMIT = (
     });
 }"""
 )
+# The same block for --fill (_guarded), whose yes/no buttons may be of type submit: the person
+# submits, once they have the browser. It goes on the page being filled, once nothing on it needs
+# the person, and with _GUARD_NEXT on any page that one goes on to; not on the frames in them.
+_GUARD = f"on => ({_NO_SUBMIT})(null, on)"
+_GUARD_NEXT = f"if (window === window.top) ({_GUARD})(true)"
 _LISTEN_MS = 100
 _FRAME_MS = 5_000  # for one frame of an open page to take the block, or drop it
 _LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)
   || (e.closest('label') && e.closest('label').innerText)
   || e.value || e.getAttribute('aria-label') || '').trim()"""
-# The yes/no buttons next to a field (Ashby's Boolean questions), marked for a click.
-_NEAR_BUTTONS = """e => {
-  for (let n = e.parentElement, depth = 0; n && depth < 4; n = n.parentElement, depth++) {
-    const buttons = [...n.querySelectorAll('button, [role=button], [role=radio]')];
+# The yes/no buttons next to a field (Ashby's Boolean questions), marked for a click. None once the
+# part of the form around them holds another question too: another field, or, when the field's own
+# part has its question's text (or it has a label), any text beside that and the buttons.
+_NEAR_BUTTONS = r"""e => {
+  const BUTTON = 'button, [role=button], [role=radio]';
+  const own = [e, ...(e.labels || [])];
+  const mine = x => own.some(o => o.contains(x));
+  const text = (n, but) => {
+    const walk = document.createTreeWalker(n, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const t = walk.currentNode;
+      if (/[\p{L}\p{N}]/u.test(t.data) && !but(t)
+          && !t.parentElement.closest(`${BUTTON}, script, style, noscript`)) return true;
+    }
+    return false;
+  };
+  let part = e, asked = own.length > 1;
+  // from e itself, which may be the group that holds them
+  for (let n = e, depth = 0; n && depth < 5; n = n.parentElement, depth++) {
+    const others = [...n.querySelectorAll('input, select, textarea')].filter(
+      f => !mine(f) && !(e.name && f.name === e.name) && !f.closest(BUTTON));
+    if (others.length) return [];
+    const buttons = [...n.querySelectorAll(BUTTON)];
     if (buttons.length >= 2) {
+      if (asked && text(n, t => part.contains(t) || mine(t))) return [];
       buttons.forEach((b, i) => b.setAttribute('data-job-pipeline-option', String(i)));
       return buttons.map(b => (b.innerText || b.getAttribute('aria-label') || '').trim());
     }
+    if (n.matches('fieldset, form, [data-field-path]')) return [];
+    part = n;
+    asked = asked || text(n, () => false);
   }
   return [];
 }"""
@@ -1014,6 +1035,24 @@ class Tab:
     notes: tuple[str, ...] = ()
 
 
+@contextmanager
+def _guarded(page: Any) -> Iterator[None]:
+    """Block submitting (_GUARD) in page, and in any page it goes on to, while the with block
+    runs; after it the person's own Submit works. Raises, before the with block runs, when it
+    can't be turned on."""
+    script = page.add_init_script(_GUARD_NEXT)
+    try:
+        page.evaluate(_GUARD, True)
+        yield
+    finally:
+        # the script first, so that a page opened after the second call has no block to lift
+        for release in (script.close, lambda: page.evaluate(_GUARD, False)):
+            try:
+                release()
+            except Exception:  # noqa: BLE001 - the page went away: nothing to release
+                pass
+
+
 def _fill_page(page: Any, tab: Tab) -> Result:
     """Load tab's form in page and carry out its plan, stopping at a blocker on the page or when
     the person closes it."""
@@ -1029,13 +1068,17 @@ def _fill_page(page: Any, tab: Tab) -> Result:
     result.stopped = _blocked(page)
     if not result.stopped:
         try:
-            page.evaluate(_GUARD, True)
+            with _guarded(page):
+                _carry_out(page, tab.plan, result)
         except Exception:  # noqa: BLE001 - closed or navigated away: never fill it unguarded
             result.stopped = _blocked(page) or _NAVIGATED
-    if result.stopped:
-        result.closed = result.stopped == _TAB_CLOSED
-        return result
-    for step in tab.plan.steps:
+    result.closed = result.stopped == _TAB_CLOSED
+    return result
+
+
+def _carry_out(page: Any, plan: Plan, result: Result) -> None:
+    """Do plan's steps on page into result, until a blocker shows or the person closes it."""
+    for step in plan.steps:
         try:
             done = _do(page, step)
         except Exception:  # noqa: BLE001 - hidden, disabled or redrawn: skip it
@@ -1043,13 +1086,7 @@ def _fill_page(page: Any, tab: Tab) -> Result:
         (result.filled if done else result.missing).append(step)
         result.stopped = _blocked(page)
         if result.stopped:
-            result.closed = result.stopped == _TAB_CLOSED
             break
-    try:
-        page.evaluate(_GUARD, False)  # the person's own Submit must work
-    except Exception:  # noqa: BLE001 - the page went away: nothing to release
-        pass
-    return result
 
 
 def hold(

@@ -21,6 +21,7 @@ pytest.importorskip("playwright.sync_api")
 FORM = """<form method="post" action="/sent/{way}"><input id="field" name="name">
 <button id="go">Continue</button></form>"""
 FIELD = """<form id="app" method="post" action="/sent/{way}"><input name="name"></form>"""
+OUTSIDE = '<button id="go" type="button" onclick="%s">Continue</button>'
 
 # Each way to send a form: its page, and what the agent (then the person) does on it. The buttons
 # are named Continue, so that it is the form's submission that is stopped, not a press on Submit.
@@ -69,6 +70,32 @@ WAYS = {
         "<div id=host><template shadowrootmode=open>"
         + FORM.replace("post", "get")
         + "</template></div>",
+        CLICK,
+    ),
+    # the same, sent by a button outside it, whose press never passes through the shadow root
+    "shadow-in-html-outside": (
+        "<div id=host><template shadowrootmode=open>"
+        + FIELD.replace("post", "get")
+        + "</template></div>"
+        + OUTSIDE % "host.shadowRoot.querySelector('form').requestSubmit()",
+        CLICK,
+    ),
+    "shadow-in-html-outside-fetch": (
+        "<div id=host><template shadowrootmode=open>"
+        + FIELD
+        + "</template></div>"
+        + OUTSIDE % "host.shadowRoot.querySelector('form').requestSubmit()"
+        + "<script>host.shadowRoot.querySelector('form').onsubmit = e => { e.preventDefault();"
+        " fetch('/sent/{way}', {method: 'POST', body: 'x'}); };</script>",
+        CLICK,
+    ),
+    "shadow-in-html-closed": (  # which only the component it belongs to can reach
+        "<x-form><template shadowrootmode=closed>"
+        + FIELD.replace("post", "get").replace("</form>", "<button>Next</button></form>")
+        + "</template></x-form>"
+        + OUTSIDE % "document.querySelector('x-form').inside.querySelector('button').click()"
+        + "<script>customElements.define('x-form', class extends HTMLElement {"
+        " inside = this.attachInternals().shadowRoot; });</script>",
         CLICK,
     ),
     "frame": ('<iframe src="{other}/page/framed"></iframe>', "frame #go"),

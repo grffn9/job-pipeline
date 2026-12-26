@@ -349,8 +349,10 @@ What it fills:
 
 What it never does:
 
-- Click Submit. While it fills, the page can't submit the form at all. You submit, after
-  checking every field.
+- Click Submit. While it fills, the page can't submit the form at all, from a script of its own or
+  on a page the form goes on to either. You submit, after checking every field.
+- Answer a question with another's buttons. One whose own Yes and No buttons it can't tell apart
+  from the next question's is listed for you to fill in.
 - Touch EEO, demographic or voluntary self-identification questions.
 - Answer legal or attestation questions (certifications, agreements, consents, policies,
   background checks), essays, or anything your profile doesn't state. It lists the required
@@ -473,7 +475,8 @@ be read before its fill isn't filled: the run says why.
   own and aren't limited.
 - **Submitting is blocked**: While the agent works, the browser itself stops every form from being
   submitted, in all of its tabs and in frames: a click on the form's button, Enter in a field, and
-  a page script that submits the form or sends it from the form's submit handler. Pressing a
+  a page script that submits the form or sends it from the form's submit handler, also for a form
+  inside a web component. Pressing a
   button whose name is plainly a final submit (by click, Enter or Space) does nothing either, even
   where the page would send the application from a script of its own. Those names are "Submit",
   "Submit application" and "Send application", also with "now" after them; "my", "your", "the",
