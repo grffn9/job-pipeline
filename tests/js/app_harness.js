@@ -55,6 +55,8 @@
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
+// {findMore: count} submits the Find more companies dialog's search (opened with {press:
+// "find-more"}), {untickMore: name} unticks a company it found,
 // "companies-load" reloads the list; `companies` in the output is the rows' keys, in order.
 // A view may be a list: one answer per request, the last again once they run out. setup
 // `confirm` is what window.confirm answers (false unless given).
@@ -829,6 +831,13 @@ async function main() {
       node("company-add-name").value = action.addCompany;
       node("company-add-careers").value = action.careers || "";
       node("company-add-form").fire("submit");
+    } else if (action.findMore !== undefined) {
+      node("more-count").value = String(action.findMore);
+      node("more-form").fire("submit");
+    } else if (action.untickMore) {
+      const box = [...node("more-list").walk()].find((n) => n.tag === "input" && n.attrs["data-name"] === action.untickMore);
+      box.checked = false;
+      box.fire("change");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
     } else if (action.tick) {

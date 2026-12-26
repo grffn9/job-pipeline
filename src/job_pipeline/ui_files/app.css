@@ -1515,6 +1515,14 @@ dialog h2 {
   max-height: 30vh;
 }
 
+#more-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+#more-dialog .removed-list {
+  max-height: 40vh;
+}
+
 .left-out-url {
   overflow-wrap: anywhere;
 }
