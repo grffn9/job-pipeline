@@ -250,7 +250,10 @@ by signing in, in its Profile tab; its Apply, scans and drafts use only that AI,
 keys. OpenRouter's sign-in comes back to `https://$APP_HOSTNAME/?ai_connect=openrouter`, through
 Access like every other page load, so it needs no Access exemption. The keys are stored
 encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,
-and know that changing it makes every account connect its AI again.
+and know that changing it makes every account connect its AI again. The keys saved under the old
+secret are kept, not deleted: put it back and restart `app`, and an account that has saved none
+since reads them again. For one that has, its old keys are in `ai-keys.unreadable.enc` in its
+folder; with `app` stopped, move its `ai-keys.enc` elsewhere and give the old file that name.
 
 Two plans connect by their own sign-ins, as their providers allow:
 

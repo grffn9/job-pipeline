@@ -397,6 +397,77 @@ def test_a_saved_ai_key_can_be_replaced_and_removed_from_disk(tmp_path):
     cred.remove()  # nothing saved: nothing to do
 
 
+NEW_SECRET = "bmV3LXNlY3JldC1tYWRlLWZvci10aGVzZS10ZXN0cyE="  # the server's, once it changed
+
+
+def key_files(folder):
+    return sorted(p.name for p in folder.glob("ai-key*"))
+
+
+def test_saving_a_key_keeps_the_ones_a_changed_secret_cant_read(tmp_path):
+    folder, old = tmp_path / "acct", credential(tmp_path)
+    old.save(API_KEY)
+    old.save(OPENAI_KEY, "openai")
+    before = old.path.read_bytes()
+    cred = credential(tmp_path, NEW_SECRET)
+    with pytest.raises(accounts.CredentialError, match="kept, not deleted"):
+        cred.providers()
+    assert cred.take_notice() == ""
+    cred.save(GEMINI_KEY, "gemini")
+    assert cred.providers() == ["gemini"] and cred.key("gemini") == GEMINI_KEY
+    assert "kept, not deleted" in cred.take_notice() and cred.take_notice() == ""
+    kept = folder / "ai-keys.unreadable.enc"
+    assert key_files(folder) == ["ai-keys.enc", kept.name] and kept.read_bytes() == before
+    if os.name == "posix":
+        assert kept.stat().st_mode & 0o777 == 0o600
+    cred.save(API_KEY)  # readable now: nothing more to set aside, or to say
+    assert key_files(folder) == ["ai-keys.enc", kept.name] and cred.take_notice() == ""
+    third = credential(tmp_path, SECRET)  # changed again: the one kept before stays too
+    third.save(OPENAI_KEY, "openai")
+    assert key_files(folder) == ["ai-keys.enc", "ai-keys.unreadable-2.enc", kept.name]
+    assert kept.read_bytes() == before
+    os.replace(kept, third.path)  # what docs/DEPLOY.md says to do
+    assert third.providers() == ["anthropic", "openai"]
+
+
+def test_removing_one_key_keeps_the_ones_a_changed_secret_cant_read(tmp_path):
+    old = credential(tmp_path)
+    old.save(API_KEY)
+    old.save(OPENAI_KEY, "openai")
+    for secret in (NEW_SECRET, None):
+        with pytest.raises(accounts.CredentialError):
+            credential(tmp_path, secret).remove("openai")
+    claude = SignedIn(tmp_path)
+    accounts.Credential(tmp_path / "acct", NEW_SECRET, claude=claude).remove("claude")
+    assert claude.signed_out  # its sign-in isn't in the key file
+    assert credential(tmp_path).providers() == ["anthropic", "openai"]  # the old secret, back
+    assert key_files(tmp_path / "acct") == ["ai-keys.enc"]
+
+
+def test_a_key_from_before_there_were_providers_is_kept_when_it_cant_be_read(tmp_path):
+    folder = tmp_path / "acct"
+    folder.mkdir()
+    legacy = folder / accounts.LEGACY_CREDENTIAL_FILE
+    legacy.write_bytes(before := credential(tmp_path)._fernet.encrypt(API_KEY.encode()))
+    credential(tmp_path, NEW_SECRET).save(OPENAI_KEY, "openai")
+    assert key_files(folder) == ["ai-key.unreadable.enc", "ai-keys.enc"]
+    assert (folder / "ai-key.unreadable.enc").read_bytes() == before
+
+
+def test_removing_every_key_or_the_account_deletes_the_ones_set_aside(tmp_path):
+    paths = accounts.own_paths(tmp_path, {"email": "pat@example.com"})
+    accounts.Credential(paths.folder, SECRET).save(API_KEY)
+    cred = accounts.Credential(paths.folder, NEW_SECRET)
+    cred.save(API_KEY)
+    assert len(key_files(paths.folder)) == 2
+    cred.remove()
+    assert key_files(paths.folder) == [] and not cred.saved()
+    cred.save(API_KEY)
+    accounts.Credential(paths.folder, SECRET).save(API_KEY)
+    accounts.remove_files(paths)
+    assert not paths.folder.exists()
+
+
 def test_without_the_servers_secret_no_ai_key_is_saved(tmp_path):
     cred = credential(tmp_path, secret=None)
     assert not cred.available()
@@ -999,6 +1070,63 @@ def test_a_refused_or_expired_github_sign_in_saves_nothing(tmp_path, monkeypatch
     with pytest.raises(accounts.CredentialError, match="GitHub"):
         cred.poll_device()
     assert not cred.saved()
+
+
+@pytest.mark.parametrize("bridge", [False, True])
+@pytest.mark.parametrize("answer", ["connected", "slow_down", "refused"])
+def test_a_github_sign_in_started_again_outlives_the_first_ones_poll(
+    tmp_path, monkeypatch, bridge, answer
+):
+    cred, codes, polled = copilot_credential(tmp_path), iter(["dev-1", "dev-2"]), []
+
+    def reply(code):
+        polled.append(code)
+        if len(polled) > 1:
+            return "pending"
+        cred.start_device("copilot")  # again, while GitHub answers the first code's poll
+        return answer
+
+    def github(request, timeout=None):
+        body = dict(urllib.parse.parse_qsl(request.data.decode())) if request.data else {}
+        if request.full_url == accounts.GITHUB_DEVICE_URL:
+            got = {"device_code": next(codes), "user_code": "ABCD-1234", "interval": 5}
+        elif request.full_url == accounts.GITHUB_TOKEN_URL:
+            got = {
+                "connected": {"access_token": GITHUB_TOKEN},
+                "slow_down": {"error": "slow_down", "interval": 10},
+                "refused": {"error": "access_denied"},
+                "pending": {"error": "authorization_pending"},
+            }[reply(body["device_code"])]
+        else:
+            got = {"login": "pat"}
+        return io.BytesIO(json.dumps(got).encode())
+
+    def bridge_start(*args):
+        return {"deviceCode": next(codes), "userCode": "ABCD-1234", "interval": 5,
+                "verificationUri": "https://github.com/login/device",
+                "expiresAt": (accounts.time.time() + 900) * 1000}  # fmt: skip
+
+    def bridge_poll(client_id, pending, secret):
+        got = reply(pending["deviceCode"])
+        if got == "refused":
+            raise accounts.model_backends.ModelBackendsError("refused", "GitHub said no")
+        if got == "connected":
+            return {"state": got, "status": "accepted", "token": {"accessToken": GITHUB_TOKEN}}
+        return {"state": "pending", "interval": 10 if got == "slow_down" else 5}
+
+    monkeypatch.setattr(accounts, "urlopen", github)
+    monkeypatch.setattr(accounts.model_backends, "available", lambda: bridge)
+    monkeypatch.setattr(accounts.model_backends, "start_device", bridge_start)
+    monkeypatch.setattr(accounts.model_backends, "poll_device", bridge_poll)
+    cred.start_device("copilot")
+    if answer == "refused":
+        with pytest.raises(accounts.CredentialError):
+            cred.poll_device()
+    else:
+        cred.poll_device()
+    assert cred.saved() is (answer == "connected")
+    assert cred.poll_device() == {"state": "pending", "interval": 5}
+    assert polled == ["dev-1", "dev-2"]
 
 
 @pytest.mark.parametrize("trouble", [
