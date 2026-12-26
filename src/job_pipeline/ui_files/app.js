@@ -4604,9 +4604,9 @@ function refreshCheckedCompanies() {
 }
 
 function removeCompany(c) {
-  const jobs = c.new_jobs ? ` Its ${plural(c.new_jobs, "new job")} will be deleted;` : "";
+  const jobs = c.untouched_jobs ? ` Its ${plural(c.untouched_jobs, "untouched job")} will be deleted;` : "";
   const ok = window.confirm(
-    `Remove ${c.name}${c.listed === false ? "" : " from your companies"}?${jobs} jobs you've built, applied to or moved on stay. ` +
+    `Remove ${c.name}${c.listed === false ? "" : " from your companies"}?${jobs} jobs you've built, applied to, moved on, corrected or added your own details to stay. ` +
       "This can't be undone, but you can add the company again.",
   );
   if (!ok) return;

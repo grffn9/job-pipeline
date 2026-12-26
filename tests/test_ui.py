@@ -1753,6 +1753,19 @@ def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
     assert companies_of(site)["Acme"]["notes"] == ""
 
 
+def test_a_company_counts_as_untouched_the_jobs_removing_it_deletes(site):
+    with JobDB(site.db_path) as db:
+        ids = [insert(db, title=f"Role {n}", company="Solo") for n in range(6)]
+        db.update(ids[0], pay="$120,000/year")
+        db.update(ids[1], network="Sam Rivera")
+        db.update(ids[2], notes="ask Sam")
+        db.update(ids[3], status="applied")
+    solo = companies_of(site)["Solo"]
+    assert (solo["jobs"], solo["new_jobs"], solo["untouched_jobs"]) == (6, 5, 2)
+    status, _, data = post(site, "/api/companies/remove", {"name": "Solo"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (2, 4)
+
+
 def test_the_jobs_view_says_which_jobs_are_started(site):
     with JobDB(site.db_path) as db:
         plain = insert(db, title="Plain Role", company="Solo")
