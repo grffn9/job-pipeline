@@ -570,6 +570,10 @@ postings; a careers site the AI reads instead needs a public link) and only then
 `### Added in Setup`, and scanned. Each company's row on the priorities screen says which board
 was found and how many jobs it gave, or why none was found.
 
+An unfinished pull is kept in the account's `pull.json`, so when the server restarts it carries
+on, once the account's page is open again, from the company it was on. While the server is
+restarting, the page asks again for about 15 seconds before it says something couldn't be loaded.
+
 A board found by adding or rescanning one company on the Companies tab is kept with the account
 instead. Its scans, applies and form reads use it too, as do commands given `--account`; other
 accounts never see it.

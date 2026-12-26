@@ -1892,6 +1892,7 @@ def skills_answered(answers: dict) -> list[str]:
 # company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out"
 Fetch = Callable[[str], dict]
 PULL_STATES = ("done", "skipped", "failed")
+PULL_FILE = "pull.json"  # an unfinished pull, in the account's folder (Pull's saved)
 # The jobs a scan left out for their link, as a pull's outcome keeps them: at most this many
 # per company, each title, link and reason cut to these lengths (an Add job's own limits).
 LEFT_OUT_LIMIT = 100
@@ -2034,14 +2035,18 @@ class Pull:
     list starts over, and the old pull stops after the company it is on. on_done(company,
     outcome) is told each company's outcome as it finishes (the Companies tab keeps them).
     wanted(company) is asked as each one's turn comes: one removed or unticked since the pull
-    started is skipped, on_done isn't told, and the pull then counts as one of the others."""
+    started is skipped, on_done isn't told, and the pull then counts as one of the others.
+    saved is the file an unfinished pull is kept in, so that resume() carries on with it after
+    the server restarts; it is gone once the pull ends. None: a restart forgets the pull."""
 
     def __init__(
         self,
         fetch: Fetch,
         on_done: Callable[[str, dict], object] | None = None,
         wanted: Callable[[str], bool] | None = None,
+        saved: Path | None = None,
     ):
+        self._saved = saved
         self._fetch = fetch
         self._on_done = on_done
         self._wanted = wanted
@@ -2065,11 +2070,63 @@ class Pull:
                     for n in names
                 ],
             }
-            worker = threading.Thread(
-                target=self._work, args=(self._generation, self._run), name="ui-pull", daemon=True
-            )
-            worker.start()
+            self._save()
+            self._launch()
             return self._view()
+
+    def resume(self) -> dict:
+        """Carry on with the pull a stopped server left unfinished, if there is one: the
+        companies it had finished keep their outcomes, and the one it was on starts again."""
+        with self._lock:
+            if self._run is None and (left := self._left()) is not None:
+                self._generation += 1
+                self._run = left
+                self._launch()
+            return self._view()
+
+    def _launch(self) -> None:
+        threading.Thread(
+            target=self._work, args=(self._generation, self._run), name="ui-pull", daemon=True
+        ).start()
+
+    def _save(self) -> None:
+        """Keep the pull as it stands, or drop its file once it is done. Without the file the
+        pull still runs, so a failure is only logged. Call it holding the lock."""
+        if self._saved is None or self._run is None:
+            return
+        try:
+            if self._run["state"] != "running":
+                retrying(lambda: self._saved.unlink(missing_ok=True))
+                return
+            data = json.dumps(self._run, ensure_ascii=False).encode("utf-8")
+            _write_atomic(self._saved, data)
+        except OSError:
+            logging.getLogger(__name__).exception("couldn't save how far the pull has got")
+
+    def _left(self) -> dict | None:
+        """The unfinished pull in the file; None when there is none, or it can't be used."""
+        if self._saved is None or not self._saved.exists():
+            return None
+        try:
+            _check_cleanable(self._saved)
+            run = json.loads(retrying(lambda: self._saved.read_text(encoding="utf-8")))
+            companies = []
+            for c in run["companies"]:
+                kept = {"state": "queued", "jobs": None, "source": None, "message": ""}
+                if c["state"] in PULL_STATES:
+                    kept = outcome(c)
+                    kept["message"] = redact.saved(kept["message"])
+                companies.append({"name": str(c["name"])} | kept)
+            return {
+                "key": [str(n) for n in run["key"]],
+                "state": "running",
+                "started": float(run["started"]),
+                "ended": None,
+                "companies": companies,
+            }
+        except (OSError, OnboardingError, ValueError, TypeError, KeyError, RecursionError):
+            logging.getLogger(__name__).exception("couldn't read the unfinished pull")
+            return None
 
     def _still_wanted(self, company: str) -> bool:
         try:
@@ -2080,6 +2137,8 @@ class Pull:
 
     def _work(self, generation: int, run: dict) -> None:
         for company in run["companies"]:
+            if company["state"] in PULL_STATES:
+                continue  # finished before the server restarted
             wanted = self._still_wanted(company["name"])
             with self._lock:
                 if generation != self._generation:
@@ -2088,6 +2147,7 @@ class Pull:
                     company |= {"state": "skipped", "message": "no longer checked"}
                     # asked for again once it is ticked, the pull starts over
                     run["key"] = [n for n in run["key"] if n != company["name"]]
+                    self._save()
                     continue
                 company["state"] = "running"
             result = fetch_once(self._fetch, company["name"])
@@ -2095,9 +2155,13 @@ class Pull:
                 company.update(result)
             if self._on_done is not None:
                 done_with(self._on_done, company["name"], result)
+            with self._lock:  # after on_done, so a restart in between doesn't lose its record
+                if generation == self._generation:
+                    self._save()
         with self._lock:
             if generation == self._generation:
                 run |= {"state": "done", "ended": time.time()}
+                self._save()
                 self._lock.notify_all()
 
     def _view(self) -> dict:

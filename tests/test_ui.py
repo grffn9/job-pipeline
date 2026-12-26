@@ -6812,6 +6812,21 @@ def test_the_setup_pull_skips_a_queued_company_removed_or_unticked(
     assert messages == ["1 job", "no longer checked", "no longer checked"]
 
 
+def test_the_ui_resumes_a_pull_the_last_server_left_unfinished(finance_board, served):
+    survey_of(FRIEND, titles=["Financial Analyst"], experience="entry")
+    waiting = {"state": "queued", "jobs": None, "source": None, "message": ""}
+    left = {"key": ["Broken", "Fidelity"], "state": "running", "started": 1.0, "ended": None,
+            "companies": [{"name": "Broken"} | waiting | {"state": "done", "jobs": 4},
+                          {"name": "Fidelity"} | waiting | {"state": "running"}]}  # fmt: skip
+    saved = folder_of(FRIEND) / onboarding.PULL_FILE
+    saved.write_text(json.dumps(left), encoding="utf-8")
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    pull = served.servers[0].app.workspace_for(FRIEND).pull
+    assert pull.wait_idle(10)
+    assert [c["jobs"] for c in pull.snapshot()["companies"]] == [4, 1]
+    assert not saved.exists()
+
+
 def test_ui_pull_also_matches_the_drafted_variants_of_the_survey_titles(finance_board, served):
     assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
     app = served.servers[0].app

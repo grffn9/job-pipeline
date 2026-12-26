@@ -1378,6 +1378,50 @@ def test_the_same_companies_are_not_pulled_twice_but_a_new_list_starts_over():
     assert pull.wait_idle(10) and fetch.calls == ["Fidelity", "Globex"]
 
 
+def test_a_pull_cut_short_by_a_restart_carries_on_where_it_was(tmp_path):
+    saved, names = tmp_path / "pull.json", ["Fidelity", "Vanguard", "Globex"]
+    stopped = threading.Event()
+
+    def cut_short(company):
+        if company == "Vanguard":
+            stopped.set()
+            threading.Event().wait()  # the server stops here: this never answers
+        return {"state": "failed", "message": "board is down"}
+
+    onboarding.Pull(cut_short, saved=saved).start(names)
+    assert stopped.wait(10)
+
+    fetch, seen = FakeFetch(hold=True), []
+    pull = onboarding.Pull(fetch, on_done=lambda name, _: seen.append(name), saved=saved)
+    assert pull.resume()["state"] == "running"
+    pull.start(names)  # the page asking for the same list: carries on too
+    fetch.release.set()
+    assert pull.wait_idle(10)
+    assert fetch.calls == seen == ["Vanguard", "Globex"]
+    done = pull.snapshot()["companies"]
+    assert [(c["state"], c["jobs"]) for c in done] == [("failed", None), ("done", 3), ("done", 3)]
+    assert done[0]["message"] == "board is down"
+    assert not saved.exists()  # over: the next restart has nothing to carry on with
+    assert onboarding.Pull(fetch, saved=saved).resume() == {"state": "idle", "companies": []}
+
+
+@pytest.mark.parametrize("text", ["", "[]", "{}", '{"companies": [1]}', '{"companies": null}'])
+def test_an_unfinished_pull_that_cannot_be_read_is_left(tmp_path, text):
+    saved = tmp_path / "pull.json"
+    saved.write_text(text, encoding="utf-8")
+    pull = onboarding.Pull(FakeFetch(), saved=saved)
+    assert pull.resume()["state"] == "idle"
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10) and not saved.exists()
+
+
+def test_a_pull_runs_even_when_it_cannot_be_saved(tmp_path):
+    fetch = FakeFetch()
+    pull = onboarding.Pull(fetch, saved=tmp_path / "gone" / "pull.json")
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10) and fetch.calls == ["Fidelity"]
+
+
 def test_finding_a_companys_job_board_is_the_first_pull_step():
     find = onboarding.board_finder(
         {"Fidelity": {"source": "workday", "tenant": "fmr"}, "Epic": {"source": "none"}}

@@ -5163,3 +5163,36 @@ def test_a_review_opened_again_waits_for_its_packets_revision_then_shows_it():
     assert shown["review"]["title"].endswith("Revised")  # approving covers what is shown
     assert shown["review"]["notes"] == ""
     assert _packet_buttons_off(shown) == [False, False]
+
+
+# --- the server restarting: the proxy in front of it answers 502 for a few seconds ---
+
+RESTARTING = {"failsWith": 502}  # the proxy's own page: no error of the server's
+
+
+def test_a_read_is_asked_again_quietly_while_the_server_restarts():
+    back = {"companies": [firm("Acme")], "can_rescan": True}
+    page = views([]) | {"/api/companies": [RESTARTING] * 4 + [back]}
+    assert run_page(page, clock=True)["companies"] == []
+    shown = run_page(page, clock=True, actions=[{"wait": 14_000}])
+    assert (shown["companies"], shown["banner"]) == (["acme"], "")
+
+
+@pytest.mark.parametrize("wait, banner", [(14_000, ""), (16_000, "502 Error")])
+def test_a_server_that_stays_down_is_reported_after_the_last_try(wait, banner):
+    page = views([]) | {"/api/companies": RESTARTING}
+    shown = run_page(page, clock=True, actions=[{"wait": wait}])
+    assert shown["banner"] == (banner and f"Couldn't load your companies: {banner}")
+
+
+def test_the_servers_own_502_is_not_asked_again():
+    page = views([]) | {"/api/companies": {"failsWith": 502, "error": "No AI"}}
+    shown = run_page(page, clock=True, actions=[{"wait": 16_000}])
+    assert requested(shown, "/api/companies") == 2  # the page's own two reads, once each
+    assert shown["banner"] == "Couldn't load your companies: No AI"
+
+
+def test_a_change_during_a_restart_is_never_sent_twice():
+    page = views([]) | {"/api/companies/add": RESTARTING}
+    shown = run_page(page, clock=True, actions=[{"addCompany": "Acme"}, {"wait": 20_000}])
+    assert requested(shown, "/api/companies/add") == 1
