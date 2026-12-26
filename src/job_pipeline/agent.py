@@ -819,20 +819,22 @@ def _own_group() -> dict:
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Kill the agent and everything it started, then reap it (bounded)."""
-    if WINDOWS:
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=KILL_WAIT,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
-        finally:
-            proc.kill()  # no-op if taskkill got it; covers a missing or interrupted taskkill
-    else:
-        _kill_posix_tree(proc.pid)
+    """Kill the agent and everything it started, then reap it (bounded). llm.run_cli_process
+    uses it too, for a CLI that shares our own process group."""
+    try:
+        if WINDOWS:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=KILL_WAIT,
+                )
+        else:
+            _kill_posix_tree(proc.pid)
+    finally:
+        # A no-op if it is dead already; covers a missing or interrupted taskkill, and a CLI
+        # that leads no group of its own.
+        proc.kill()
     try:
         proc.wait(KILL_WAIT)
     except subprocess.TimeoutExpired:

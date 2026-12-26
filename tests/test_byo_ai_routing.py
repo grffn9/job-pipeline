@@ -522,7 +522,7 @@ def test_a_claude_call_after_a_switch_to_openrouter_gets_only_the_plan(
         seen.append(kw["env"])
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
-    monkeypatch.setattr(llm.subprocess, "run", run)
+    monkeypatch.setattr(llm, "run_cli_process", run)
     r = over_openrouters_cap(tmp_path)
     r.run("p", web=web, task="scan_site" if web else "classify")
     assert len(seen) == 1

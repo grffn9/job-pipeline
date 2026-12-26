@@ -422,7 +422,7 @@ class Launches(list):
 
 @pytest.fixture
 def launched(monkeypatch):
-    """Backend.run as on Windows, with a fake subprocess.run that records each launch."""
+    """Backend.run as on Windows, with a fake run_cli_process that records each launch."""
     calls = Launches()
 
     def fake_run(command, **kw):
@@ -431,7 +431,7 @@ def launched(monkeypatch):
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
     monkeypatch.setattr(llm, "WINDOWS", True)
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     return calls
 
 
@@ -567,7 +567,7 @@ def agy_launch(monkeypatch):
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", "/opt/bin/agy"))
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     return seen
 
 
@@ -608,7 +608,7 @@ def test_agy_folder_is_removed_after_a_timeout(monkeypatch):
         raise subprocess.TimeoutExpired(command, 1)
 
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", "/opt/bin/agy"))
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     with pytest.raises(llm.LLMError, match="timed out"):
         llm.Backend("gemini").run("Fit?")
     assert folders and not folders[0].exists()
@@ -645,7 +645,7 @@ def agy_setup_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(llm.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", "/opt/bin/agy"))
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/opt/bin/{name}")
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     fail.launches = launches
     return fail
 
@@ -681,7 +681,7 @@ def test_chain_falls_through_when_agy_cannot_load_the_no_tools_agent(monkeypatch
 
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", "/opt/bin/agy"))
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/opt/bin/{name}")
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     chain = llm.Chain.parse("gemini,claude")
     assert json.loads(chain.run("Fit?")) == {"ok": True}
     assert chain.failures == {"gemini": 1, "claude": 0}
@@ -697,7 +697,7 @@ def test_other_clis_keep_the_folder_and_environment_but_never_get_api_keys(monke
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
     monkeypatch.setattr(llm.shutil, "which", lambda cli: f"/opt/bin/{cli}")
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     monkeypatch.setenv("CLI_TEST_KEEP", "yes")
     for var in llm.API_KEY_VARS:
         monkeypatch.setenv(var, "secret")
@@ -718,7 +718,7 @@ def test_a_signed_out_cli_says_so(monkeypatch):
         return subprocess.CompletedProcess(command, 1, "", "Invalid API key · Please run /login")
 
     monkeypatch.setattr(llm.shutil, "which", lambda cli: f"/opt/bin/{cli}")
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     with pytest.raises(llm.LLMError, match="the claude CLI isn't signed in"):
         llm.Backend("claude").run("Fit?")
 
@@ -750,7 +750,7 @@ def gemini_launch(monkeypatch):
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", "/opt/bin/gemini"))
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     return seen
 
 
@@ -820,7 +820,7 @@ def test_chain_falls_through_when_the_gemini_cli_rejects_the_flags(monkeypatch):
 
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", "/opt/bin/gemini"))
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/opt/bin/{name}")
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     chain = llm.Chain.parse("gemini,claude")
     assert json.loads(chain.run("Fit?")) == {"ok": True}
     assert chain.failures == {"gemini": 1, "claude": 0}
@@ -1546,7 +1546,7 @@ def test_a_cli_on_an_accounts_own_login_gets_it_and_none_of_the_servers(monkeypa
         seen.update(env=kw["env"])
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
-    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm, "run_cli_process", fake_run)
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/bin/{name}")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the server's sign-in")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/owner/.claude")
