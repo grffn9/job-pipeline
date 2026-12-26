@@ -1556,6 +1556,33 @@ def test_apply_that_crosses_its_cap_finishes_that_job_and_starts_no_more(
     assert "Done: 1 built, 1 failed" in out and "$10.00 spent" in out
 
 
+@pytest.fixture
+def costly_browser_agent(monkeypatch):
+    """The browser agent faked as a run that found one field and says it cost $0.35."""
+    from job_pipeline import agent
+
+    said = '```json\n[{"label": "Email", "required": true}]\n```'
+    res = agent.RunResult(0, False, said, "", 0.35)
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: res)
+    monkeypatch.setattr(agent, "_exe", lambda name: name)
+
+
+def test_a_form_read_counts_toward_the_cap_and_starts_over_it(own_key_capped, costly_browser_agent):
+    give_public_link(own_key_capped)
+    own_key_capped.ledger().spend("claude-api", "claude-code-agent", 10.25)
+    assert run_read_form(own_key_capped, "1") == 0
+    assert own_key_capped.ledger().spent("claude-api", 3600) == 10.6
+
+
+def test_a_form_read_on_a_plan_keeps_no_spend(own_key_capped, costly_browser_agent, monkeypatch):
+    from job_pipeline import llm
+
+    monkeypatch.setenv(llm.OWN_AGENT_VAR, "claude")
+    give_public_link(own_key_capped)
+    assert run_read_form(own_key_capped, "1") == 0
+    assert own_key_capped.ledger().entries() == []
+
+
 def test_apply_on_a_plan_or_the_servers_ai_keeps_no_agent_spend(applying, monkeypatch):
     from job_pipeline import llm
 
@@ -3317,6 +3344,21 @@ def unread_form_packet(name):
         encoding="utf-8",
     )
     return folder
+
+
+def test_apply_agent_fill_gives_its_read_and_its_fill_the_accounts_spend(
+    blocked, own_key_capped, monkeypatch
+):
+    from job_pipeline import agent_fill
+
+    unread_form_packet("3_Acme_AIEngineer")
+    blocked.stops, reads = 0, []
+    monkeypatch.setattr(
+        agent_fill, "read_form", lambda *a, **kw: reads.append(kw) or ([], "page", None)
+    )
+    assert run_apply(blocked, "3", "--agent-fill") == 0
+    for [run] in (reads, blocked.agent_runs):
+        assert run["spend"].ledger.path == own_key_capped.ledger().path
 
 
 def test_apply_agent_fill_records_an_ai_rule_on_a_form_it_had_to_read(filling, monkeypatch, capsys):

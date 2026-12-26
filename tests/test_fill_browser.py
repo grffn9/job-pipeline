@@ -362,6 +362,51 @@ def test_several_forms_fill_in_their_own_tabs_of_one_browser(site, packet, tmp_p
     assert out.count("Close the browser") == 1 and out.rstrip().endswith("done.")
 
 
+def test_a_tab_closed_while_it_waits_leaves_the_others_filled_and_handed_over(
+    site, packet, tmp_path, monkeypatch
+):
+    resume, letter = packet
+    waits = site("waits.html", "<!doctype html><title>Apply</title><p>Loading the form</p>")
+    form = FORM.replace("INJECT", "")
+    first, last = site("first.html", form), site("last.html", form)
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
+    said: list[str] = []
+    seen = []
+    look = fill._blocked
+
+    def look_then_close(page):
+        """The person closes the tab that waits for its form, just after a look at it."""
+        found = look(page)
+        if page.url == waits and not page.is_closed():
+            page.close()
+        return found
+
+    monkeypatch.setattr(fill, "_blocked", look_then_close)
+
+    def hand_over(pages, context):
+        seen.append([(p.url, p.evaluate(STATE)) for p in context.pages])
+
+    try:
+        results = fill.run(
+            [fill.Tab(url, plan) for url in (first, waits, last)],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=hand_over,
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert [r.stopped for r in results] == [None, "the tab was closed", None]
+    assert [len(r.filled) for r in results] == [9, 0, 9]
+    [tabs] = seen  # handed over once, with both filled forms still open
+    assert [url for url, _ in tabs] == [first, last]
+    assert all(state["first_name"] == "Ada" for _, state in tabs)
+    assert not any(state["submitted"] or state["submitClicked"] for _, state in tabs)
+    assert "The tab was closed, so this form isn't filled." in "\n".join(said)
+
+
 def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
     resume, letter = packet
     plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)

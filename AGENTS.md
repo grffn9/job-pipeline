@@ -194,7 +194,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   when it set one: `Credential.caps` (per provider), else `Credential.cap` (an older ai-cap.json's,
   for all of them), `llm.OWN_CAPS_VAR` and `OWN_CAP_VAR`, `Router.load(own_caps=, own_cap=)`, which its apply and
   revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
-  result's `total_cost_usd`, checked before each job and by `ui.Runs`' `over_cap`); its apply
+  result's `total_cost_usd`, the browser agent's runs too, checked before each job and by `ui.Runs`' `over_cap`); its apply
   agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
@@ -245,7 +245,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   that the person found the form asks for, the review's Found another application requirement?,
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
-  `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
+  `apply.was_added` reads from notes.md's Revisions (a version kept from before the add, which
+  CHECKED's `added` notes, stays for undo); its Check the form again re-reads the form
   from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`;
   one the board can't serve may be read by the browser agent as a `form` run, `job-pipeline
   read-form --out` into `ui.BrowserForms` in the account's runs folder, where a server has

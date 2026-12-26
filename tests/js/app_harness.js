@@ -79,6 +79,9 @@
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
 // `sheets` the review's drawn Word pages, each as its texts joined with "|", and `pageImages`
 // the images drawn on them ({src, alt, width, height}).
+// Timers never fire, unless setup has `clock: true`: then {wait: ms} moves the page's clock on by
+// ms, firing each timer that falls due, in order. An answer in a view's list may be {failsWith:
+// status, error}: that request fails with that status.
 // setup `call: [name, ...args]` calls that function of the page's once it has settled, and
 // the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 // Interview Prep: {openTab: name} presses that tab's button ("interviews"), {interviewStage: job
@@ -355,9 +358,12 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const {
     script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
-    call = null, search = "", statuses = {}, held = [],
+    call = null, search = "", statuses = {}, held = [], clock = false,
   } = JSON.parse(input);
   const holding = []; // answers kept back by `held`: [{path, n, resolve}], sent by {release}
+  const timers = new Map(); // with `clock`, the timers waiting: id -> {at, fn}
+  let now = 0;
+  let timerIds = 0;
   const assigned = []; // where the page sent the browser (window.location.assign)
   const replaced = []; // what it tidied the link to (history.replaceState)
   const calls = [];
@@ -395,6 +401,10 @@ async function main() {
     const view = views[path];
     // A list of answers: one per request, the last one again once they run out.
     const answer = Array.isArray(view) ? view[Math.min(calls.filter((c) => c.path === path).length, view.length) - 1] : view;
+    if (answer && answer.failsWith) {
+      const { failsWith: status, error } = answer;
+      return { ok: false, status, statusText: "Error", json: async () => ({ error }) };
+    }
     return { ok: true, status: 200, json: async () => answer || {} };
   };
   node("banner").hidden = true; // as in index.html
@@ -438,8 +448,13 @@ async function main() {
       setItem: (k, v) => store.set(k, String(v)),
       removeItem: (k) => store.delete(k),
     },
-    setTimeout: () => 0, // polls and toasts never come back: the page is read once it settles
-    clearTimeout() {},
+    // without `clock`, polls and toasts never come back: the page is read once it settles
+    setTimeout: (fn, ms = 0) => {
+      if (!clock) return 0;
+      timers.set(++timerIds, { at: now + ms, fn });
+      return timerIds;
+    },
+    clearTimeout: (id) => void timers.delete(id),
     setImmediate,
     URLSearchParams,
     console,
@@ -497,6 +512,17 @@ async function main() {
       for (const fn of pageListeners.click || []) fn({ target: item, preventDefault() {} });
     } else if (action.menuKey) {
       accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
+    } else if (action.wait !== undefined) {
+      const until = now + action.wait;
+      for (;;) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0] || [];
+        if (!timer || timer.at > until) break;
+        timers.delete(id);
+        now = timer.at;
+        timer.fn();
+        for (let i = 0; i < 10; i++) await tick();
+      }
+      now = until;
     } else if (action === "poll") {
       await window.jobPipeline.refreshRuns();
     } else if (action === "scan-poll") {

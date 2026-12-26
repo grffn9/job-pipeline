@@ -711,6 +711,20 @@ def test_a_build_flags_a_form_read_whose_agent_failed(env, monkeypatch):
     assert said in (env.folder() / "notes.md").read_text(encoding="utf-8")
 
 
+def test_a_builds_form_read_keeps_its_cost_where_the_runner_keeps_its_own(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    given = []
+    monkeypatch.setattr(
+        agent_fill, "read_form", lambda *a, **kw: given.append(kw["spend"]) or ([], "", None)
+    )
+    env.posting = Posting(POSTING, None, "page")
+    runner = FakeRunner()
+    runner.spend = object()
+    env.build(runner, agent_fill=True)
+    assert given == [runner.spend]
+
+
 FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
 
 
@@ -960,6 +974,41 @@ def test_a_failed_rebuild_puts_the_last_packet_back(env):
     out, _ = env.build(rebuild=True)  # skipped now: the packet stays as it was too
     assert out.status == "skipped"
     assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "First"
+
+
+def set_back_to_new(env):
+    with JobDB(env.db_path) as db:
+        db.update(1, status="new")
+
+
+def test_a_failed_build_of_a_job_set_back_to_new_puts_its_packet_back(env):
+    built(env)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    set_back_to_new(env)
+    folder = env.folder()
+    before = tree(folder)
+    out, _ = env.build(FakeRunner([Run(broken=True)]))
+    assert (out.status, out.message) == ("failed", f"{RESUME} isn't a readable Word file")
+    assert (env.row()["status"], env.row()["packet"]) == ("new", folder.name)
+    assert not (folder / "old-1").exists()
+    after = {n: b for n, b in tree(folder).items() if Path(n).parts[0] not in (".work", "resume")}
+    assert after == before
+    assert undo(env, "resume").status == "undone"  # its last change can still be undone
+
+
+def test_a_stale_file_beside_another_folders_packet_stays_aside(env):
+    built(env)
+    set_back_to_new(env)
+    with JobDB(env.db_path) as db:  # renamed since, so it builds in a folder of its own
+        db.update(1, title="Staff Engineer")
+    folder = env.apps / apply.packet_for(env.row())
+    assert folder != env.folder()
+    write_docx(folder / f"{folder.name}_Resume.docx", ["Old attempt"])
+    out, _ = env.build(FakeRunner([Run(save=False)]))
+    assert out.status == "failed" and out.packet == folder.name
+    assert not (folder / f"{folder.name}_Resume.docx").exists()
+    old = folder / "old-1" / f"{folder.name}_Resume.docx"
+    assert apply.docx_text(old) == "Old attempt"
 
 
 def test_a_failed_rebuild_puts_back_what_it_can_when_word_holds_a_file(env, monkeypatch):
@@ -3315,6 +3364,108 @@ def test_a_rebuild_forgets_what_was_added(env):
     assert not apply.was_added(env.folder(), "letter")  # this build wrote its letter
 
 
+def leave_out(env, piece):
+    """The review's builder generating the packet again without piece, which it keeps for undo."""
+    folder = env.folder()
+    with apply.replacing(folder, [file := apply.piece_file(folder, piece)]):
+        (folder / file).unlink()
+
+
+def checked_letter(env):
+    record = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
+    return [d for d in record["documents"] if d["kind"] == "letter"]
+
+
+def test_removing_an_added_letter_keeps_the_built_one_it_took_the_place_of(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(), Run(("Built letter",)), Run(answers=answers(WHY))]), essays=True)
+    folder, record = env.folder(), checked_letter(env)
+    leave_out(env, "letter")
+    add(env, "letter", "", FakeRunner([Run(("Added letter",), reply="Added.")]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Added letter, warmer",))]))
+    leave_out(env, "answers")
+    add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert checked_letter(env) != record
+
+    assert remove(env, "letter").status == "removed"
+    assert not (folder / LETTER).exists() and not apply.was_added(folder, "letter")
+    kept = apply.earlier_version(folder, "letter")
+    assert apply.docx_text(kept) == "Built letter"  # and not the added one's versions
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == "Built letter"
+    assert checked_letter(env) == record and not apply.was_added(folder, "letter")
+
+    assert remove(env, "answers").status == "removed"
+    assert undo(env, "answers").status == "undone"
+    assert WHY in (folder / "answers.md").read_text(encoding="utf-8")
+    assert "added" not in json.loads((folder / ".checked.json").read_text(encoding="utf-8"))
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert (out.status, out.files) == ("built", [RESUME, LETTER]), out.message
+
+
+def test_undoing_back_past_an_add_leaves_the_built_letter_which_cant_be_removed(env):
+    built(env)
+    folder, record = env.folder(), checked_letter(env)
+    before = apply.docx_text(folder / LETTER)
+    leave_out(env, "letter")
+    add(env, "letter", "", FakeRunner([Run(("Added letter",), reply="Added.")]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Added letter, warmer",))]))
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == "Added letter" and apply.was_added(folder, "letter")
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == before
+    assert checked_letter(env) == record and not apply.was_added(folder, "letter")
+    assert remove(env, "letter").status == "failed" and (folder / LETTER).is_file()
+
+
+def test_a_renamed_packet_still_keeps_the_built_letter_under_an_added_one(env):
+    built(env)
+    leave_out(env, "letter")
+    add(env, "letter", "", FakeRunner([Run(("Added letter",))]))
+    assert rename(env).status == "renamed"
+    assert remove(env, "letter").status == "removed"
+    assert undo(env, "letter").status == "undone"
+    file = apply.piece_file(env.folder(), "letter")
+    assert file != LETTER and [d["file"] for d in checked_letter(env)] == [file]
+
+
+def test_a_failed_add_over_a_built_letter_leaves_the_record_as_it_was(env):
+    built(env)
+    leave_out(env, "letter")
+    before = tree(env.folder())
+    out, _ = add(env, "letter", "", FakeRunner([Run(broken=True)]))
+    assert out.status == "failed" and tree(env.folder()) == before
+
+
+def test_an_essays_only_rebuild_keeps_a_letter_the_form_has_no_field_for(env):
+    essays_built(env)
+    folder = env.folder()
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    add(env, "letter", "To Dana Lee", FakeRunner([Run(("Dear [name]",))]))
+    add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Dear Dana Lee",))]))
+    for _ in range(2):  # a second one keeps them too
+        out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+        assert (out.status, out.files) == ("built", [RESUME, LETTER]), out.message
+        notes = (folder / "notes.md").read_text(encoding="utf-8")
+        assert f"- Upload: {RESUME}, {LETTER}\n" in notes
+        assert "- Cover letter: written (added from the review)\n" in notes
+        assert notes.endswith(  # the last answers' lines go, as those answers do
+            "\n## Revisions\n\n- 2026-11-21 resume: Shorter\n"
+            "- 2026-11-21 added the cover letter: To Dana Lee\n"
+            f"  - {LETTER} has blanks to fill: [name]\n"
+            "- 2026-11-21 letter: Warmer\n"
+        )
+        assert apply.was_added(folder, "letter")
+        assert not apply.was_added(folder, "answers")  # this build wrote them
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == "Dear [name]"
+    assert remove(env, "letter").status == "removed"
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert (out.status, out.files) == ("built", [RESUME])  # removed: not asked for again
+    assert "- Cover letter: not needed\n" in (folder / "notes.md").read_text(encoding="utf-8")
+
+
 def test_remove_waits_for_a_run_working_on_the_packet(env):
     built(env, form=RESUME_FORM)
     add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
@@ -3452,6 +3603,20 @@ def test_more_essay_questions_are_told_which_ones_are_already_answered(env):
     assert "1. Why now?" in listed
     assert "`answers.md`" in done and "don't repeat a story" in done
     assert all(f"- {q}\n" in done and q not in listed for q in asked)
+
+
+def test_a_numbered_heading_inside_a_draft_does_not_number_the_next_question(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    draft = "My year:\n## 2025. Shipped agents\nIt went well."
+    out, _ = env.build(FakeRunner([Run(), Run(answers=answers(draft, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    path = env.folder() / "answers.md"
+    before = path.read_text(encoding="utf-8")
+    out, _ = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    assert path.read_text(encoding="utf-8")[len(before) :].startswith("\n## 3. Why now?\n")
+    assert undo(env, "answers").status == "undone"
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_a_first_draft_of_the_essays_lists_no_answered_questions(env):

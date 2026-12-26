@@ -116,7 +116,9 @@ function countTurn(used, message) {
   used.searches += message?.usage?.server_tool_use?.web_search_requests ?? 0;
 }
 
-/** Both web calls add what they use to `used` as they go, so a failed one still reports it. */
+/** Both web calls add what they use to `used` as they go, so a failed one still reports it.
+ * This one's turns share one deadline, short of the time web_run waits for the bridge (it kills
+ * it then, with nothing reported): the SDK's own timeout ends once a turn's reply begins. */
 async function webAnthropic(req, used) {
   const { default: Anthropic } = await import("@anthropic-ai/sdk");
   const client = new Anthropic({
@@ -132,10 +134,11 @@ async function webAnthropic(req, used) {
     ...(req.effort ? { output_config: { effort: req.effort } } : {}),
   };
   const maxTurns = req.maxContinuations || 5;
+  const deadline = AbortSignal.timeout(req.timeoutMs ?? 600_000);
   let message;
   try {
     for (let turn = 0; turn < maxTurns; turn += 1) {
-      const stream = client.messages.stream({ ...params, messages });
+      const stream = client.messages.stream({ ...params, messages }, { signal: deadline });
       try {
         message = await stream.finalMessage();
       } catch (error) {
@@ -150,6 +153,7 @@ async function webAnthropic(req, used) {
       }
     }
   } catch (error) {
+    if (deadline.aborted) return failure("timeout", `${req.model} timed out`);
     const status = error?.status;
     const detail = quoted(error?.message ?? error, req.key);
     if (status === 429) {

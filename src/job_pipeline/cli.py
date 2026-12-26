@@ -1107,6 +1107,8 @@ def cmd_read_form(args) -> int:
                     user_data_dir=fill.profile_dir(ROOT),
                     timeout=args.timeout * 60,
                     visible=not args.headless,
+                    # on the account's own key, toward its cap, which never stops a read
+                    spend=AgentSpend.for_run(_ai_ledger()),
                 )
         except KeyboardInterrupt:
             _print("Stopped.")
@@ -1489,7 +1491,8 @@ def _run_plan(
     if tabs:
         filled = _fill(tabs)
     if agent_jobs and person is not None:
-        filled = _agent_fill_all(db, agent_jobs, person, setup["opts"].agent)
+        spend = getattr(setup["runner"], "spend", None)
+        filled = _agent_fill_all(db, agent_jobs, person, setup["opts"].agent, spend)
     if (is_fill or several) and unfilled and not filled:
         filled = 1
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
@@ -1595,7 +1598,12 @@ def _agent_browser() -> dict:
 
 
 def _agent_form(
-    db: JobDB, row: dict, folder: Path, entry: dict | None, spec: agent.AgentSpec
+    db: JobDB,
+    row: dict,
+    folder: Path,
+    entry: dict | None,
+    spec: agent.AgentSpec,
+    spend: AgentSpend | None = None,
 ) -> _AgentForm | None:
     """The job's form, ready for the agent to fill, or None (said why). A form the build
     couldn't read is read first, and a rule on applicants using AI found there stops the fill
@@ -1634,6 +1642,7 @@ def _agent_form(
                 spec,
                 log_dir=folder / ".work" / "agent_read",
                 resumed=form.resumed,
+                spend=spend,
                 **_agent_browser(),
             )
             if not blocker:
@@ -1695,6 +1704,7 @@ def _agent_fill_form(
     person: applicant.Applicant,
     spec: agent.AgentSpec,
     browser: fill.Shared,
+    spend: AgentSpend | None = None,
 ) -> int:
     """Have the agent fill form in a tab of browser: 0 when it was filled cleanly."""
     _print(
@@ -1717,6 +1727,7 @@ def _agent_fill_form(
                     spec=spec,
                     log_dir=form.folder / ".work",
                     resumed=form.resumed,
+                    spend=spend,
                     **_agent_browser(),
                     endpoint=browser.endpoint,
                     idle=browser.listen,
@@ -1754,17 +1765,18 @@ def _agent_fill_all(
     jobs: list[tuple[dict, Path, dict | None]],
     person: applicant.Applicant,
     spec: agent.AgentSpec,
+    spend: AgentSpend | None = None,
 ) -> int:
     """Fill each job's form with the browser agent, one after another, in tabs of one browser,
     then leave it to the person until they close it: a browser the agent starts itself closes
     as its run ends, and the filled form with it. The forms the builds couldn't read are read
     first, in a browser of their own, since the shared one holds the profile while it is open.
     A job that can't be filled is reported and the rest go on: 0 when every form was filled
-    cleanly, 2 when no browser starts, else 1."""
+    cleanly, 2 when no browser starts, else 1. Each run's cost is kept in spend."""
     forms = []
     for row, folder, entry in jobs:
         try:
-            form = _agent_form(db, row, folder, entry, spec)
+            form = _agent_form(db, row, folder, entry, spec, spend)
         except (llm.LLMError, OSError) as e:
             _print(f"  ✗ {_label(row)}: {e}")
             continue
@@ -1780,7 +1792,7 @@ def _agent_fill_all(
         ) as browser:
             for form in forms:
                 try:
-                    clean += _agent_fill_form(form, person, spec, browser) == 0
+                    clean += _agent_fill_form(form, person, spec, browser, spend) == 0
                 except (llm.LLMError, OSError, fill.FillError) as e:
                     _print(f"  ✗ {form.label}: {e}")
             _print(
