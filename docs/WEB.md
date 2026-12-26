@@ -45,9 +45,10 @@ The page has three tabs:
   from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
   notes, **Add company** (it is ticked and scanned, its job board found first when none is on
   file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
-  haven't acted on (still `new`, with no packet, stage, interview or notes) are deleted after a
-  backup, along with any practice questions saved for them; jobs you built, applied to, noted
-  or track in Interview Prep stay. Unticking or removing a company also drops its rescan if that
+  haven't acted on (still `new`, with no packet, stage, interview, notes, contact or submitted
+  date) are deleted after a backup, along with any practice questions saved for them; jobs you
+  built, applied to, noted, added a contact or submitted date to, or track in Interview Prep
+  stay. Unticking or removing a company also drops its rescan if that
   is still queued, the setup pull skips it if its turn hasn't come, and a scan already running
   for a removed one saves nothing. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
@@ -446,9 +447,10 @@ An account with no profile yet opens on the **Profile** tab, which walks through
 below. Once it is complete, the same tab shows your answers to edit.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
-the one before. A finished profile is a page of your answers instead: Edit opens one answer in
-place with Save and Cancel, and the questions are never walked through again. The questions, in
-order:
+the one before. While an answer is saving, the question's choices are off. A finished profile is
+a page of your answers instead: Edit opens one answer in place with Save and Cancel (an answer
+already being saved stays saved after Cancel), and the questions are never walked through again.
+The questions, in order:
 
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
