@@ -370,6 +370,18 @@ def test_a_long_uploaded_resume_is_cut_to_its_own_share(tmp_path):
     assert "Ten years of throwing" in prompt
 
 
+@pytest.mark.parametrize("pad", range(12))
+def test_long_resumes_are_cut_at_a_word_and_marked(tmp_path, pad):
+    sales = "x" * pad + " $1,250,000" * 1000
+    job_id = _with_resume(tmp_path, "mine.txt", sales.encode())
+    (tmp_path / "resume").mkdir()
+    (tmp_path / "resume" / "notes.md").write_text(sales, encoding="utf-8")
+    prompt = _prompt(InterviewPrep.in_folder(tmp_path), job_id)
+    figures = [w for w in prompt.split() if w.startswith("$")]
+    assert set(figures) == {"$1,250,000", "$1,250,000…"}
+    assert figures.count("$1,250,000…") == 2  # the uploaded resume's and the folder's
+
+
 @pytest.mark.parametrize("name", ["mine.docx", "mine.pdf", "mine.rtf"])
 def test_an_uploaded_resume_that_cant_be_read_still_gives_prep(tmp_path, name):
     made = {"mine.docx": docx_bytes(tmp_path, RESUME), "mine.pdf": pdf_bytes(RESUME)}
