@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +22,7 @@ from pathlib import Path
 from . import agent_sandbox, codex_agent, redact
 from .llm import (
     API_KEY_VARS,
+    CLAUDE_VAR_PREFIXES,
     OPENROUTER_ANTHROPIC_URL,
     OWN_AGENT_VAR,
     LLMError,
@@ -167,9 +168,6 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     return [exe, line, "--restricted", "--strict-mcp-config", *_claude_allow(), *_model(spec)]
 
 
-# The server's own Claude sign-ins, which an agent on a ui account's own key never gets.
-SERVER_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
-
 # The only variables an agent gets (names compared upper-case, as Windows does): what the OS,
 # Node, uv and a visible browser need to run, the proxy and CA settings that let
 # the CLI reach its API, and below, the CLI's own sign-in. Everything else stays out, such as
@@ -203,6 +201,18 @@ ENV_ALLOW_PREFIXES = ("LC_",)
 CLAUDE_ENV = frozenset({"CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY",
                         "DISABLE_ERROR_REPORTING"})  # fmt: skip
 CLAUDE_ENV_PREFIXES = ("CLAUDE_CODE_", "ANTHROPIC_")
+# On a ui account's own AI, all the agent gets of those: the settings that hold no sign-in, address,
+# provider or model of the server's (_own_claude_env adds the account's own sign-in). A list of what
+# may pass, not of what may not, since Claude Code gains variables with most releases.
+OWN_CLAUDE_ENV = CLAUDE_ENV | {
+    "CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_SHELL", "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "CLAUDE_CODE_EFFORT_LEVEL",
+}  # fmt: skip
+OWN_CLAUDE_ENV_PREFIXES = ("CLAUDE_CODE_DISABLE_", "CLAUDE_CODE_MAX_")
+# What accounts.Credential.environ sets for an agent that signs in through OpenRouter.
+OPENROUTER_CLAUDE_ENV = frozenset({"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                                   "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                   "ANTHROPIC_DEFAULT_HAIKU_MODEL"})  # fmt: skip
 COPILOT_ENV = frozenset({"GH_HOST"})
 COPILOT_ENV_PREFIXES = ("COPILOT_",)
 # Copilot signs in with the first of these that is set; the agent gets that one alone.
@@ -217,6 +227,17 @@ def _allowed(name: str, backend: str) -> bool:
     if backend in ("codex", "gemini"):  # their key and folders are set for each run
         return False
     return name in CLAUDE_ENV or name.startswith(CLAUDE_ENV_PREFIXES)
+
+
+def _own_claude_env(name: str, sign_in: Set[str]) -> bool:
+    """Whether a run on an account's own AI passes this variable to its agent: any but Claude
+    Code's own, and of those the harmless ones and what the account signs in with (sign_in)."""
+    return (
+        not name.startswith(CLAUDE_VAR_PREFIXES)
+        or name in OWN_CLAUDE_ENV
+        or name.startswith(OWN_CLAUDE_ENV_PREFIXES)
+        or name in sign_in
+    )
 
 
 def _copilot_token(env: Mapping[str, str]) -> str | None:
@@ -235,7 +256,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     one out. A run on a ui account's own keys (llm.OWN_KEY_VAR) is the exception: the agent signs
     in with the account's Anthropic key, or through OpenRouter with its OpenRouter key as
     ANTHROPIC_AUTH_TOKEN (on_openrouter), the one thing it can hand out being the account's
-    own, and gets none of the server's sign-ins nor the account's other keys. The key reaches
+    own, and gets none of the server's Claude settings that sign in, add headers or pick an
+    address, provider or model (OWN_CLAUDE_ENV), nor the account's other keys. The key reaches
     it only here, never as a file in its folder. Codex gets the account's OpenAI key alone, as
     CODEX_API_KEY, and Gemini CLI its Gemini key alone; neither gets anything to sign in with off
     the account's own keys.
@@ -252,9 +274,9 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     keep_blank = {"ANTHROPIC_API_KEY"} if via_openrouter else set()
     if own is not None:
         drop -= {"ANTHROPIC_API_KEY"}  # the account's own: its other keys never reach the agent
-        drop |= set(SERVER_SIGN_INS) - ({"ANTHROPIC_AUTH_TOKEN"} if via_openrouter else set())
-        if own_agent(env) == "claude":  # its Claude plan, in CLAUDE_CONFIG_DIR: no key wins
-            drop |= {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
+    sign_in = {"ANTHROPIC_API_KEY"} | (OPENROUTER_CLAUDE_ENV if via_openrouter else set())
+    if own_agent(env) == "claude":  # its Claude plan, in CLAUDE_CONFIG_DIR: no key wins
+        sign_in = set()
     if backend == "copilot":
         token = _copilot_token(env)
         allowed = {token} if token else set()
@@ -266,6 +288,7 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         if (_allowed(k.upper(), backend) or k.upper() in allowed)
         and k.upper() not in drop
         and (own is None or v.strip() or k.upper() in keep_blank)
+        and (own is None or _own_claude_env(k.upper(), sign_in))
     }
     if backend in ("claude", "copilot") and sandbox_mode(env) != "off":
         own_places = {"UV_CACHE_DIR": str(agent_uv_cache())}
