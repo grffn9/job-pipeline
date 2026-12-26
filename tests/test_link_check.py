@@ -145,6 +145,59 @@ def test_a_closed_posting_fails(site):
     assert problem(ai_job(site)) == CLOSED
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Applications are accepted until the position has been filled.",
+        "This position will remain open until it has been filled.",
+        "Applications are accepted until the position is closed.",
+        "If the position has been filled, we will let you know.",
+        "We accept applications until the Senior Machine Learning Engineer role has been filled.",
+        "This job stays up until the position (Req 1234) has been filled.",
+        "We interview until all 5 candidates are met and the position has been filled.",
+        "Once this job posting has closed, we will contact every applicant.",
+        "We reply as soon as the role is closed.",
+        "Apply until such time as the vacancy has been filled.",
+        "We will tell you when the job is no longer available.",
+        "After the position has been filled, we delete your data.",
+        "Unless the role has been filled, we reply within a week.",
+        "Applications are accepted until\nthe position has been filled.",
+        "This posting stays up until the job is closed or the position has been filled.",
+        "This position is open until filled.",
+    ],
+)
+def test_a_closing_still_to_come_does_not_close_the_job(site, text):
+    site.pages["/jobs/1"] = (200, POSTING.format("ML Engineer") + f"<p>{text}</p>")
+    assert problem(ai_job(site)) == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This position has been filled.",
+        "This job has expired.",
+        "This posting is closed. If you like, see our other roles.",
+        "This job is no longer available when viewed from this link.",
+        "Sorry if this link brought you here but the position has been filled.",
+        "If you are seeing this page the job has expired.",
+        "If you applied, thank you: this role has been filled.",
+        "We will write when similar work comes up as this position has been filled.",
+        "This job was open until 5 June and has now expired.",
+        "Apply until 31 December This job has expired.",
+        "Apply until December 31 This job has expired.",
+        "Open until filled This job has expired.",
+        "Open until filled - this job has expired.",
+        "Open until filled</p><p>This job has expired.",
+        "Applications are accepted until the position has been filled.</p><p>This job has expired.",
+        "This position has been filled.</p><p>Applications are accepted until the job is closed.",
+        "This job stays open until it has been filled, and it is now closed.",
+    ],
+)
+def test_a_real_closed_notice_still_closes_the_job(site, text):
+    site.pages["/jobs/1"] = (200, POSTING.format("ML Engineer") + f"<p>{text}</p>")
+    assert problem(ai_job(site)) == CLOSED
+
+
 @pytest.mark.parametrize("status", [403, 429, 503])
 def test_a_page_that_cannot_be_read_fails_only_without_a_board_behind_it(site, status):
     """Workday rate-limits a scan: its own listing, read a moment ago, still vouches."""
