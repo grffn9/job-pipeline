@@ -379,6 +379,44 @@ The page also notes: Do not use generative AI to write your application.
     assert "generative AI" in text
 
 
+def _parsed(**answer) -> forms.Field:
+    """The one field of an agent's answer that gives it these values."""
+    item = json.dumps([{"label": "Can you travel?", "kind": "choice", **answer}])
+    [field], _, _ = agent_fill.parse_form_response(f"```json\n{item}\n```")
+    return field
+
+
+@pytest.mark.parametrize(
+    ("options", "description"),
+    [
+        (True, ""),
+        (3, ""),
+        ("", ""),
+        ("Yes, No", "Options: Yes, No"),
+        (["Yes", "No"], "Options: Yes, No"),
+    ],
+)
+def test_parse_form_response_takes_options_that_are_not_a_list(options, description):
+    assert _parsed(options=options).description == description
+
+
+@pytest.mark.parametrize(
+    ("said", "required"),
+    [
+        ("false", False),
+        ("No", False),
+        ("optional", False),
+        (None, False),
+        (False, False),
+        ("true", True),
+        ("Yes", True),
+        (True, True),
+    ],
+)
+def test_parse_form_response_reads_required_written_as_text(said, required):
+    assert _parsed(required=said).required is required
+
+
 def test_parse_form_response_detects_blockers():
     output = "Stopped: encountered a sign-in or account creation step required to apply."
     fields, text, blocker = agent_fill.parse_form_response(output)
@@ -501,6 +539,47 @@ def test_read_form_detects_blocker(on_path, monkeypatch, tmp_path):
         agent.AgentSpec("claude"),
         log_dir=tmp_path,
     )
+    assert blocker == "a sign-in or account step"
+
+
+def _read_ending(monkeypatch, tmp_path, returncode, out="", err=""):
+    """read_form with an agent that ends with returncode, having said out and err."""
+    res = agent.RunResult(returncode=returncode, timed_out=False, out=out, err=err)
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: res)
+    return agent_fill.read_form(
+        "https://example.com/apply", agent.AgentSpec("claude"), log_dir=tmp_path
+    )
+
+
+@pytest.mark.parametrize(
+    ("said", "why"),
+    [
+        ({"out": "Invalid API key\n"}, "exited with code 1: Invalid API key"),
+        ({"out": "Reading.\n", "err": "Credit balance is too low"}, "Credit balance is too low"),
+        ({"out": '```json\n[{"label": "Email"}]\n```\nAPI Error: 529'}, "API Error: 529"),
+        ({}, "exited with code 1"),
+    ],
+)
+def test_read_form_reports_an_agent_that_ends_with_an_error(
+    on_path, monkeypatch, tmp_path, said, why
+):
+    with pytest.raises(LLMError) as e:
+        _read_ending(monkeypatch, tmp_path, 1, **said)
+    assert str(e.value).startswith("the browser agent exited") and str(e.value).endswith(why)
+
+
+def test_a_failed_reads_message_has_no_keys_paths_or_escape_codes(on_path, monkeypatch, tmp_path):
+    key = "sk-ant-" + "a1B2" * 10
+    said = f"\x1b[31mCan't use {key} from /srv/app/private/settings.json\x1b[0m"
+    with pytest.raises(LLMError) as e:
+        _read_ending(monkeypatch, tmp_path, 1, err=said)
+    assert str(e.value).endswith("code 1: Can't use [key] from settings.json")
+
+
+def test_a_read_that_stopped_on_a_blocker_says_so_whatever_its_exit_code(
+    on_path, monkeypatch, tmp_path
+):
+    _, _, blocker = _read_ending(monkeypatch, tmp_path, 1, out="STOPPED: sign-in required")
     assert blocker == "a sign-in or account step"
 
 

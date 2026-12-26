@@ -1170,12 +1170,6 @@ def _merged(first: dict, then: dict) -> dict:
     return merged
 
 
-def _last_line(text: str) -> str:
-    """The last non-blank line, tidied and cut to a readable length."""
-    line = next((s.strip() for s in reversed((text or "").splitlines()) if s.strip()), "")
-    return line if len(line) <= 200 else line[:197] + "..."
-
-
 def _other_materials(materials: str | list[str]) -> list[str]:
     """The documents the job asks for besides the resume and cover letter ("Transcript")."""
     items = _MATERIAL_SPLIT_RE.split(materials) if isinstance(materials, str) else materials
@@ -2031,13 +2025,17 @@ class _Job:
                     p.text = saved.text
             elif url:
                 read_log = self.folder / ".work" / "agent_read"
-                fields, page_text, blocker = agent_fill.read_form(
-                    url,
-                    self.opts.agent,
-                    log_dir=read_log,
-                    browser_channel=self.opts.browser_channel,
-                    user_data_dir=self.opts.browser_profile,
-                )
+                try:
+                    fields, page_text, blocker = agent_fill.read_form(
+                        url,
+                        self.opts.agent,
+                        log_dir=read_log,
+                        browser_channel=self.opts.browser_channel,
+                        user_data_dir=self.opts.browser_profile,
+                    )
+                except agent_fill.ReadFailed as e:
+                    self.flags.append(f"application form read failed: {e}")
+                    fields, page_text, blocker = [], "", None
                 # Not handed over here: the form stays unread, so the fill step after the build
                 # reads it again, and that read hands a blocker to the person in a terminal.
                 if blocker:
@@ -2470,7 +2468,7 @@ class _Job:
                 minutes = f"{round((self.opts.timeout or 0) / 60, 1):g}"
                 raise _Failed(f"the {_KINDS[kind]} run timed out after {minutes} min {logs}")
             if res.returncode != 0:
-                last = _last_line(res.err) or _last_line(res.out)
+                last = agent.last_line(res.err) or agent.last_line(res.out)
                 if self.opts.agent.name == plans_agent.NAME:
                     raise _Failed(f"{last} {logs}")
                 if self.opts.agent.name in KEY_REFUSED:
