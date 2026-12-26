@@ -998,15 +998,22 @@ class JobDB:
         return False
 
     def remove_company(self, company: str) -> tuple[int, int]:
-        """Delete a company's jobs that are still untouched (not started), with their saved
-        interview prep. Jobs you have started on (built, applied, given a stage, an interview or
-        notes...) stay, as the record of your applications, and so do the ones you removed
-        (uncounted), so adding the company again doesn't bring them back. The company matches
-        ignoring case and spacing. Returns (deleted, kept)."""
+        """Delete a company's jobs that are still untouched, with their saved interview prep.
+        Jobs you have started on (built, applied, given a stage, an interview or notes...) stay,
+        as the record of your applications. So do jobs with a contact (network) or a submitted
+        date, which only you enter, and the ones you removed (uncounted), so adding the company
+        again doesn't bring them back. The company matches ignoring case and spacing. Returns
+        (deleted, kept)."""
         key = norm(company)
         with self.write():
             rows = self._rows("SELECT * FROM jobs WHERE company_key = ? AND removed = ''", (key,))
-            gone = [r["id"] for r in rows if r["status"] == "new" and not started(r)]
+            # network and submitted are checked here, not in started, which scans, link checks
+            # and mission ratings use too.
+            gone = [
+                r["id"]
+                for r in rows
+                if r["status"] == "new" and not (started(r) or r["network"] or r["submitted"])
+            ]
             self.conn.executemany("DELETE FROM jobs WHERE id = ?", [(i,) for i in gone])
         try:  # only once the jobs are really gone
             prep_file.forget(self._prep, gone)
