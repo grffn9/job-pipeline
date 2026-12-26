@@ -1,5 +1,5 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-mission, balance, stability, title, size), shared by scan and list. Titles and experience
+mission, fit, balance, stability, title, size), shared by scan and list. Titles and experience
 levels come from the person's prefs for any occupation, not just AI/ML or early-career roles."""
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 import re
 
-from . import balance, benefits, culture, dedup, growth, llm, location, stability
+from . import balance, benefits, culture, dedup, fit, growth, llm, location, stability
 from .comp import Pay
 from .db import norm, parse_date
 from .match import ACCEPTED_LEVELS, Target
@@ -66,6 +66,7 @@ def record(job: Job) -> dict:
         "culture": job.culture,
         "growth": job.growth,
         "mission": job.mission,
+        "fit": job.fit,
         "balance": job.balance,
         "stability": job.stability,
         "variants": [dict(v) for v in job.variants],
@@ -245,6 +246,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-(_score(rec, "growth", growth.MAX_SCORE) or NEUTRAL_GROWTH))
         elif key == "mission":
             parts.append(-(_score(rec, "mission", llm.MISSION_MAX) or NEUTRAL_MISSION))
+        elif key == "fit":
+            parts.append(-(_score(rec, "fit", fit.TOP) or fit.NEUTRAL))
         elif key == "balance":
             parts.append(-_balance(rec))
         elif key == "stability":  # stable first, temporary last, no signal between
@@ -315,11 +318,11 @@ def summary(rec: dict, prefs: Prefs) -> dict:
     unknown)."""
     best = verdict(rec, prefs)
     pay = _pay(rec)
-    fit = title_fit(rec, prefs.titles)
+    index = title_fit(rec, prefs.titles)
     return {
         "where": best.reason or best.bucket,
         "pay": f"${int(pay.annual_min / 1000 + 0.5)}K" if pay else "",
         "effort": _effort(rec),
-        "title_fit": prefs.titles[fit] if fit < len(prefs.titles) else "",
+        "title_fit": prefs.titles[index] if index < len(prefs.titles) else "",
         "size": COMPANY_TYPE_LABELS.get(prefs.type_of(str(rec.get("company") or "")), ""),
     }

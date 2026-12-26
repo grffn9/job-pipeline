@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from . import culture, edits, prep_file, stability
+from . import culture, edits, fit, prep_file, stability
 from .comp import Pay
 from .dedup import group_key
 from .file_retry import retrying
@@ -23,7 +23,7 @@ from .models import Job, category_priority
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 21  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
+SCHEMA_VERSION = 22  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
 STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
@@ -135,6 +135,13 @@ V20_COLUMNS = {"stability_from": "TEXT NOT NULL DEFAULT ''"}
 # never corrected, or corrected before this was kept). The board still lists the posting under
 # it, so find knows the job by it whatever else was corrected. Only update sets it, once.
 V21_COLUMNS = {"original_url": "TEXT NOT NULL DEFAULT ''"}
+# Columns added in version 22: how likely the person's experience is to get them an interview, 1-5
+# as the AI judged it (llm.rate_fit; 0 = not rated), and the background it judged by
+# (llm.fit_key). A scan rated against another background replaces the score (_merge).
+V22_COLUMNS = {
+    "fit": "INTEGER NOT NULL DEFAULT 0",
+    "fit_profile": "TEXT NOT NULL DEFAULT ''",
+}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -155,6 +162,7 @@ ADDED_COLUMNS = {  # in the order added
     **V19_COLUMNS,
     **V20_COLUMNS,
     **V21_COLUMNS,
+    **V22_COLUMNS,
 }
 INTERVIEWS = ("upcoming_interviews", "interview_logs")  # what INTERVIEW_TABLES creates
 INTERVIEW_TABLES = (
@@ -331,6 +339,8 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["growth"] = _count(rec.get("growth"))
     rec["mission"] = _count(rec.get("mission"))
     rec["mission_causes"] = str(rec.get("mission_causes") or "")
+    rec["fit"] = _count(rec.get("fit"))
+    rec["fit_profile"] = str(rec.get("fit_profile") or "")
     rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
     rec["stability_from"] = str(rec.get("stability_from") or "")
@@ -498,6 +508,9 @@ def _merge(cur: dict, job: Job) -> dict:
         and not started(cur)
     ):
         changes |= {"mission": int(job.mission), "mission_causes": job.mission_causes}
+    if job.fit > 0 and (not cur["fit"] or job.fit_profile != cur["fit_profile"]):
+        if not cur["fit"] or not started(cur):  # their background changed since it was rated
+            changes |= {"fit": int(job.fit), "fit_profile": job.fit_profile}
     if "stability" in changes:
         changes["stability_from"] = job.stability_from
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
@@ -519,6 +532,8 @@ def _merge(cur: dict, job: Job) -> dict:
     edited = set(cur.get("edited") or ())
     if "mission" in edited:
         edited.add("mission_causes")
+    if "fit" in edited:
+        edited.add("fit_profile")
     if "stability" in edited:
         edited.add("stability_from")
     return {k: v for k, v in changes.items() if k not in edited}
@@ -838,7 +853,9 @@ class JobDB:
     def add(self, jobs: list[Job], scan_date: str) -> AddResult:
         """Insert jobs not already in the log and fold the rest into their rows (see _merge).
 
-        A posting whose row the person removed is left out: removed jobs never come back.
+        A posting whose row the person removed is left out: removed jobs never come back. One
+        rated too far from their experience (fit.too_far) gets no row, but its score goes on
+        the row it already has.
 
         Returns how many rows were added, the ids of existing rows that changed, and how many
         postings were left out as removed.
@@ -855,6 +872,8 @@ class JobDB:
                         self.set_fields(cur["id"], **changes)
                         if cur["id"] not in result.updated:
                             result.updated.append(cur["id"])
+                    continue
+                if fit.too_far(job.fit):
                     continue
                 self._insert_job(job, scan_date, SOURCE_LABEL, job.source, ENTERED_SCAN)
                 result.added += 1
@@ -904,6 +923,8 @@ class JobDB:
             growth=max(int(job.growth), 0),
             mission=max(int(job.mission), 0),
             mission_causes=job.mission_causes if job.mission > 0 else "",
+            fit=max(int(job.fit), 0),
+            fit_profile=job.fit_profile if job.fit > 0 else "",
             balance=int(job.balance),
             stability=stability.read(job.stability),
             stability_from=job.stability_from if stability.read(job.stability) else "",

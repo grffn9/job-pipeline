@@ -12,7 +12,7 @@ from job_pipeline.prefs import load_prefs
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
 PRIORITIES = ["pay", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
-              "titles", "size"]  # fmt: skip
+              "titles", "size", "fit"]  # fmt: skip
 LINKS = {"linkedin": "https://www.linkedin.com/in/ada", "portfolio": "", "github": "",
          "website": "https://ada.dev"}  # fmt: skip
 AUTH = {"authorized": True, "sponsorship": None}
@@ -61,6 +61,7 @@ def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
         "culture",
         "title",
         "size",
+        "fit",
         "fde",
     )  # survey order, then as today
     assert p.commute == (
@@ -169,7 +170,7 @@ def test_existing_prefs_keep_their_other_keys_and_comments(files):
     p = load_prefs(prefs)
     assert p.rank == (
         "comp", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
-        "title", "size", "fde", "effort",
+        "title", "size", "fit", "fde", "effort",
     )  # fmt: skip
     assert p.drop_active_clearance is True
 
@@ -235,7 +236,8 @@ def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
     sync(files)
     store.answer("personal", BASICS | {"city": "Austin", "state": "TX", "email": "a@b.co"})
     store.answer(
-        "priorities", ["location", "pay", "titles", *PRIORITIES[1:2], *PRIORITIES[3:-2], "size"]
+        "priorities",
+        ["location", "pay", "titles", *PRIORITIES[1:2], *PRIORITIES[3:-3], "size", "fit"],
     )
     result = sync(files)
     assert result.conflicts == [] and sorted(result.written) == sorted([prefs, person])
@@ -243,7 +245,7 @@ def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
     assert p.home == "Austin, TX"
     assert p.rank == (
         "location", "comp", "title", "benefits", "growth", "balance", "mission", "stability",
-        "culture", "size", "fde",
+        "culture", "size", "fit", "fde",
     )  # fmt: skip
     assert p.commute == (("A", ("Austin, TX",)),)
     assert applicant.load(person).email == "a@b.co"

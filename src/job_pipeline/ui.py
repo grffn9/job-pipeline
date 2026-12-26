@@ -51,10 +51,12 @@ from . import (
     docx_page,
     edits,
     file_retry,
+    fit,
     forms,
     from_survey,
     interview_api,
     link_check,
+    llm,
     location,
     manual,
     mission,
@@ -66,6 +68,7 @@ from . import (
     redact,
     service_tokens,
     stability,
+    survey_background,
     xlsx_io,
 )
 from . import onboarding as survey
@@ -112,6 +115,13 @@ HELP = {
         "rotational or apprenticeship program, and a career ladder or promotion path. "
         "Blank: it lists none, which usually means it doesn't say."
     ),
+    "fit": (
+        "How likely your experience is to get you an interview, 1 to 5, as the AI judges it from "
+        "the posting's qualifications and the experiences in your profile (or your uploaded "
+        "resume). 5: you meet every minimum and most extras. 4: you meet the minimums. 3: most of "
+        "them. Scans leave out jobs rated 1 or 2. It is an estimate, not a promise. Blank: not "
+        "rated yet."
+    ),
     "balance": (
         "How the posting leans on work-life balance: +1 for each sign for it (flexible hours, "
         "no on-call, a four-day week, stated core hours) and −1 for each sign against it "
@@ -144,6 +154,7 @@ COLUMNS = [
         ("culture", "Culture"),
         ("growth", "Growth"),
         ("mission", "Mission"),
+        ("fit", "Fit"),
         ("balance", "Balance"),
         ("stability", "Job security"),
         ("clearance", "Clearance"),
@@ -185,7 +196,7 @@ def columns_for(titles: Sequence[str] = ()) -> list[dict]:
 # saved in before any build, and the link the job had before it was corrected.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
-    "locations", "countries", "workplace", "mission_causes", "stage",
+    "locations", "countries", "workplace", "mission_causes", "fit_profile", "stage",
     "stability_from", "posting_folder", "original_url", "_interviewed",
 )  # fmt: skip
 
@@ -1492,9 +1503,13 @@ class DiscoveryRun:
                 extra_queries=run["queries"],
                 ai=backend,
             )
+            if backend is not None:
+                known = survey_background.for_fit(self._onboarding.folder, llm.FIT_BACKGROUND)
+                llm.rate_fit([d.job for d in result.discovered], known, backend)
+            found = [d for d in result.discovered if not fit.too_far(d.job.fit)]
             fetched = result.fetched
-            discovered = len(result.discovered)
-            discarded = len(result.discarded)
+            discovered = len(found)
+            discarded = len(result.discarded) + len(result.discovered) - len(found)
             errors = [
                 {"aggregator": name, "error": redact.paths(msg)} for name, msg in result.errors
             ]
@@ -1506,7 +1521,7 @@ class DiscoveryRun:
                     "aggregator": d.aggregator,
                     "resolution": d.resolution,
                 }
-                for d in result.discovered
+                for d in found
             ]
             added, updated, removed = self._save_jobs(result.jobs)
             if errors and fetched == 0 and discovered == 0:

@@ -14,6 +14,7 @@ from . import (
     benefits,
     comp,
     dedup,
+    fit,
     growth,
     link_check,
     llm,
@@ -64,6 +65,9 @@ class Result:
     # Links of filtered postings whose job is saved all the same, through another posting of
     # its group that took its place (_promote): the job itself wasn't left out.
     replaced: set[str] = field(default_factory=set)
+    # The filtered postings rated too far from the person's experience: saving them adds none,
+    # but gives the row of one already saved its score (JobDB.add).
+    far: list[Job] = field(default_factory=list)
 
     def link_left_out(self) -> list[dict]:
         """The jobs left out for their link (link_check.REASONS, never location or clearance),
@@ -340,12 +344,14 @@ def _fill(
     backend,
     causes: str = "",
     company_stability: Callable[[], int | None] | None = None,
+    background: str = "",
 ) -> None:
     """Details (the application form where the board has one), rule-based materials/deadline/
     clearance, pay, the benefits, growth and balance scores, the stability signal (from the
     posting, else company_stability's judgement of the employer; stability_from says which), whether
-    the posting's full text was there to score (text_read), LLM enrichment and, with
-    causes (prefs mission), the AI's mission score, in place."""
+    the posting's full text was there to score (text_read), with a background the AI's fit
+    score, LLM enrichment and, with causes (prefs mission), the AI's mission score, in place.
+    Nothing more is asked of the AI about a job whose fit is too far."""
     own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda j: _details(src, j, params), own))
@@ -365,6 +371,10 @@ def _fill(
         j.balance = j.balance or balance.score(j.description)
         j.stability = j.stability or stability.score(j.title, j.description, j.company)
         j.stability_from = stability.POSTING if stability.read(j.stability) else ""
+    if backend is not None and background:
+        llm.rate_fit(matches, background, backend)
+        matches = [j for j in matches if not fit.too_far(j.fit)]
+        own = [j for j in own if not fit.too_far(j.fit)]
     unsure = [j for j in matches if not stability.read(j.stability)]
     if company_stability is not None and unsure:  # the posting says nothing: ask of the company
         signal = company_stability()
@@ -373,7 +383,7 @@ def _fill(
                 j.stability, j.stability_from = signal, stability.EMPLOYER
     if backend is not None and own:
         llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
-    if backend is not None and causes:
+    if backend is not None and causes and matches:
         llm.rate_mission(matches, causes, backend)
 
 
@@ -436,6 +446,7 @@ def _promote(
     res: Result,
     company_stability: Callable[[], int | None] | None = None,
     target: match.Target | None = None,
+    background: str = "",
 ) -> Job | None:
     """rep can't be the row, for the reason why: its link doesn't open its posting, or it needs
     an active clearance or a qualification that only its details showed. Drop it,
@@ -454,7 +465,7 @@ def _promote(
         alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
         if src is not None and src.describe and not alt.description:
             alt.description = _text(src, alt, params)  # only the best one was described
-        _fill([alt], src, params, backend, prefs.mission, company_stability)
+        _fill([alt], src, params, backend, prefs.mission, company_stability, background)
         needs = (
             ACTIVE_CLEARANCE if prefs.drop_active_clearance and alt.clearance == "active" else ""
         )
@@ -462,6 +473,10 @@ def _promote(
             res.filtered.append((alt, needs))
             others = [m for m in others if m is not alt]
             continue
+        if fit.too_far(alt.fit):  # the same job elsewhere: the others would be too
+            res.filtered.append((alt, fit.TOO_FAR))
+            res.far.append(alt)
+            return None
         for m in others:
             if m is alt:
                 continue
@@ -502,12 +517,15 @@ def scan_company(
     prefs: Prefs | None = None,
     target: match.Target | None = None,
     culture_book: CultureBook | None = None,
+    background: str = "",
 ) -> Result:
     """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
     is filtered and matches rank FDE first. Without a target (the setup survey's job titles and
     level) it looks for AI/ML and forward-deployed roles at entry or mid level. culture_book
     keeps the company's culture score and job security between scans (_company_culture,
-    _company_stability); without the AI it is neither read nor written."""
+    _company_stability); without the AI it is neither read nor written.
+    background is what the person has done (survey_background.for_fit): with the AI, each match
+    is rated against it and one too far from it is left out."""
     prefs = prefs or Prefs()
     res = Result(company)
     try:
@@ -585,7 +603,7 @@ def scan_company(
         kind = prefs.type_of(company.name)
         judge = _company_stability(company.name, backend, culture_book, kind)
         opens = [j for j in matches if not problems[id(j)]]
-        _fill(opens, src, company.params, backend, prefs.mission, judge)
+        _fill(opens, src, company.params, backend, prefs.mission, judge, background)
 
         kept_matches = []
         for j in matches:
@@ -596,10 +614,15 @@ def scan_company(
             if why:
                 group_members = members.get(id(j), [])
                 j = _promote(
-                    j, why, group_members, src, company.params, backend, prefs, res, judge, target
-                )
+                    j, why, group_members, src, company.params, backend, prefs, res, judge, target,
+                    background,
+                )  # fmt: skip
                 if j is None:
                     continue
+            elif fit.too_far(j.fit):
+                res.filtered.append((j, fit.TOO_FAR))
+                res.far.append(j)
+                continue
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
             kept_matches.append(j)
         if backend is not None:

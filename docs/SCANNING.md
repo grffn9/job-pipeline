@@ -51,6 +51,12 @@ How `scan` decides, per company:
    states one; the security-clearance requirement (rules first, the LLM only where the rules
    can't tell). With `filters.active_clearance: true`, jobs that need an active clearance at
    start are dropped.
+   **Fit** is judged first, with the AI on and your experiences in the setup survey (or, with
+   none, the resume you uploaded there): the `fit` task of `--llm auto` checks each match's
+   minimum qualifications against them and rates your chance of an interview 1-5. A job rated 1
+   or 2 is left out (`too far from your experience` in the report), and nothing more is asked of
+   the AI about it. One already in the database stays and gets the score, so it sorts low. After
+   you change your experiences, a rescan rates the jobs it finds again.
 8. **Rank and save** to the job database in your prefs' rank order. A posting already there
    (same URL, a known variant, same title, or a near-duplicate title) is folded into its row
    instead of added again. The company is ticked in `companies.md` so the next run skips it.
@@ -58,7 +64,7 @@ How `scan` decides, per company:
 ## AI models
 
 `--llm auto`, the default, works like [model-switchboard](https://github.com/grffn9/model-switchboard):
-each AI task (classify, enrich, rate the mission fit, judge an employer's job security, read a pasted posting, suggest job titles
+each AI task (classify, enrich, rate your fit and the mission fit, judge an employer's job security, read a pasted posting, suggest job titles
 or companies, draft commute tiers, browse a careers site) goes to the best model that can run here, and to the next
 best if that one fails. [`ai_models.yaml`](../src/job_pipeline/ai_models.yaml) lists the models with
 a 0-10 skill per task, their price and whether they can search the web. A model can run when its

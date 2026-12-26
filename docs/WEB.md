@@ -23,7 +23,7 @@ The page has three tabs:
   my data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, title fit, where, pay, effort, benefits,
-  culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
+  culture, growth, mission, fit, balance, job security, materials, essays, locations, variants, notes,
   …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
   status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
@@ -114,7 +114,7 @@ fill in a field the row has no value for.
 fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
 `--clearance`, `--deadline`, `--materials` (`"Resume, Cover Letter (optional)"`), `--essays`,
 `--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
-`--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
+`--growth`, `--mission`, `--fit`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
 each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
 the same error and saves nothing, even from other flags in the same command. A link must be to
 the company's own careers site or ATS board: one to LinkedIn, Indeed or another job board is
@@ -529,8 +529,9 @@ The questions, in order:
     also rates your stored jobs' mission fit against the new causes in the background when the
     account has AI, except jobs you've started on or whose mission score you corrected.
 17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
-    job security, team and culture, and job title fit into your order. A priorities answer
-    saved before job title fit was asked keeps its order, with job title fit last.
+    job security, team and culture, job title fit, company size and fit with your experience
+    into your order. A priorities answer saved before one of these was asked keeps its order,
+    with the new one last.
 
 While you rank your priorities, the companies you kept are scanned in the background and their
 matching postings are added to the job table; each company's row shows how many jobs it added,
@@ -594,7 +595,8 @@ any answer after that, or commute tiers drafted later, updates them):
   from your job titles in your order, and `rank` from your priorities: pay is `comp`, location
   and commute is `location`, benefits is `benefits`, career growth is `growth`, work-life
   balance is `balance`, team and culture is `culture`, mission and impact is `mission`, job
-  security is `stability`, job title fit is `title`, company size is `size`, in your order,
+  security is `stability`, job title fit is `title`, company size is `size`, fit with your
+  experience is `fit`, in your order,
   ahead of whatever the file already ranks (`fde` by default). `company_types` gets your company
   types in your order, and `employer_types` the kind each listed company was drafted as. `filters.workplace` gets the ways of working you picked, so
   jobs known to be only another kind are filtered out, and `mission` gets the causes you named

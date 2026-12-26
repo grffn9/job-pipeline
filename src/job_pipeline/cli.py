@@ -50,6 +50,7 @@ from . import (
     redact,
     router,
     service_tokens,
+    survey_background,
     ui,
 )
 from . import prefs as prefs_file
@@ -138,6 +139,13 @@ def _survey_companies(folder: str, sources: dict[str, dict]) -> list[Company]:
     return [Company(name) for name in names]
 
 
+def _background(args) -> str:
+    """What the person has done, to rate jobs' fit by: from the --survey folder's answers (or
+    an --account's), "" without one."""
+    folder = getattr(args, "survey", None) or os.environ.get(apply.SURVEY_VAR, "").strip()
+    return survey_background.for_fit(Path(folder), llm.FIT_BACKGROUND) if folder else ""
+
+
 def _culture_book(args) -> CompanyBook:
     """Where a scan keeps each company's culture score and job security between scans: the
     --survey folder's companies.json, as the ui's Companies tab keeps that account's
@@ -223,6 +231,7 @@ def cmd_scan(args) -> int:
 
     db = None if args.dry_run else _open_db(args, backup=True)
     culture_book = _culture_book(args)
+    background = _background(args) if backend is not None else ""
     # Only a scan of the survey's list checks it again before saving: the ui may have removed a
     # company since this process read it.
     saving = (
@@ -237,7 +246,13 @@ def cmd_scan(args) -> int:
         with ThreadPoolExecutor(args.workers) as pool:
             futures = {
                 pool.submit(
-                    scan_company, c, backend, prefs, target=target, culture_book=culture_book
+                    scan_company,
+                    c,
+                    backend,
+                    prefs,
+                    target=target,
+                    culture_book=culture_book,
+                    background=background,
                 ): c
                 for c in chosen
             }
@@ -270,7 +285,7 @@ def cmd_scan(args) -> int:
                 try:
                     with saving(c.name) as listed:
                         if listed:
-                            added = db.add(res.matches, today)
+                            added = db.add([*res.matches, *res.far], today)
                 except (DBError, onboarding.OnboardingError, TimeoutError) as e:
                     # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
@@ -2010,6 +2025,7 @@ def _add_link(
     if args.category:
         entry.job.category = llm.one_line(args.category)
     manual.rate_mission(entry.job, entry.text, causes, backend)
+    manual.rate_fit(entry.job, entry.text, _background(args), backend)
     manual.fill_culture(entry.job, backend, _culture_book(args))
     job_id, added = db.add_manual(entry.job, date.today().isoformat())
     row = db.get(job_id)
@@ -2080,6 +2096,7 @@ def cmd_add(args) -> int:
         return _already_saved(entry.existing, prefs)
     manual.rate_mission(entry.job, entry.text, prefs.mission, backend)  # after your corrections
     if entry.text:  # a job typed in without its posting asks the AI nothing more
+        manual.rate_fit(entry.job, entry.text, _background(args), backend)
         manual.fill_culture(entry.job, backend, _culture_book(args))
     with _open_db(args, backup=True) as db:
         job_id, added = db.add_manual(entry.job, date.today().isoformat())
@@ -2329,7 +2346,10 @@ def _ui_workspace(
             backend = None
         target = onboarding.target_for_answers(answers, store.title_variants())
         # the account's companies.json keeps each company's culture score and job security
-        return scan_company(company, backend, prefs, target=target, culture_book=book)
+        background = survey_background.for_fit(paths.onboarding, llm.FIT_BACKGROUND)
+        return scan_company(
+            company, backend, prefs, target=target, culture_book=book, background=background
+        )
 
     def save(matches: list) -> None:
         with JobDB(paths.db, create=True, timeout=DB_TIMEOUT) as db:

@@ -58,7 +58,9 @@ def project(tmp_path, monkeypatch, scanner):
         encoding="utf-8",
     )
 
-    def fake_scan(company: Company, backend, prefs=None, target=None, culture_book=None):
+    def fake_scan(
+        company: Company, backend, prefs=None, target=None, culture_book=None, background=""
+    ):
         scanner.prefs.append(prefs)
         scanner.targets.append(target)
         scanner.books.append(culture_book)
@@ -583,7 +585,7 @@ def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, 
     survey = survey_picks(project, ("Acme", True), ("Zeta", True))
     fake = cli.scan_company
 
-    def acme_down(company, backend, prefs=None, target=None, culture_book=None):
+    def acme_down(company, backend, prefs=None, target=None, culture_book=None, background=""):
         if company.name == "Acme":
             return Result(company, error="board is down")
         return fake(company, backend, prefs, target)
@@ -660,7 +662,7 @@ def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypa
                           ("Initech", True))  # fmt: skip
     fake = cli.scan_company
 
-    def acme_down(company, backend, prefs=None, target=None, culture_book=None):
+    def acme_down(company, backend, prefs=None, target=None, culture_book=None, background=""):
         if company.name == "Acme":
             return Result(company, error=f"board is down; see {project / 'acme.log'}")
         return fake(company, backend, prefs, target)
@@ -1114,7 +1116,7 @@ def survey_in(folder):
     store.answer("personal", SURVEY_BASICS)
     store.answer("links", {"github": "https://github.com/ada"})
     store.answer("priorities", ["pay", "location", "benefits", "growth", "balance", "mission",
-                                "stability", "culture", "titles", "size"])  # fmt: skip
+                                "stability", "culture", "titles", "size", "fit"])  # fmt: skip
     return store
 
 
@@ -1131,6 +1133,7 @@ def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
         "comp", "location", "benefits", "growth", "balance", "mission", "stability", "culture",
         "title",
         "size",
+        "fit",
         "fde",
     )  # fmt: skip
     assert "github: https://github.com/ada" in (tmp_path / "applicant.yaml").read_text("utf-8")

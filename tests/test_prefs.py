@@ -214,7 +214,7 @@ def test_empty_rank_is_allowed():
         ({"filters": {"active_clearance": "yes please"}}, "active_clearance.*true or false"),
         (
             {"rank": ["location", "salary"]},
-            "rank.*'salary'.*culture, growth, mission, balance, stability",
+            "rank.*'salary'.*culture, growth, mission, fit, balance, stability",
         ),
         ({"mission": ["climate"]}, "mission.*text"),
         ({"rank": ["fde", "fde"]}, "rank.*'fde'.*twice"),
