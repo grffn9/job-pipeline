@@ -193,6 +193,40 @@ def _media(rels: dict[str, str]) -> dict[str, str]:
     }
 
 
+_HEADER_KINDS = ("default", "first", "even")
+
+
+def headers(path: Path) -> list[dict[str, ElementTree.Element | None]]:
+    """The page headers each section of a .docx shows, in order, as their parts' roots: its
+    default one, its first page's and its even pages' where it shows a different one there; None
+    for one it leaves empty. Unlike read, which draws what it can, a header that can't be read is
+    a ValueError, since a caller keeps their text."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            root = ElementTree.fromstring(_unpacked(z, "word/document.xml", MAX_PART))
+            rels = _rels(z, "word/document.xml")
+            settings = None
+            if "word/settings.xml" in z.namelist():
+                settings = ElementTree.fromstring(_unpacked(z, "word/settings.xml", MAX_PART))
+            even = _switch(settings, "evenAndOddHeaders")
+            former = {s for c in root.iter(f"{_W}sectPrChange") for s in c.iter(f"{_W}sectPr")}
+            named: dict[str, ElementTree.Element | None] = dict.fromkeys(_HEADER_KINDS)
+            found = []
+            for sect in root.iter(f"{_W}sectPr"):
+                if sect in former:  # a tracked change's old settings
+                    continue
+                for ref in sect.findall(f"{_W}headerReference"):  # the others carry over
+                    part = rels[ref.get(f"{_R}id") or ""]
+                    named[_attr(ref, "type") or "default"] = ElementTree.fromstring(
+                        _unpacked(z, part, MAX_PART)
+                    )
+                shown = {"default": True, "first": _switch(sect, "titlePg"), "even": even}
+                found.append({kind: named[kind] for kind in _HEADER_KINDS if shown[kind]})
+    except _UNREADABLE as e:
+        raise ValueError(f"Not a readable header in {Path(path).name} ({e})") from e
+    return found
+
+
 def _margin_part(
     z: zipfile.ZipFile, body: ElementTree.Element | None, side: str, rels: dict[str, str]
 ) -> tuple[ElementTree.Element, dict[str, str]] | None:
