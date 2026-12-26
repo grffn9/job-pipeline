@@ -63,6 +63,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
   `/api/jobs/unmark` / `update --unmark` removes fields from `edited` so future scans can update them again;
+  the link a job had before its first correction stays in `original_url`, which `JobDB.find` also
+  matches, so a scan knows the job even once its title and link are both corrected;
   `JobDB.remove` / `remove_jobs` marks jobs
   `removed` instead of deleting them, so `JobDB.add` leaves them out when a scan finds them again
   (`JobDB.restore_jobs`, the ui's Undo and Removed jobs list via `/api/jobs/restore` and
