@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import sys
 from datetime import timedelta
 from http.client import HTTPConnection
 from pathlib import Path
@@ -9,8 +10,9 @@ from pathlib import Path
 import pytest
 
 from job_pipeline import agent, agent_fill, forms
+from job_pipeline.agent_spend import AgentSpend
 from job_pipeline.applicant import Applicant
-from job_pipeline.llm import LLMError
+from job_pipeline.llm import OWN_KEY_VAR, LLMError
 
 ADA = Applicant(
     first_name="Ada",
@@ -581,6 +583,87 @@ def test_a_read_that_stopped_on_a_blocker_says_so_whatever_its_exit_code(
 ):
     _, _, blocker = _read_ending(monkeypatch, tmp_path, 1, out="STOPPED: sign-in required")
     assert blocker == "a sign-in or account step"
+
+
+def _claude_that_says(monkeypatch, reply, cost, returncode=0):
+    """The browser agent as a real process that answers as Claude Code does in the format its
+    argv asks for: its reply alone as text, or its JSON result, which also says what it cost."""
+    real = agent_fill.agent_fill_argv
+    code = (
+        "import json, sys; reply, cost, exit_code, kind = json.loads(sys.argv[1]);"
+        "said = {'type': 'result', 'result': reply, 'total_cost_usd': cost};"
+        "sys.stdin.read(); print(json.dumps(said) if kind == 'json' else reply);"
+        "sys.exit(exit_code)"
+    )
+
+    def argv(*a, **kw):
+        flags = real(*a, **kw)
+        kind = flags[flags.index("--output-format") + 1]
+        given = json.dumps([reply, cost, returncode, kind])
+        return [sys.executable, "-c", code, given, "--output-format", kind]
+
+    monkeypatch.setattr(agent_fill, "agent_fill_argv", argv)
+
+
+def _own_key_spend(tmp_path):
+    env = {OWN_KEY_VAR: "1", "ANTHROPIC_API_KEY": "sk-ant-test-key"}
+    spend = AgentSpend.for_run(tmp_path / "ledger" / "ai-usage.jsonl", env)
+    assert spend is not None
+    return spend
+
+
+READ_REPLY = 'Read it.\n```json\n[{"label": "Email", "required": true}]\n```\nApply freely.'
+
+
+@pytest.mark.parametrize(
+    ("reply", "code", "fields", "blocker", "fails"),
+    [
+        (READ_REPLY, 0, ["Email"], None, None),
+        ("Looked.\nSTOPPED: encountered a CAPTCHA", 0, [], "a CAPTCHA", None),
+        ("Looked.\nInvalid API key", 1, [], None, "exited with code 1: Invalid API key"),
+    ],
+)
+def test_a_form_reads_cost_is_kept_however_it_ends(
+    on_path, monkeypatch, tmp_path, reply, code, fields, blocker, fails
+):
+    _claude_that_says(monkeypatch, reply, 0.35, code)
+    spend = _own_key_spend(tmp_path)
+    args = ("https://example.com/apply", agent.AgentSpec("claude"), tmp_path / "logs")
+    if fails:
+        with pytest.raises(agent_fill.ReadFailed) as e:
+            agent_fill.read_form(*args, spend=spend)
+        assert str(e.value) == f"the browser agent {fails}"  # the reply's last line, not JSON's
+    else:
+        found, text, stopped = agent_fill.read_form(*args, spend=spend)
+        assert [f.label for f in found] == fields
+        assert text.strip() == reply  # what the AI rule is looked for in
+        assert (stopped or "").startswith(blocker or "") and bool(stopped) == bool(blocker)
+    [entry] = spend.ledger.entries()
+    assert (entry["account"], entry["usd"]) == ("claude-api", 0.35)
+    assert set(entry) == {"t", "kind", "account", "backend", "usd"}  # never the page or prompt
+
+
+def test_a_form_read_that_timed_out_keeps_the_cost_it_reported(on_path, monkeypatch, tmp_path):
+    ran = [agent.RunResult(None, True, "", "", cost) for cost in (0.2, None)]
+    monkeypatch.setattr(agent, "run_headless", lambda *a, **kw: ran.pop(0))
+    spend = _own_key_spend(tmp_path)
+    for _ in range(2):
+        _, _, blocker = agent_fill.read_form(
+            "https://example.com/apply", agent.AgentSpec("claude"), tmp_path, spend=spend
+        )
+        assert blocker.startswith("timed out")
+    assert [e["usd"] for e in spend.ledger.entries()] == [0.2]
+
+
+def test_a_forms_fill_keeps_its_cost_too(on_path, documents, monkeypatch, tmp_path):
+    _claude_that_says(monkeypatch, "Filled the name.\nRESUME STATUS: attached", 0.6)
+    spend = _own_key_spend(tmp_path)
+    res = agent_fill.run_agent_fill(
+        "https://example.com/apply", ADA, RESUME, None, "", agent.AgentSpec("claude"),
+        tmp_path / "logs", spend=spend,
+    )  # fmt: skip
+    assert res.success and res.output.splitlines()[0] == "Filled the name."
+    assert spend.ledger.spent("claude-api", 3600) == 0.6
 
 
 def test_run_agent_fill_executes_and_reports_success(on_path, documents, monkeypatch, tmp_path):

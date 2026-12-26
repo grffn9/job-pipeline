@@ -711,6 +711,20 @@ def test_a_build_flags_a_form_read_whose_agent_failed(env, monkeypatch):
     assert said in (env.folder() / "notes.md").read_text(encoding="utf-8")
 
 
+def test_a_builds_form_read_keeps_its_cost_where_the_runner_keeps_its_own(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    given = []
+    monkeypatch.setattr(
+        agent_fill, "read_form", lambda *a, **kw: given.append(kw["spend"]) or ([], "", None)
+    )
+    env.posting = Posting(POSTING, None, "page")
+    runner = FakeRunner()
+    runner.spend = object()
+    env.build(runner, agent_fill=True)
+    assert given == [runner.spend]
+
+
 FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
 
 

@@ -2033,6 +2033,7 @@ class _Job:
                         log_dir=read_log,
                         browser_channel=self.opts.browser_channel,
                         user_data_dir=self.opts.browser_profile,
+                        spend=getattr(self.runner, "spend", None),
                     )
                 except agent_fill.ReadFailed as e:
                     self.flags.append(f"application form read failed: {e}")

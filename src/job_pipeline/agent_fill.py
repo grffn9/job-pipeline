@@ -31,6 +31,7 @@ from typing import Any
 
 from . import agent, browser_proxy, forms, redact
 from .agent import AgentSpec
+from .agent_spend import AgentSpend
 from .applicant import Applicant
 from .claude_login import ANSI
 from .llm import LLMError
@@ -216,7 +217,8 @@ def _mcp_tools(names: tuple[str, ...]) -> list[str]:
 
 def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path, read_only: bool = False) -> list[str]:
     """argv for Claude Code configured with Playwright MCP and strictly locked down; read_only
-    allows just READ_BROWSER_TOOLS and denies the rest of SAFE_BROWSER_TOOLS by name."""
+    allows just READ_BROWSER_TOOLS and denies the rest of SAFE_BROWSER_TOOLS by name. Its reply
+    comes as JSON, with what the run cost (agent.read_result)."""
     if spec.name != "claude":
         raise LLMError(f"--agent-fill runs Claude Code with Playwright MCP, not '{spec.name}'")
 
@@ -232,7 +234,7 @@ def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path, read_only: bool = Fa
         exe,
         "-p",
         "--output-format",
-        "text",
+        "json",
         "--no-session-persistence",
         "--restricted",
         "--strict-mcp-config",
@@ -541,11 +543,13 @@ def read_form(
     timeout: float | None = 120,
     visible: bool = True,
     resumed: str | None = None,
+    spend: AgentSpend | None = None,
 ) -> tuple[list[forms.Field], str, str | None]:
     """Run the browser agent to read the application form at url; visible False runs its
     browser headless (a server's read, with no screen to show it on), and resumed is the
-    blocker the person cleared since the last run. ReadFailed when the agent ends with an error,
-    unless it says it stopped on a blocker."""
+    blocker the person cleared since the last run. What the run says it cost is kept in spend (a
+    run on the account's own key), however it ended. ReadFailed when the agent ends with an
+    error, unless it says it stopped on a blocker."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     argv = agent_fill_argv(spec, cfg_file, read_only=True)
@@ -563,6 +567,8 @@ def read_form(
             timeout=timeout,
             env=_agent_env(),
         )
+    if spend is not None:
+        spend.record(res.cost)
     if res.timed_out:
         return [], "", "timed out while reading the application form"
 
@@ -599,11 +605,13 @@ def run_agent_fill(
     resumed: str | None = None,
     endpoint: str | None = None,
     idle: Callable[[], None] | None = None,
+    spend: AgentSpend | None = None,
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
     the blocker the person cleared since the last run), in a new tab of the browser open at
     endpoint (fill.Shared, whose listen is idle) when given, else in a browser of its own,
-    which closes with the filled form as the run ends."""
+    which closes with the filled form as the run ends. What the run says it cost is kept in
+    spend, as read_form keeps it."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     argv = agent_fill_argv(spec, cfg_file)
@@ -632,6 +640,8 @@ def run_agent_fill(
             env=_agent_env(),
             **({"idle": idle} if idle else {}),
         )
+    if spend is not None:
+        spend.record(res.cost)
     if res.timed_out:
         return AgentFillResult(stopped="timed out", output=res.out, success=False)
 

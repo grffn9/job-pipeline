@@ -1,4 +1,4 @@
-"""What an apply or revise run's packet agent spends on an account's own key, under its cap.
+"""What an apply or revise run's agents spend on an account's own key, under its cap.
 
 The router keeps a run on an account's own key under the monthly cap it set (Router.load
 own_cap and own_caps) for every call it routes, but the packet agent is Claude Code, signed in
@@ -10,8 +10,9 @@ whether Google bills it. AgentSpend writes what each agent run cost (agent.read_
 run's AI ledger under the model list's account the cap applies to (claude-api, openrouter,
 openai-api or gemini-api), so the router's budgets count it too, and says when that account is
 over its cap, so a run starts no job then (Router.blocked's check, with when the window frees). It
-records amounts, never a prompt or a reply. A run on a Claude or Copilot plan has no per-call
-price, and none.
+records amounts, never a prompt or a reply. The browser agent's runs (agent_fill), a form read
+included, count the same way, though a read starts over the cap too. A run on a Claude or
+Copilot plan has no per-call price, and none.
 """
 
 from __future__ import annotations

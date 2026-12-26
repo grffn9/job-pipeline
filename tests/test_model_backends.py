@@ -1044,6 +1044,41 @@ def test_the_real_bridge_says_what_a_failed_claude_web_search_used(
         server.server_close()
 
 
+def test_the_real_bridge_says_what_a_claude_web_search_that_timed_out_used(model_backends_on):
+    """The turns share one deadline, also over a turn that streams on and on: past it the bridge
+    itself answers, with what the turns used, before web_run would kill it."""
+    begun = _claude_turn("", TURN, broken=True).split(b"event: error")[0]
+    turns, done = [_claude_turn("pause_turn", TURN), begun], threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(turns.pop(0))
+            if not turns:  # the second turn never ends
+                done.wait(60)
+
+    server = _serve(Handler)
+    try:
+        with pytest.raises(model_backends.ModelBackendsError, match="m timed out") as late:
+            model_backends.web_run(
+                "anthropic", key=ANTHROPIC_KEY, model="m", prompt="p", max_tokens=100, searches=3,
+                web_tool="web_search_20260209", timeout=3,
+                base_url=f"http://127.0.0.1:{server.server_address[1]}",
+            )  # fmt: skip
+        assert late.value.kind == "timeout"
+        assert late.value.used == USED | {"inputTokens": 200}
+    finally:
+        done.set()
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.parametrize(
     "reply, used",
     [

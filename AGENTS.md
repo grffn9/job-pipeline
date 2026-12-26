@@ -194,7 +194,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   when it set one: `Credential.caps` (per provider), else `Credential.cap` (an older ai-cap.json's,
   for all of them), `llm.OWN_CAPS_VAR` and `OWN_CAP_VAR`, `Router.load(own_caps=, own_cap=)`, which its apply and
   revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
-  result's `total_cost_usd`, checked before each job and by `ui.Runs`' `over_cap`); its apply
+  result's `total_cost_usd`, the browser agent's runs too, checked before each job and by `ui.Runs`' `over_cap`); its apply
   agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
