@@ -627,6 +627,11 @@ def _pick(chunk: list[Job], answer) -> Job | None:
     return chunk[n] if n is not None and 0 <= n < len(chunk) else None
 
 
+# The classifier's counterpart of match.MEMBER_OF_STAFF_RE.
+_MEMBER_OF_STAFF = (
+    "'Member of Technical Staff' (MTS) is a title used at every level, not a staff-level one: "
+    "judge it by its other words and the description, and as unlabelled when they don't say"
+)
 _AI_SCREEN = (
     "You screen job postings for an early-career candidate (new grad, 0-3 years).\n"
     f"Target roles: {TARGET_ROLES}\n\n"
@@ -636,7 +641,8 @@ _AI_SCREEN = (
     "applied, not sales/account roles, not generic SWE with no AI/ML focus, not data "
     "analyst, not hardware unless ML-focused.\n"
     "- level: 'entry' (new grad / 0-2 yrs / I / Associate), 'mid' (II / 2-4 yrs, or "
-    "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'.\n"
+    "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'. "
+    f"{_MEMBER_OF_STAFF}.\n"
     f"- category: one of {list(CATEGORIES)}.\n\n"
     'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
     '"category": "FDE"}]\n\n'
@@ -671,7 +677,8 @@ def _target_screen(target: match.Target) -> str:
         "close to one (the same work under another name), not one that only shares a word.\n"
         "- level: 'intern' (internship / co-op), 'entry' (new grad / 0-2 yrs / I / "
         "Associate), 'mid' (II / 2-5 yrs, or unlabelled), 'senior' (5+ yrs, senior/staff/"
-        "principal), 'lead' (lead, people manager, director or above).\n"
+        "principal), 'lead' (lead, people manager, director or above). "
+        f"{_MEMBER_OF_STAFF}.\n"
         + category
         + 'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
         f'"category": "{first}"}}]\n\n'
@@ -957,7 +964,8 @@ _AI_SEARCH = (
     "applied AI, ML engineer, LLM, generative AI, AI automation. "
 )
 _AI_LEVELS = (
-    "Include entry and mid level; skip internships and senior/staff/principal/lead/manager roles."
+    "Include entry and mid level; skip internships and senior/staff/principal/lead/manager roles. "
+    f"{_MEMBER_OF_STAFF}."
 )
 
 
@@ -977,7 +985,7 @@ def scan_site(
                 f"Look for roles matching: {_roles(target)}, and roles very close to them.\n"
                 "Search the site for those job titles. "
             )
-        levels = f"Only include postings that suit {_level_wanted(target)}."
+        levels = f"Only include postings that suit {_level_wanted(target)}. {_MEMBER_OF_STAFF}."
     prompt = (
         f"Find open job postings at {company} on its official careers site: {careers_url}\n"
         f"{hint}\n"

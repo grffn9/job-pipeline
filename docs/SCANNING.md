@@ -9,6 +9,8 @@ How `scan` decides, per company:
    hybrid, onsite), countries and pay come from the board's own fields when it has them.
 2. **Prefilter** titles with broad regexes (AI/ML/FDE terms; drops senior, staff, lead,
    manager, intern and co-op titles). At AI-native companies every engineering title passes.
+   "Member of Technical Staff" is a title used at every level, so its "Staff" doesn't count as
+   one: "Senior Member of Technical Staff" is still dropped.
 3. **Filter by location** (only with a [prefs file](PREFERENCES.md#preferences-prefsyaml)): a posting is
    dropped only on positive evidence that none of its places suit you, for example every place
    is outside `filters.countries`. An unknown place always keeps it. A Workday "3 Locations" is
