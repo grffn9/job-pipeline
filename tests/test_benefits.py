@@ -51,3 +51,50 @@ def test_score_counts_the_kinds_listed_from_0_to_3():
 
 def test_score_accepts_a_missing_description():
     assert benefits.score(None) == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This role does not include health insurance, a 401(k) or paid time off.",
+        "Does not include health insurance, paid time off, and retirement benefits.",
+        "We do not currently offer health insurance.",
+        "No health insurance.",
+        "No pension, PTO or dental insurance.",
+        "No visa sponsorship or health insurance.",
+        "Contractors aren’t eligible for paid holidays.",
+        "It does not include bonuses, medical coverage or equity.",
+        "Health insurance and PTO are not included.",
+        "Health insurance is not provided.",
+        "Hourly pay, without a 401(k).",
+    ],
+)
+def test_found_ignores_benefits_the_posting_says_it_lacks(text):
+    assert benefits.found(text) == []
+
+
+@pytest.mark.parametrize(
+    "text, kinds",
+    [
+        ("No cap on bonuses, health insurance included.", ["health"]),
+        ("No cap on bonuses, health insurance or a cash allowance.", ["health"]),
+        ("No-cost health insurance", ["health"]),
+        ("No health insurance premiums", ["health"]),
+        ("No 401(k) vesting period and no PTO blackout dates", ["retirement", "pto"]),
+        ("We don't limit paid time off.", ["pto"]),
+        ("There is no waiting period for medical coverage.", ["health"]),
+        ("Not only health insurance but a 401(k).", ["retirement", "health"]),
+        ("We offer not just PTO but a pension.", ["retirement", "pto"]),
+        ("No pension, but health insurance and PTO.", ["health", "pto"]),
+        ("No travel, health insurance and PTO.", ["health", "pto"]),
+        ("We do not offer visa sponsorship, and health insurance is included.", ["health"]),
+        ("We do not offer equity but do offer a 401(k).", ["retirement"]),
+        ("We do not offer relocation. Health insurance and a 401(k).", ["retirement", "health"]),
+        ("Sponsorship: No\nHealth insurance", ["health"]),
+        ("We offer PTO, and health insurance is not included.", ["pto"]),
+        ("Health insurance is not offered until day 30.", ["health"]),
+        ("No degree required, paid time off", ["pto"]),
+    ],
+)
+def test_a_negation_of_something_else_leaves_the_benefits_counted(text, kinds):
+    assert benefits.found(text) == kinds

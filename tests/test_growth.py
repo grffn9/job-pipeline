@@ -64,3 +64,37 @@ def test_score_counts_the_signals_listed_from_0_to_4():
 
 def test_score_accepts_a_missing_description():
     assert growth.score(None) == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "There is no mentorship program.",
+        "There is no formal mentorship program or learning stipend.",
+        "We do not have a career ladder.",
+        "This is not a rotational program.",
+        "We don't offer tuition reimbursement, a mentorship program or a conference budget.",
+        "You won't receive mentorship from senior staff.",
+        "A mentorship program is not available.",
+    ],
+)
+def test_found_ignores_signals_the_posting_says_it_lacks(text):
+    assert growth.found(text) == []
+
+
+@pytest.mark.parametrize(
+    "text, kinds",
+    [
+        ("No experience needed: join our mentorship program.", ["mentorship"]),
+        ("No limit on your learning budget.", ["learning"]),
+        ("Not only a mentorship program but a learning stipend.", ["mentorship", "learning"]),
+        (
+            "No bureaucracy, a clear career path and a learning stipend.",
+            ["learning", "advancement"],
+        ),
+        ("We don't have a dress code, but we have a mentorship program.", ["mentorship"]),
+        ("There is no mentorship program yet, but a learning stipend.", ["learning"]),
+    ],
+)
+def test_a_negation_of_something_else_leaves_the_signal_counted(text, kinds):
+    assert growth.found(text) == kinds

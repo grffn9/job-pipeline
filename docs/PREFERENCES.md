@@ -60,7 +60,8 @@ none is one you want; a job whose workplace isn't known is kept.
   logistics questions don't count.
 - `benefits`: postings that list more kinds of benefit first: a retirement plan (401(k),
   403(b), pension), health coverage (medical, dental, vision) and paid time off (PTO, paid
-  holidays, parental leave), one point each. A posting that lists none usually just doesn't
+  holidays, parental leave), one point each. A benefit it says it doesn't offer ("does not
+  include health insurance") doesn't count. A posting that lists none usually just doesn't
   say, so it ranks in the middle, with the postings that list two kinds, not last.
 - `culture`: postings that show a better team and culture first. Postings rarely say anything
   concrete about it, so the AI reads each description while it enriches a scan (or reads a
@@ -79,7 +80,8 @@ none is one you want; a job whose workplace isn't known is kept.
   program, a dedicated mentor), a learning budget (learning or conference stipend, tuition
   reimbursement), an early-career program (new grad, rotational, residency, apprenticeship) and
   a career ladder (career path, promotion cycles), one point each. Mentoring others,
-  "growth-stage company" or a growth team don't count. A posting that lists none ranks in the
+  "growth-stage company", a growth team or something it says it lacks ("no mentorship program")
+  don't count. A posting that lists none ranks in the
   middle (between 2 and 3 points), not last.
 - `fit`: jobs your experience is likeliest to get you an interview for first, as the AI rated
   them 1-5 ([Scanning](SCANNING.md), Enrich). A job not rated (no AI, no survey experiences or
@@ -91,11 +93,13 @@ none is one you want; a job whose workplace isn't known is kept.
 - `balance`: postings that lean toward work-life balance first: a point for each of flexible
   hours or schedules, no on-call, a four-day (or 32-hour) week and stated core hours, less a
   point for each of an on-call rotation, required travel (including "up to N%" or "willing to
-  travel") and "fast-paced", "long hours" or "nights and weekends" wording. A posting that says
+  travel") and "fast-paced", "long hours" or "nights and weekends" wording. What it denies ("no long hours", "does not offer flexible
+  hours") is no point either way. A posting that says
   nothing either way (or as much each way) scores 0 and ranks between those leaning for and
   against, not last. Remote and hybrid work don't count here: `location` already ranks them.
 - `stability`: stable jobs first and temporary ones last. A contract, temporary, fixed-term or
-  seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
+  seasonal role (in its title or posting) is temporary; a contract the employer won, contract workers the role
+  manages, or a product about contracts is not. A permanent or tenure-track role, a
   civil service post, or an employer whose name marks it as public (a university or college, a
   city, state or government department, a national laboratory) is stable; a temporary role at
   one is still temporary. When a posting says neither, an employer whose kind in

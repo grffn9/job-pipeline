@@ -125,3 +125,37 @@ def test_negated_travel_and_weekend_wording_does_not_count_against(text):
 )
 def test_a_negation_of_something_else_leaves_the_signal_counted(text, signals):
     assert balance.found(text) == ([], signals)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "On-call support is not required.",
+        "On-call shifts are not required.",
+        "On-call support isn't required.",
+        "No long hours.",
+        "This job does not require long hours.",
+        "No extended working hours or weekend work.",
+        "This role does not offer flexible hours.",
+        "No flexible schedules.",
+        "We don't have a four-day week or flextime.",
+    ],
+)
+def test_a_denied_signal_counts_neither_way(text):
+    assert balance.found(text) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "text, good, bad",
+    [
+        ("No travel, flexible hours.", ["flexible"], []),
+        ("No set schedule: flexible hours.", ["flexible"], []),
+        ("Not only flexible hours but a four-day week.", ["flexible", "four_day_week"], []),
+        ("No on-call, flexible hours.", ["flexible", "no_on_call"], []),
+        ("No long hours, but on-call support.", [], ["on_call"]),
+        ("Not only long hours but travel required.", [], ["travel", "pace"]),
+        ("On-call support is required. Travel is not required.", [], ["on_call"]),
+    ],
+)
+def test_a_negation_of_something_else_leaves_both_leans_counted(text, good, bad):
+    assert balance.found(text) == (good, bad)
