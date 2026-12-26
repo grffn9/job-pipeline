@@ -496,3 +496,31 @@ def test_accounts_from_before_emails_were_verified_keep_working(tmp_path, clock)
     assert store.sign_in("pat@example.com", PASSWORD)
     assert store.verified("pat@example.com") is False
     UserStore(path, owner=OWNER, now=clock)  # opening it again changes nothing
+
+
+HALF = "\ud83d"  # half an emoji: a lone surrogate, as a JSON escape can hold
+
+
+def test_half_an_emoji_is_refused_in_an_email_a_name_and_a_password(store):
+    code = store.invite("pat@example.com")
+    for email, name, password, said in (
+        (f"pat{HALF}@example.com", "Pat", PASSWORD, "Enter your email"),
+        ("pat@example.com", f"Pat{HALF}", PASSWORD, "Your name"),
+        ("pat@example.com", "Pat", PASSWORD + HALF, "That password"),
+    ):
+        with pytest.raises(SignInError, match=said):
+            store.sign_up(email, name, password, code)
+    whole = PASSWORD + "\N{ROCKET}"
+    store.sign_up("pat@example.com", "Pat \N{ROCKET}", whole, code)  # a whole one is fine
+    with pytest.raises(SignInError, match="That password"):
+        store.change_password("pat@example.com", whole, PASSWORD + HALF)
+    for email, password in ((f"pat{HALF}@example.com", whole), ("pat@example.com", HALF * 12)):
+        with pytest.raises(SignInError, match=users.BAD_SIGN_IN):
+            store.sign_in(email, password)
+    assert store.sign_in("pat@example.com", whole)
+
+
+def test_half_an_emoji_in_a_code_makes_it_a_wrong_code(store):
+    store.invite("pat@example.com")
+    with pytest.raises(SignInError, match=users.BAD_INVITE):
+        store.sign_up("pat@example.com", "Pat", PASSWORD, f"code{HALF}")

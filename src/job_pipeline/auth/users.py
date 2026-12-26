@@ -62,6 +62,7 @@ MIN_PASSWORD, MAX_PASSWORD = 10, 200
 MAX_NAME = 100
 MAX_EMAIL = 254
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+_HALF = re.compile(r"[\ud800-\udfff]")  # half an emoji, which can't be saved or hashed
 # scrypt's cost: 16 MB and about 50 ms a hash, OWASP's minimum for it.
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 INVITE, RESET, VERIFY = "invite", "reset", "verify"
@@ -251,7 +252,8 @@ def _b64(data: bytes) -> str:
 
 
 def _digest(secret: str) -> str:
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    # surrogatepass: half an emoji in a code sent to us makes a wrong code, not an error
+    return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _when(t: float | None) -> str:
@@ -262,7 +264,7 @@ def normal_email(email) -> str:
     """The email as accounts are keyed by it: trimmed and in lower case. SignInError for one
     that isn't an email."""
     value = email.strip().lower() if isinstance(email, str) else ""
-    if not value or len(value) > MAX_EMAIL or not EMAIL_RE.fullmatch(value):
+    if not value or len(value) > MAX_EMAIL or not EMAIL_RE.fullmatch(value) or _HALF.search(value):
         raise SignInError("Enter your email address, like you@example.com.")
     return value
 
@@ -273,6 +275,8 @@ def _name(name) -> str:
         raise SignInError("Enter your name.")
     if len(value) > MAX_NAME:
         raise SignInError(f"Your name can be at most {MAX_NAME} characters.")
+    if _HALF.search(value):
+        raise SignInError("Your name has a character that can't be saved: type it again.")
     return value
 
 
@@ -281,6 +285,8 @@ def _password(password) -> str:
         raise SignInError(f"Choose a password of at least {MIN_PASSWORD} characters.")
     if len(password) > MAX_PASSWORD:
         raise SignInError(f"A password can be at most {MAX_PASSWORD} characters.")
+    if _HALF.search(password):
+        raise SignInError("That password has a character that can't be used: choose another.")
     return password
 
 
