@@ -2948,7 +2948,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in PACKET_AI_POSTS:
             status, body = handler(
                 folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
-                exporters=exporters, working=working,
+                exporters=exporters, working=working, read_posting=ws.read_posting,
             )  # fmt: skip
         elif path == "/api/review/approve":
             who = accounts.identity(self._user() or {}) if self._user() else ""

@@ -402,6 +402,25 @@ def test_preview_clears_approval_when_answers_change_during_render(tmp_path):
     assert data["approval"]["approved"] is False
 
 
+def test_the_previews_digest_is_of_the_bytes_it_showed(tmp_path):
+    packet = _build_packet(tmp_path)
+    resume = next(p for p in sorted(packet.glob("*.docx")))
+    first = resume.read_bytes()
+
+    def rebuild(src: Path, out: Path) -> Path:
+        resume.write_bytes(b"replaced while its preview was being made")
+        return write_pdf(out / "rendered.pdf", 1)
+
+    cache = previews.Previews(tmp_path / "previews", {"Fake": rebuild})
+    data = cache.preview(packet, include_pdf=True)
+    assert data["documents"][0]["text"]  # the version read before the change
+    with pytest.raises(previews.PacketChanged):
+        cache.approve(packet, shown=data["digest"])
+    assert cache.is_approved(packet) is False
+    resume.write_bytes(first)
+    assert cache.approve(packet, shown=data["digest"])["approved"] is True
+
+
 def test_preview_text_preserves_tabs_and_line_breaks_without_layout(tmp_path):
     packet = tmp_path / "packet"
     packet.mkdir()

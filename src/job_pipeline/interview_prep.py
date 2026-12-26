@@ -106,18 +106,6 @@ def _packet_folder(job: dict, applications: Path) -> Path | None:
     return None
 
 
-def _saved_posting(packet: Path) -> str:
-    """The posting in the packet's job_description.md, "" when there is none. In the stub a build
-    leaves for a posting it couldn't read, only what was pasted below its line."""
-    path = packet / apply.DESCRIPTION
-    if path not in apply.own_files(packet):
-        return ""
-    text = _read_text(path)
-    if apply.STUB_MARKER in text:
-        text = text.split(apply.STUB_MARKER, 1)[1].partition("\n")[2]
-    return text.strip()
-
-
 def _read_again(job: dict, read_posting: ReadPosting | None) -> str:
     try:
         return read_posting(job) if read_posting else ""
@@ -348,7 +336,7 @@ class InterviewPrep:
             ):
                 raise InterviewError(f"No {kind} interview {iid} for job {job_id}")
         packet = _packet_folder(job, self.paths.applications)
-        posting_text = posting_text or (_saved_posting(packet) if packet else "")
+        posting_text = posting_text or (apply.saved_posting(packet) if packet else "")
         prompt = build_prompt(
             job,
             stage=stage,

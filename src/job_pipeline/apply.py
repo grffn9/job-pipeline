@@ -1207,6 +1207,21 @@ def packet_for(row: dict) -> str:
     return packet_name(row["id"], row.get("company") or "", row.get("title") or "")
 
 
+def saved_posting(packet: Path) -> str:
+    """The posting in the packet's job_description.md, "" when there is none. In the stub a build
+    leaves for a posting it couldn't read, only what was pasted below its line."""
+    path = packet / DESCRIPTION
+    if path not in own_files(packet):
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    if STUB_MARKER in text:
+        text = text.split(STUB_MARKER, 1)[1].partition("\n")[2]
+    return text.strip()
+
+
 def _write_posting(path: Path, row: dict, body: str, fetched_on: date | None) -> None:
     """job_description.md: the header, the fetched marker when job-pipeline read the body itself
     (a later run may refresh that copy; one without the marker is yours and is kept), the body."""

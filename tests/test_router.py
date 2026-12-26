@@ -1163,6 +1163,17 @@ def test_a_run_on_its_own_copilot_plan_routes_to_the_copilot_cli(monkeypatch):
     assert [b.id for b in r.backends] == ["copilot-cli"]
 
 
+def test_a_run_on_its_own_claude_plan_names_the_plans_folder(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv(llm.OWN_LOGINS_VAR, "claude")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/profiles/pat/claude-login")
+    (b,) = Router.load().backends
+    assert b.id == "claude-cli" and b.login == {"CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")  # claude would use the server's own sign-in
+    assert Router.load().backends == []
+
+
 def test_the_cli_adapter_runs_the_cli_with_the_backends_login(monkeypatch):
     seen = {}
 

@@ -15,7 +15,8 @@ blank.
 Each file keeps every other key and its comments. A value already in a file that the survey
 would change is replaced only when the survey wrote it (each key it wrote is recorded beside the
 answers, for as long as the file still holds that value) or with force: otherwise that file is
-held, unchanged, and the change is listed as a conflict.
+held, unchanged, and the change is listed as a conflict. An answer the person clears takes the
+value the survey wrote for it back out of the applicant profile, so each form asks them again.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ class Change:
     path: Path  # the file it is in
     key: str  # its key there, dotted when nested: "links.github"
     old: object  # None: not set
-    new: object
+    new: object  # None: taken out
     conflict: bool = False  # replaces a value the person wrote themselves
 
 
@@ -231,13 +232,27 @@ def _set(data: dict, dotted: str, value: object) -> None:
     data[last] = value
 
 
-def _top_level(raw: dict, changes: list[Change]) -> dict:
+def _drop(data: dict, dotted: str) -> None:
+    """Take a key out of data, and the mapping it was in once that is empty."""
+    first, _, rest = dotted.partition(".")
+    if rest:
+        _drop(data[first], rest)
+    if not rest or not data[first]:
+        del data[first]
+
+
+def _top_level(raw: dict, changes: list[Change]) -> tuple[dict, set[str]]:
     """The top-level keys of raw that changes touch, each as it is with the changes made in it
-    ("filters" keeps its other filters), ready for write_keys."""
+    ("filters" keeps its other filters), and those the changes leave nothing of: write_keys'
+    values and remove."""
     merged = copy.deepcopy(raw)
     for c in changes:
-        _set(merged, c.key, c.new)
-    return {c.key.split(".")[0]: merged[c.key.split(".")[0]] for c in changes}
+        if c.new is None:
+            _drop(merged, c.key)
+        else:
+            _set(merged, c.key, c.new)
+    tops = dict.fromkeys(c.key.split(".")[0] for c in changes)
+    return {k: merged[k] for k in tops if k in merged}, {k for k in tops if k not in merged}
 
 
 def _read_applicant(path: Path) -> dict:
@@ -245,6 +260,19 @@ def _read_applicant(path: Path) -> dict:
         return read_mapping(path)
     except ValueError as e:  # not YAML, or not a mapping
         raise applicant.ApplicantError(str(e)) from None
+
+
+def _withdrawn(path: Path, raw: dict, values: dict, mine: dict) -> list[Change]:
+    """The values the survey wrote (mine) that raw still holds as written and the answers no
+    longer state (values), each to take out. The keys every profile needs stay."""
+    return [
+        Change(path, key, old, None)
+        for key, old in mine.items()
+        if key not in values
+        and key not in applicant.REQUIRED
+        and _stated(old)
+        and _get(raw, key) == old
+    ]
 
 
 def _applicant_now(path: Path, keys: Iterable[str]) -> dict:
@@ -255,12 +283,17 @@ def _applicant_now(path: Path, keys: Iterable[str]) -> dict:
 # --- both ---
 
 
-def _surveys_keys(ours: dict, before: dict, changes: list[Change]) -> set[str]:
-    """The keys whose values are the survey's own once changes are written: those it wrote
-    earlier that the file (before) still held as written, those it fills in now and the person's
-    it replaces with force. One it only adds to (a rank keeping their order) stays theirs."""
-    kept = {key for key, value in ours.items() if key in before and before[key] == value}
-    return kept | {c.key for c in changes if c.old is None or c.conflict}
+def _still_ours(ours: dict, now: dict) -> dict:
+    """What the survey wrote earlier that the file (now) still holds as written."""
+    return {key: value for key, value in ours.items() if key in now and now[key] == value}
+
+
+def _surveys_keys(kept: dict, changes: list[Change]) -> set[str]:
+    """The keys whose values are the survey's own once changes are written: those still as it
+    wrote them (kept) and not taken out now, those it fills in now and the person's it replaces
+    with force. One it only adds to (a rank keeping their order) stays theirs."""
+    gone = {c.key for c in changes if c.new is None}
+    return (set(kept) - gone) | {c.key for c in changes if c.old is None or c.conflict}
 
 
 def sync(
@@ -281,51 +314,57 @@ def sync(
     ours = store.synced().get("wrote", {})
     result = Result(unused=unused_priorities(answers))
 
-    # (file, its changes, the top-level keys to write, the check they must pass, which file)
-    plans: list[tuple[Path, list[Change], dict, Callable[[dict], object], str]] = []
+    # (file, its changes, the top-level keys to write and to take out, the check the file must
+    # pass, which file)
+    plans: list[tuple[Path, list[Change], dict, set[str], Callable[[dict], object], str]] = []
     prefs_changes = _prefs_changes(prefs_path, answers, store.commute(), ours.get("prefs", {}))
-    values = _top_level(read_mapping(prefs_path), prefs_changes)
-    plans.append((prefs_path, prefs_changes, values, parse_prefs, "prefs"))
+    values, gone = _top_level(read_mapping(prefs_path), prefs_changes)
+    plans.append((prefs_path, prefs_changes, values, gone, parse_prefs, "prefs"))
 
     if applicant_path is not None:
         raw = _read_applicant(applicant_path)
         mine = ours.get("applicant", {})
-        person: list[Change] = []
-        for key, new in applicant_values(answers).items():
+        stated_now = applicant_values(answers)
+        person = _withdrawn(applicant_path, raw, stated_now, mine)
+        for key, new in stated_now.items():
             old = _get(raw, key)
             if old == new or (not _stated(old) and not _stated(new)):
                 continue
             stated = _stated(old)
             person.append(Change(applicant_path, key, old if stated else None, new,
                                  stated and old != mine.get(key)))  # fmt: skip
-        tops = _top_level(raw, person)
+        tops, gone = _top_level(raw, person)
         where = applicant_path.name
         try:
             if person:
-                applicant.parse(raw | tops, where)
+                left = {key: value for key, value in raw.items() if key not in gone}
+                applicant.parse(left | tops, where)
         except applicant.ApplicantError as e:
             result.notes.append(f"{where} not filled in: {str(e).removeprefix(where + ': ')}")
         else:
-            plans.append((applicant_path, person, tops, lambda d: applicant.parse(d, where),
-                          "applicant"))  # fmt: skip
+            plans.append((applicant_path, person, tops, gone,
+                          lambda d: applicant.parse(d, where), "applicant"))  # fmt: skip
 
     record = dict(ours)
-    for path, file_changes, values, check, name in plans:
+    for path, file_changes, values, gone, check, name in plans:
         result.changes += file_changes
-        if not file_changes:
-            continue
-        if any(c.conflict for c in file_changes) and not force:
+        held = any(c.conflict for c in file_changes) and not force
+        if held:
             result.held.append(path)
-            continue
         if dry_run:
             continue
         mine = ours.get(name, {})
         keys = {*mine, *(c.key for c in file_changes)}
         now = _prefs_now if name == "prefs" else partial(_applicant_now, keys=keys)
-        own = _surveys_keys(mine, now(path), file_changes)
-        write_keys(path, values, check, at_end=name == "applicant")
+        kept = _still_ours(mine, now(path))
+        if held or not file_changes:
+            if kept != mine:  # changed by hand since: theirs from now on, even if changed back
+                record[name] = kept
+            continue
+        own = _surveys_keys(kept, file_changes)
+        write_keys(path, values, check, at_end=name == "applicant", remove=gone)
         result.written.append(path)
         record[name] = {key: value for key, value in now(path).items() if key in own}
-    if result.written:
+    if result.written or record != ours:
         store.save_synced({"wrote": record})
     return result
