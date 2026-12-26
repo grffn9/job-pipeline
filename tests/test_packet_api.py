@@ -846,7 +846,7 @@ def _revise_document(tmp_path: Path, make, reply: dict, piece: str = "resume"):
     packet = next(p for p in (folder / "applications").iterdir() if p.is_dir())
     path = packet / apply.piece_file(packet, piece)
     make(path)
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    assert _approve(folder, job_id)[0] == HTTPStatus.OK
     ai = FakeAI(json.dumps(reply))
     status, body = packet_api.revise_packet(
         folder,
