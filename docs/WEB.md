@@ -340,6 +340,10 @@ allows:
   it) if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token with the
   Copilot Requests permission can be pasted instead.
 
+While either sign-in is open on the Profile, its page asks the server how it is going. A request
+that fails is asked again, waiting longer each time, and after five retries in a row the page says
+why and stops; an answer that the sign-in ended stops it at once.
+
 Google (Gemini CLI and Antigravity), OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok)
 don't let other apps use their plan sign-ins, so they connect with API keys.
 

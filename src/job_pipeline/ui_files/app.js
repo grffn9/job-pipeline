@@ -31,6 +31,18 @@ const MOVE_HINT =
   "Alt+↑ or Alt+↓ moves the selected row.";
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
+const POLL_RETRIES = 5; // failed polls in a row a check or a sign-in asks again after
+
+// Whether to ask again after a poll that failed, where failed counts those that failed in a row
+// before it: the server may be restarting or out of reach. A refusal (signed out, a sign-in that
+// ended) is final. Each retry waits twice as long as the one before (retryWait).
+function pollAgain(e, failed) {
+  return failed < POLL_RETRIES && (!e.status || e.status >= 500);
+}
+
+function retryWait(ms, failed) {
+  return ms * 2 ** failed;
+}
 
 const state = {
   columns: [], // in the order shown: the server's, rearranged as you saved (orderColumns)
@@ -145,8 +157,8 @@ async function api(path, body) {
 // --- answers that come late ---
 
 // The server's answers don't always come back in the order they were asked for. Each list the
-// page shows (the jobs, the companies, the interviews, the runs) keeps when, on the page's own
-// count, its latest read was asked, the read it shows was asked, and a change to it was last
+// page shows (the jobs, the companies, the interviews, the runs) and each status it follows (the
+// scan, online discovery) keeps when, on the page's own count, its latest read was asked, the read it shows was asked, and a change to it was last
 // answered: an answer asked for before either of the last two may hold an older list than the
 // one shown.
 let clock = 0;
@@ -154,6 +166,8 @@ const jobsSeen = { asked: 0, shown: 0, changed: 0 };
 const companiesSeen = { asked: 0, shown: 0, changed: 0 };
 const interviewsSeen = { asked: 0, shown: 0, changed: 0 };
 const runsSeen = { asked: 0, shown: 0, changed: 0 };
+const scanSeen = { asked: 0, shown: 0, changed: 0 };
+const discoverSeen = { asked: 0, shown: 0, changed: 0 };
 
 function isStale(seen, began) {
   return began < seen.shown || began < seen.changed;
@@ -1173,6 +1187,7 @@ function renderRemoved() {
 // --- Check links: the saved jobs' links checked again, to remove the dead ones you pick ---
 
 let linksTimer;
+let linksAsked = 0; // only the latest read asked for is shown; a check started or a close ends it
 
 function linksOpen() {
   return $("#links-dialog").hasAttribute("open");
@@ -1185,34 +1200,54 @@ async function openLinks() {
   await refreshLinks();
 }
 
-function closeLinks() {
+function stopLinks() {
   clearTimeout(linksTimer);
+  linksAsked += 1;
+}
+
+function closeLinks() {
+  stopLinks();
   closeDialog($("#links-dialog"));
 }
 
-// The check as the server has it now; while it runs and the dialog is open, again shortly.
-async function refreshLinks() {
-  clearTimeout(linksTimer);
+// The check as the server has it now; while it runs and the dialog is open, again shortly. A read
+// that fails is asked again while the dialog waits for one (failed: how many just did, in a row).
+async function refreshLinks(failed = 0) {
+  stopLinks();
+  const asked = linksAsked;
   try {
-    state.links = await api("/api/jobs/links");
+    const links = await api("/api/jobs/links");
+    if (asked !== linksAsked) return;
+    state.links = links;
   } catch (e) {
-    showError(`Couldn't check the links: ${e.message}`);
+    if (asked !== linksAsked) return;
+    const running = Boolean(state.links) && state.links.state === "running";
+    if (!running && !failed) showError(`Couldn't check the links: ${e.message}`);
+    if (state.links && !running) return; // the finished check stays listed
+    if (pollAgain(e, failed)) {
+      linksTimer = setTimeout(() => refreshLinks(failed + 1), retryWait(POLL_ACTIVE, failed));
+      return;
+    }
+    state.links = { state: "failed", error: e.message }; // so it can be started again
+    renderLinks();
     return;
   }
+  if (failed) $("#banner").hidden = true;
   renderLinks();
   if (state.links.state === "running" && linksOpen()) linksTimer = setTimeout(refreshLinks, POLL_ACTIVE);
 }
 
 async function startLinks() {
-  clearTimeout(linksTimer);
+  stopLinks();
   try {
     state.links = await api("/api/jobs/links", {});
   } catch (e) {
     showError(`Couldn't check the links: ${e.message}`);
     return;
   }
+  stopLinks(); // a read asked for before the check started may hold the one before it
   renderLinks();
-  if (state.links.state === "running") linksTimer = setTimeout(refreshLinks, POLL_ACTIVE);
+  if (state.links.state === "running" && linksOpen()) linksTimer = setTimeout(refreshLinks, POLL_ACTIVE);
 }
 
 // Remove one job the check listed, as the table's Remove does (asking first, with Undo).
@@ -3339,6 +3374,7 @@ async function markReviewedApplied() {
 async function scanSelected() {
   try {
     state.scan = await api("/api/scan", {});
+    changeAnswered(scanSeen, clock);
     renderScanButton();
     schedulePoll();
     toast("Scanning your checked companies in the background");
@@ -3412,7 +3448,8 @@ function renderScanSummary() {
 }
 
 async function refreshScan() {
-  const next = await api("/api/scan");
+  const next = await readLatest(scanSeen, () => api("/api/scan"));
+  if (!next) return;
   const before = state.scan && state.scan.state;
   state.scan = next;
   renderScanButton();
@@ -3518,7 +3555,8 @@ function renderDiscover() {
 }
 
 async function refreshDiscover() {
-  const next = await api("/api/discover");
+  const next = await readLatest(discoverSeen, () => api("/api/discover"));
+  if (!next) return;
   const before = state.discover && state.discover.state;
   state.discover = next;
   renderDiscover();
@@ -3556,6 +3594,7 @@ async function startDiscover(event) {
   showAiSetup("discover-ai-setup", "");
   try {
     state.discover = await api("/api/discover", { queries, filter_prefs });
+    changeAnswered(discoverSeen, clock);
     closeDiscoverDialog();
     renderDiscover();
     schedulePoll();
@@ -3858,16 +3897,28 @@ async function signInToClaude() {
   }
 }
 
-function pollClaude() {
+let claudePolls = 0; // only the latest poll's answer counts: a code typed or a cancel replaces it
+
+function stopClaude() {
   clearTimeout(state.claudeTimer);
+  claudePolls += 1;
+}
+
+// failed: how many polls just failed in a row. Once it gives up, typing a code starts it again.
+function pollClaude(failed = 0) {
+  stopClaude();
   if (state.claudeLogin?.state !== "running") return;
+  const poll = claudePolls;
   state.claudeTimer = setTimeout(async () => {
     try {
-      await claudeChanged(await api("/api/ai-key/claude"));
+      const snap = await api("/api/ai-key/claude");
+      if (poll === claudePolls) await claudeChanged(snap);
     } catch (e) {
-      aiError(e.message);
+      if (poll !== claudePolls) return;
+      if (pollAgain(e, failed)) pollClaude(failed + 1);
+      else aiError(e.message);
     }
-  }, 1000);
+  }, retryWait(1000, failed));
 }
 
 async function claudeChanged(snap) {
@@ -3901,12 +3952,13 @@ async function typeIntoClaude(input) {
 }
 
 async function cancelClaude() {
-  clearTimeout(state.claudeTimer);
+  stopClaude();
   try {
     await api("/api/ai-key/claude/cancel", {});
   } catch {
     // it ends on its own after a while
   }
+  stopClaude(); // a code typed just before may have started it again
   state.claudeLogin = null;
   state.claudeTerm = null;
   renderProviders();
@@ -3947,7 +3999,8 @@ async function signInWithDevice(p) {
   }
 }
 
-function pollDevice() {
+// failed: how many polls just failed in a row.
+function pollDevice(failed = 0) {
   clearTimeout(state.deviceTimer);
   const d = state.deviceLogin;
   if (!d) return;
@@ -3962,14 +4015,20 @@ function pollDevice() {
         toast(`Connected ${d.label}`);
         return;
       }
+      if (state.deviceLogin !== d) return; // cancelled meanwhile
       d.interval = reply.interval || d.interval;
       pollDevice();
     } catch (e) {
+      if (state.deviceLogin !== d) return;
+      if (pollAgain(e, failed)) {
+        pollDevice(failed + 1);
+        return;
+      }
       state.deviceLogin = null;
       renderProviders();
       aiError(e.message);
     }
-  }, (d.interval || 5) * 1000);
+  }, retryWait((d.interval || 5) * 1000, failed));
 }
 
 function cancelDevice() {
@@ -4235,7 +4294,8 @@ function schedulePoll() {
   pollTimer = setTimeout(async () => {
     try {
       await Promise.all([refreshRuns(), refreshScan(), refreshDiscover(), loadCompanies()]);
-    } catch {
+    } catch (e) {
+      if (e.status === 401) return; // signed out: api opened the sign-in page
       // the server may be restarting; try again next time
     }
     schedulePoll();
@@ -5251,7 +5311,7 @@ function wire() {
   $("#links-start").addEventListener("click", () => startLinks());
   $("#links-close").addEventListener("click", closeLinks);
   $("#left-out-close").addEventListener("click", () => closeDialog($("#left-out-dialog")));
-  $("#links-dialog").addEventListener("close", () => clearTimeout(linksTimer));
+  $("#links-dialog").addEventListener("close", stopLinks);
   $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);
   $("#cell-reset").addEventListener("click", () => {
