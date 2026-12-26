@@ -29,13 +29,13 @@ profile job-pipeline flags=(attach_disconnected,mediate_deleted) {
   mount fstype=tmpfs -> /tmp/,
   mount options in (rw, silent, rbind) -> /tmp/newroot/,
   pivot_root oldroot=/tmp/oldroot/ /tmp/,
+  mount options in (rw, silent, rbind) /oldroot/proc/ -> /proc/,
   mount options in (rw, silent, rprivate) -> /oldroot/,
   mount options in (rw, silent, bind, rbind) /oldroot/** -> /newroot/**,
   mount options in (rw, silent, bind, rbind) /oldroot/ -> /newroot/,
   mount options in (rw, ro, silent, nosuid, nodev, noexec, noatime, nodiratime, relatime, remount, bind) -> /newroot/{,**},
   mount fstype=(tmpfs, proc, devpts, mqueue) -> /newroot/**,
   pivot_root oldroot=/newroot/ /newroot/,
-  pivot_root,
 
   # From docker-default.
   deny @{PROC}/* w,
