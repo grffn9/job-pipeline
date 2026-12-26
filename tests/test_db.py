@@ -20,6 +20,7 @@ from job_pipeline.db import (
     JobNotFound,
     NoDatabase,
     parse_date,
+    started,
 )
 from job_pipeline.models import STATUSES, Job, category_priority
 from job_pipeline.prefs import Prefs
@@ -416,6 +417,7 @@ NEW_COLUMNS = V2_ONLY | {
     "stability",
     "stability_from",
     "entered",
+    "original_url",
 }
 
 
@@ -1118,6 +1120,30 @@ def test_remove_company_deletes_its_untouched_jobs_and_keeps_the_rest(tmp_path):
         db.update(ids["Applied"], status="applied")
         assert db.remove_company("ACME AI") == (2, 2)  # (deleted, kept)
         assert sorted(r["title"] for r in db.list()) == ["Applied", "Built", "Other"]
+
+
+@pytest.mark.parametrize(
+    "typed, stored",
+    [({"network": "Sam Rivera, recruiter"}, "Sam Rivera, recruiter"),
+     ({"submitted": "12/01/2026"}, "2026-12-01")],
+    ids=["network", "submitted"],
+)  # fmt: skip
+def test_remove_company_keeps_a_job_with_only_a_contact_or_a_submitted_date(
+    tmp_path, typed, stored
+):
+    ((name, value),) = typed.items()
+    with JobDB(tmp_path / "jobs.db") as db:
+        titles = ("Typed", "Cleared", "Untouched")
+        db.add([make(t, company="Acme") for t in titles], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.update(ids["Typed"], **typed)
+        db.update(ids["Cleared"], **typed)
+        db.update(ids["Cleared"], **{name: ""})  # nothing left to keep
+        before = db.get(ids["Typed"])
+        assert (before["status"], before[name]) == ("new", stored)
+        assert not started(before)  # scans, link checks and mission ratings still cover it
+        assert db.remove_company("Acme") == (2, 1)
+        assert db.list() == [before]
 
 
 def test_remove_company_with_no_jobs_deletes_nothing(tmp_path):
@@ -1936,6 +1962,89 @@ def test_a_v12_database_gains_the_edited_column_at_its_first_write(tmp_path):
         assert db.get(row["id"])["edited"] == ["level"]
     assert version(path) == [(SCHEMA_VERSION,)]
     assert list(tmp_path.glob("jobs-*-v12.db"))
+
+
+BOARD_LINK = "https://boards.example.com/acme/1"
+
+
+def corrected_job(db, **more) -> int:
+    """A scanned job whose title and link were both corrected; its id."""
+    db.add([make("ML Engineer", company="Acme", url=BOARD_LINK)], "2026-11-14")
+    (row,) = db.list()
+    fields = {"title": "Data Scientist", "url": "https://acme.example.com/jobs/ds"} | more
+    db.update(row["id"], **fields)
+    return row["id"]
+
+
+def scan_again(db):
+    return db.add([make("ML Engineer", company="Acme", url=BOARD_LINK)], "2026-11-15")
+
+
+# The company corrected too: nothing the posting says is left on the row but its first link.
+@pytest.mark.parametrize("more", [{}, {"company": "Acme Labs"}])
+def test_a_job_whose_title_and_link_were_corrected_is_not_added_again(tmp_path, more):
+    with JobDB(tmp_path / "jobs.db") as db:
+        job_id = corrected_job(db, **more)
+        assert scan_again(db).added == 0
+        (row,) = db.list()
+        assert row["id"] == job_id
+        assert (row["title"], row["url"]) == ("Data Scientist", "https://acme.example.com/jobs/ds")
+
+
+def test_a_job_corrected_then_removed_stays_removed(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        job_id = corrected_job(db)
+        db.remove(job_id, "2026-11-15")
+        res = scan_again(db)
+        assert (res.added, res.removed) == (0, 1)
+        assert db.list() == []
+
+
+def test_later_corrections_keep_the_link_the_scan_found(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        job_id = corrected_job(db)
+        db.update(job_id, url="https://acme.example.com/jobs/ds-2")
+        db.update(job_id, url="")
+        db.unmark_edited(job_id, "title", "url")  # the values stay, so the first link must too
+        assert db.get(job_id)["original_url"] == BOARD_LINK
+        assert scan_again(db).added == 0
+
+
+def test_only_a_changed_link_records_the_original(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url=BOARD_LINK)], "2026-11-14")
+        db.update(1, title="Data Scientist", url=BOARD_LINK)
+        assert db.get(1)["original_url"] == ""
+
+
+def test_a_posting_goes_to_the_row_with_its_link_before_one_corrected_from_it(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        corrected_job(db)
+        own = db.insert(title="ML Engineer", company="Acme", url=BOARD_LINK)
+        db.conn.commit()
+        assert db.find(make("ML Engineer", company="Acme", url=BOARD_LINK))["id"] == own
+
+
+def test_a_v20_database_keeps_original_links_from_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", company="Acme", url=BOARD_LINK)], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 20: before original links were kept
+    conn.execute("DROP INDEX IF EXISTS jobs_original_url")
+    if "original_url" in columns(path):
+        conn.execute("ALTER TABLE jobs DROP COLUMN original_url")
+    conn.execute("UPDATE schema_version SET version = 20")
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    with JobDB(path) as db:
+        assert db.get(1)["original_url"] == ""
+        assert db.find(make("Other role", company="Other", url="https://x/9")) is None
+        assert path.read_bytes() == before  # reading doesn't upgrade it
+        db.update(1, title="Data Scientist", url="https://acme.example.com/jobs/ds")
+        assert scan_again(db).added == 0
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert list(tmp_path.glob("jobs-*-v20.db"))
 
 
 def test_tracking_your_progress_is_not_a_correction(tmp_path):

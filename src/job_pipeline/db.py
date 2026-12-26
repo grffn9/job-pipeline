@@ -23,7 +23,7 @@ from .models import Job, category_priority
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 20  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
+SCHEMA_VERSION = 21  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
 STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
@@ -131,6 +131,10 @@ V19_COLUMNS = {"posting_folder": "TEXT NOT NULL DEFAULT ''"}
 # EMPLOYER; "" = no signal, or stored before this was kept), which decides whether a rescan whose
 # posting says nothing may clear it (_rescored).
 V20_COLUMNS = {"stability_from": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 21: the link the job had before the person first corrected it ("" =
+# never corrected, or corrected before this was kept). The board still lists the posting under
+# it, so find knows the job by it whatever else was corrected. Only update sets it, once.
+V21_COLUMNS = {"original_url": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -150,6 +154,7 @@ ADDED_COLUMNS = {  # in the order added
     **V17_COLUMNS,
     **V19_COLUMNS,
     **V20_COLUMNS,
+    **V21_COLUMNS,
 }
 INTERVIEWS = ("upcoming_interviews", "interview_logs")  # what INTERVIEW_TABLES creates
 INTERVIEW_TABLES = (
@@ -317,6 +322,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
     rec["posting_folder"] = rec.get("posting_folder") or ""
+    rec["original_url"] = rec.get("original_url") or ""
     rec["entered"] = rec.get("entered") or ""
     rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
@@ -649,11 +655,17 @@ class JobDB:
         return 1 if row is None or row[0] is None else row[0]
 
     def _add_columns(self) -> None:
-        """Add the ADDED_COLUMNS this file lacks (so a half-done migration can be finished)."""
-        have = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+        """Add the ADDED_COLUMNS this file lacks (so a half-done migration can be finished), and
+        the index find looks original links up by."""
+        have = self._columns()
         for name, decl in ADDED_COLUMNS.items():
             if name not in have:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {decl}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS jobs_original_url ON jobs (original_url)")
+
+    def _columns(self) -> set[str]:
+        """The jobs columns this file has: one not upgraded yet lacks some ADDED_COLUMNS."""
+        return {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
 
     def _add_tables(self) -> None:
         """Create auxiliary tables added after v1 (if they don't exist yet)."""
@@ -752,14 +764,19 @@ class JobDB:
             raise JobNotFound(f"No job with id {job_id}")
 
     def find(self, job: Job) -> dict | None:
-        """The row this posting belongs to: same URL (the row's own, else one of its variants at
-        the same company), else same company and title (ignoring case and spacing), else same
-        company and dedup.group_key (each title with its stored locations), so a level or
-        location variant of a role finds it. None if there is none."""
+        """The row this posting belongs to: same URL (the row's own, else the one it had before
+        the person corrected it, else one of its variants at the same company), else same
+        company and title (ignoring case and spacing), else same company and dedup.group_key
+        (each title with its stored locations), so a level or location variant of a role finds
+        it. None if there is none."""
         url = job.url.strip()
         q = "SELECT * FROM jobs WHERE url != '' AND url = ? ORDER BY id LIMIT 1"
         if rows := self._rows(q, (url,)):
             return rows[0]
+        if url and "original_url" in self._columns():
+            q = "SELECT * FROM jobs WHERE original_url = ? ORDER BY id LIMIT 1"
+            if rows := self._rows(q, (url,)):
+                return rows[0]
         q = "SELECT * FROM jobs WHERE company_key = ? ORDER BY id"
         rows = self._rows(q, (norm(job.company),))
         key = group_key(job.title, [x for x in (job.location, *job.extra_locations) if x])
@@ -901,7 +918,8 @@ class JobDB:
     def update(self, job_id: int, *, titles: Sequence[str] = (), **fields) -> None:
         """Set any EDITABLE fields on one job, each typed as the person typed it (edits.read):
         what they track (status, submitted, network, interview, notes) or a scanned field they
-        correct, which is then recorded in edited so a scan never changes it again.
+        correct, which is then recorded in edited so a scan never changes it again. The link a
+        job had before its first correction is kept (original_url), so a scan still knows it.
 
         Dates accept the same forms as deadlines and are stored as YYYY-MM-DD; "" clears one.
         titles: the account's survey job titles, which category accepts besides the AI
@@ -924,9 +942,12 @@ class JobDB:
             row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
                 raise JobNotFound(f"No job with id {job_id}")
-            before = _decode(row)["edited"]
+            cur = _decode(row)
+            before = cur["edited"]
             if new := [k for k in corrected if k not in before]:
                 fields["edited"] = [*before, *new]
+            if not cur["original_url"] and fields.get("url", cur["url"]) != cur["url"]:
+                fields["original_url"] = cur["url"]
             self.set_fields(job_id, **fields)
 
     def unmark_edited(self, job_id: int, *fields: str) -> None:
@@ -977,15 +998,22 @@ class JobDB:
         return False
 
     def remove_company(self, company: str) -> tuple[int, int]:
-        """Delete a company's jobs that are still untouched (not started), with their saved
-        interview prep. Jobs you have started on (built, applied, given a stage, an interview or
-        notes...) stay, as the record of your applications, and so do the ones you removed
-        (uncounted), so adding the company again doesn't bring them back. The company matches
-        ignoring case and spacing. Returns (deleted, kept)."""
+        """Delete a company's jobs that are still untouched, with their saved interview prep.
+        Jobs you have started on (built, applied, given a stage, an interview or notes...) stay,
+        as the record of your applications. So do jobs with a contact (network) or a submitted
+        date, which only you enter, and the ones you removed (uncounted), so adding the company
+        again doesn't bring them back. The company matches ignoring case and spacing. Returns
+        (deleted, kept)."""
         key = norm(company)
         with self.write():
             rows = self._rows("SELECT * FROM jobs WHERE company_key = ? AND removed = ''", (key,))
-            gone = [r["id"] for r in rows if r["status"] == "new" and not started(r)]
+            # network and submitted are checked here, not in started, which scans, link checks
+            # and mission ratings use too.
+            gone = [
+                r["id"]
+                for r in rows
+                if r["status"] == "new" and not (started(r) or r["network"] or r["submitted"])
+            ]
             self.conn.executemany("DELETE FROM jobs WHERE id = ?", [(i,) for i in gone])
         try:  # only once the jobs are really gone
             prep_file.forget(self._prep, gone)

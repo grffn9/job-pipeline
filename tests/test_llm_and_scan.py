@@ -131,6 +131,56 @@ def test_html_to_text_separates_table_cells_and_keeps_a_row_on_one_line():
     assert html_to_text(f"<table>{table}</table>") == "Role City\nWelder Springfield"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We build tools for R&D",
+        "Tools for R&D.",
+        "Active Secret clearance required, and experience with P&L",
+    ],
+)
+def test_html_to_text_keeps_an_ampersand_after_the_last_tag(text):
+    assert html_to_text(text) == text
+    assert html_to_text(f"<p>About us</p>{text}") == f"About us\n{text}"
+
+
+@pytest.mark.parametrize(
+    ("html", "text"),
+    [
+        (
+            "earn <a lot of money. Secret clearance required",
+            "earn <a lot of money. Secret clearance required",
+        ),
+        (
+            "<p>earn <a lot of money. Secret clearance required</p><p>Apply</p>",
+            "earn <a lot of money. Secret clearance required\nApply",
+        ),
+        ("earn &lt;a lot of R&amp;D money", "earn <a lot of R&D money"),
+        ('<a href="/jobs>Apply</a> Secret required', '<a href="/jobs>Apply Secret required'),
+        ("under </b pressure", "under </b pressure"),
+        ("<5 years & up", "<5 years & up"),
+    ],
+)
+def test_html_to_text_keeps_the_text_after_a_stray_less_than_sign(html, text):
+    assert html_to_text(html) == text
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<b title="a <i>b</i> > c">',
+        "<b title='a < b'>",
+        '<b title = "it\'s <b">',
+        "<b title=it's>",
+        "<b\nhidden\n>",
+        "<!-- a <b > c -->",
+        "<script>if (a <b && c) d();</script>",
+    ],
+)
+def test_html_to_text_still_drops_whole_tags(tag):
+    assert html_to_text(f"Weld {tag}steel") == "Weld steel"
+
+
 def fake_registry(jobs):
     def fetch(params, queries):
         return [
