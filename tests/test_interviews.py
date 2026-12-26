@@ -241,8 +241,7 @@ TRACKED = {
 def test_a_tracked_job_is_started_and_survives_removing_its_company(tmp_path, track):
     with InterviewStore(tmp_path) as store:
         kept = _add_job(store)
-        untouched = _add_job(store, "Data Entry Clerk", "Beta")
-        store.db.update(untouched, company="Acme")
+        untouched = _add_job(store, "Data Entry Clerk", "Acme")
         track(store, kept)
         before = (store.db.get(kept), store.list_upcoming(kept), store.list_prior(kept))
         assert started(before[0]) and not started(store.db.get(untouched))

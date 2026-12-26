@@ -2487,9 +2487,9 @@ def firm(name: str, status: str = "scanned", **extra) -> dict:
     return {
         "name": name, "listed": status != "unlisted",
         "selected": status not in ("unchecked", "unlisted"), "custom": False, "type": "startup",
-        "why": f"{name} builds robots", "careers": "", "notes": "", "jobs": 3, "new_jobs": 2,
-        "last_found": "2026-11-20", "status": status, "message": "", "source": None,
-        "scanned_at": None,
+        "why": f"{name} builds robots", "careers": "", "notes": "", "jobs": 3, "new_jobs": 3,
+        "untouched_jobs": 2, "last_found": "2026-11-20", "status": status, "message": "",
+        "source": None, "scanned_at": None,
     } | extra  # fmt: skip
 
 
@@ -2579,7 +2579,7 @@ def test_an_unticked_company_has_no_rescan_button():
 def test_removing_a_company_asks_first_and_does_nothing_when_cancelled():
     shown = run_page(company_views([firm("Acme")]), actions=[{"company": "Acme", "do": "remove"}])
     assert len(shown["confirms"]) == 1
-    assert "Remove Acme" in shown["confirms"][0] and "2 new jobs" in shown["confirms"][0]
+    assert "Remove Acme" in shown["confirms"][0] and "2 untouched jobs" in shown["confirms"][0]
     assert company_calls(shown, "remove") == []
 
 

@@ -168,7 +168,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`openLeftOut` in `app.js`, prefilling Add job). Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`:
-  not `db.started`, and no `network` or `submitted`).
+  `db.untouched`, not `db.started` and no `network`, `submitted` or corrected field, which the
+  Remove confirmation counts too, as `untouched_jobs`).
 - Web AI: `llm.user_backend(folder)` is the one entry point online discovery
   (`discovery.discover(ai=)`, which asks it for the board of a company no hit links,
   `llm.find_board`), Interview Prep and packet generation use: a `router.Router` built only from
