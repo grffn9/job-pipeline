@@ -3350,6 +3350,35 @@ def test_a_rebuild_forgets_what_was_added(env):
     assert not apply.was_added(env.folder(), "letter")  # this build wrote its letter
 
 
+def test_an_essays_only_rebuild_keeps_a_letter_the_form_has_no_field_for(env):
+    essays_built(env)
+    folder = env.folder()
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    add(env, "letter", "To Dana Lee", FakeRunner([Run(("Dear [name]",))]))
+    add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Dear Dana Lee",))]))
+    for _ in range(2):  # a second one keeps them too
+        out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+        assert (out.status, out.files) == ("built", [RESUME, LETTER]), out.message
+        notes = (folder / "notes.md").read_text(encoding="utf-8")
+        assert f"- Upload: {RESUME}, {LETTER}\n" in notes
+        assert "- Cover letter: written (added from the review)\n" in notes
+        assert notes.endswith(  # the last answers' lines go, as those answers do
+            "\n## Revisions\n\n- 2026-11-21 resume: Shorter\n"
+            "- 2026-11-21 added the cover letter: To Dana Lee\n"
+            f"  - {LETTER} has blanks to fill: [name]\n"
+            "- 2026-11-21 letter: Warmer\n"
+        )
+        assert apply.was_added(folder, "letter")
+        assert not apply.was_added(folder, "answers")  # this build wrote them
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == "Dear [name]"
+    assert remove(env, "letter").status == "removed"
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert (out.status, out.files) == ("built", [RESUME])  # removed: not asked for again
+    assert "- Cover letter: not needed\n" in (folder / "notes.md").read_text(encoding="utf-8")
+
+
 def test_remove_waits_for_a_run_working_on_the_packet(env):
     built(env, form=RESUME_FORM)
     add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))

@@ -1180,8 +1180,8 @@ def _other_materials(materials: str | list[str]) -> list[str]:
 
 def _letter_status(materials: str | list[str], want: bool) -> str:
     need = letter_need(materials)
-    if want:
-        return f"written ({need})"
+    if want:  # one the posting doesn't ask for is there because you added it (add)
+        return f"written ({'added from the review' if need == 'none' else need})"
     if need == "optional":
         return "optional and not written (use --optional-letters)"
     return "not needed"
@@ -1654,7 +1654,8 @@ _ADDED_RE = re.compile(
 def was_added(folder: Path, piece: str) -> bool:
     """Whether piece (REVISABLE) of this packet folder is one add wrote, from the review: the
     last line notes.md's Revisions list has for it says it was added, not removed, and the
-    file is there. A rebuild starts a new notes.md, so what it writes never counts."""
+    file is there. A rebuild starts a new notes.md, so what it writes never counts; an
+    --essays-only one carries over the lines for the documents it keeps."""
     if piece not in REVISABLE or not plain_file(folder / piece_file(folder, piece)):
         return False
     try:
@@ -1667,6 +1668,29 @@ def was_added(folder: Path, piece: str) -> bool:
         if m[2] == REVISABLE[piece]:
             last = m[1]
     return last == "added"
+
+
+# The Revisions lines for the resume or the letter: added or removed whole, revised or undone.
+_DOCUMENT_REVISION_RE = re.compile(
+    r"- \d{4}-\d{2}-\d{2} (?:(?:added|removed) the (?:resume|cover letter)(?::|$)"
+    r"|(?:resume|letter): )"
+)
+
+
+def _document_revisions(folder: Path) -> list[str]:
+    """The lines of notes.md's Revisions list for the resume and the letter, each with what it
+    flagged: what an --essays-only run, which keeps those two, carries into its new notes.md."""
+    try:
+        notes = read_plain(folder / NOTES)
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return []
+    lines, keep = [], False
+    for line in notes.partition("\n## Revisions\n")[2].splitlines():
+        if not line.startswith("  "):  # not a flag of the entry above it
+            keep = _DOCUMENT_REVISION_RE.match(line) is not None
+        if keep:
+            lines.append(line)
+    return lines
 
 
 def _drop_checked(folder: Path, piece: str) -> None:
@@ -1918,6 +1942,8 @@ class _Job:
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
     found: str | None = None  # adding a document the form also asks for: what it asks (add)
     drafted: list[str] = field(default_factory=list)  # the questions answers.md had (add)
+    letter_added: bool = False  # --essays-only: the letter kept is one add wrote (was_added)
+    revisions: list[str] = field(default_factory=list)  # and the kept documents' notes.md lines
 
     @property
     def id(self) -> int:
@@ -1980,8 +2006,12 @@ class _Job:
         """Move an earlier attempt's documents, their record and notes, and the applications/
         folder a prompt may have saved some under, into the next old-N folder, so only what
         this run writes can pass the checks (and a rebuild keeps the last packet). With
-        --essays-only just the notes and answers move: the documents are reused in place."""
+        --essays-only just the notes and answers move: the documents are reused in place, and
+        what the notes say of their revisions is read for the new ones."""
         whole = not self.opts.essays_only
+        if not whole:  # read before notes.md moves
+            self.letter_added = was_added(self.folder, "letter")
+            self.revisions = _document_revisions(self.folder)
         items = sorted(
             p
             for p in self.folder.iterdir()
@@ -2090,9 +2120,10 @@ class _Job:
         want = wants_letter(materials, self.opts.optional_letters)
         docs = [("resume", resume)]
         if only:
-            # an optional letter the last build wrote is reused even without --optional-letters
+            # an optional letter the last build wrote is reused even without --optional-letters,
+            # and one you added whether or not the form has a field for it
             kept = "letter" in record and plain_file(self.folder / letter)
-            want = want or (kept and letter_need(materials) != "none")
+            want = want or (kept and (self.letter_added or letter_need(materials) != "none"))
             docs += [("letter", letter)] if want else []
             for kind, file in docs:
                 self._reuse(record, kind, file)
@@ -2854,6 +2885,8 @@ class _Job:
                     heading += " (second run to fit it)"
                 seen.add(kind)
                 lines += [f"### {heading}", "", said, ""]
+        if self.revisions:
+            lines += ["", "## Revisions", "", *self.revisions]
         _write_plain(self.folder / NOTES, "\n".join(lines).rstrip() + "\n")
 
     def _mark_ready(self) -> None:

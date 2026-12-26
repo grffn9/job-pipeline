@@ -41,7 +41,8 @@ questions, and what to review first, such as `[placeholders]` left in the letter
 answers over their limit, questions the agent would have asked and requirements the documents
 don't cover. `answers.md` has each question with its help text, its draft ready to copy, and
 the draft's length counted against any word or character limit the question states. Without
-`--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
+`--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild, and
+come back if a build of a job that had a packet fails, one set back to `new` too. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
 
 A packet built before your name was known has its documents named after the packet
@@ -55,6 +56,8 @@ When only the essay run fails (a timeout, an agent error, no answers saved), the
 letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
 --essays-only` drafts just the answers for them, without running the resume and letter again.
 It works on a `ready` packet too, moving only its last `answers.md` and `notes.md` to `old-N/`.
+A cover letter you added from the review stays part of the packet, even when the form has no field
+for one, and what notes.md lists as revisions of the resume and letter is kept.
 It reuses only the documents the job's last build checked (recorded in the packet's
 `.checked.json`), never one left from an older attempt; it re-reads the posting, so the AI-rule
 check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packets built before
