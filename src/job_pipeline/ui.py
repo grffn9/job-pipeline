@@ -96,7 +96,7 @@ from .llm import PROVIDER_KEY_VARS, AISetupRequired, AIUnreachable, LLMError
 from .local_server import LocalServer
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
-from .previews import Previews
+from .previews import ApprovalRequired, Previews
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
@@ -2164,6 +2164,13 @@ class _Refused(Exception):
         self.status = status
 
 
+def _not_approved(folder: Path) -> _Refused:
+    """Why a packet's archive isn't sent: the person hasn't approved it as it is now."""
+    return _Refused(
+        HTTPStatus.FORBIDDEN, f"Approve {folder.name} first: its archive downloads once you have"
+    )
+
+
 class UIServer(LocalServer):
     daemon_threads = True
 
@@ -4063,23 +4070,29 @@ class Handler(BaseHTTPRequestHandler):
         renamed = self._rename_documents(row) if what == "" else ""
         previews = self._ws().previews
         can_pdf = previews is not None and previews.available()
-        pieces = review_pieces(folder, pdf=can_pdf)
         if what in (REVIEW_ZIP, REVIEW_PDF_ZIP):
             if what == REVIEW_PDF_ZIP and not can_pdf:
                 raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
-            self._need_approved(folder)
+            approved = self._approved_files(folder)  # the zip holds these bytes, never a reread
+            pieces = review_pieces(folder, pdf=can_pdf)
+            if any(p["file"] not in approved for p in pieces):  # added since
+                raise _not_approved(folder)
             pdfs = [p for p in pieces if p["pdf"]] if what == REVIEW_PDF_ZIP else []
             with tempfile.TemporaryFile() as archive:
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
                     for piece in pieces:
-                        zf.write(folder / piece["file"], piece["file"])
+                        zf.writestr(piece["file"], approved[piece["file"]])
                     for piece in pdfs:
-                        zf.write(self._pdf(folder, piece), piece["pdf"])
+                        pdf = self._pdf(folder, piece, approved[piece["file"]])
+                        zf.write(pdf, piece["pdf"])
+                if self._approved_files(folder) != approved:  # changed while the PDFs rendered
+                    raise _not_approved(folder)
                 self._send_file(
                     archive, "application/zip",
                     disposition=f'attachment; filename="{quote(folder.name)}.zip"',
                 )  # fmt: skip
             return
+        pieces = review_pieces(folder, pdf=can_pdf)
         if piece_pdf:
             piece = next((p for p in pieces if p["piece"] == piece_pdf), None)
             if piece is None or not piece["file"].endswith(".docx"):
@@ -4134,19 +4147,19 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
         self._send(data, kind)
 
-    def _need_approved(self, folder: Path) -> None:
-        """Refuse (403) a packet's archive until the person has approved the packet as it is
-        now: an approval is cleared by any change to its files."""
+    def _approved_files(self, folder: Path) -> dict[str, bytes]:
+        """The packet's pieces by file name, as approved (Previews.approved_files). Refused
+        (403) until the person has approved the packet as it is now: an approval is cleared by
+        any change to its files."""
         ws = self._ws()
         cache = Previews(
             ws.account_folder() / "runs" / "previews",
             exporters=getattr(ws.previews, "exporters", None),
         )  # the store packet_api approves into
-        if not cache.is_approved(folder):
-            raise _Refused(
-                HTTPStatus.FORBIDDEN,
-                f"Approve {folder.name} first: its archive downloads once you have",
-            )
+        try:
+            return cache.approved_files(folder)
+        except ApprovalRequired:
+            raise _not_approved(folder) from None
 
     def _rename_documents(self, row: dict) -> str:
         """Name the documents of a packet built before the applicant's name was known after
@@ -4165,15 +4178,16 @@ class Handler(BaseHTTPRequestHandler):
         why = redact.paths(out.message)
         return f"Your documents are still named after the job, not you: {why}"
 
-    def _pdf(self, folder: Path, piece: dict) -> Path:
-        """The cached PDF of one of folder's review pieces, rendered first if this version of
-        it has none yet. Refused (503) when no exporter renders it; the page then keeps the
-        text preview and says why, its reason cut of server paths (the log has it whole)."""
+    def _pdf(self, folder: Path, piece: dict, data: bytes | None = None) -> Path:
+        """The cached PDF of one of folder's review pieces (of data, when given, instead of
+        what its file holds now), rendered first if this version of it has none yet. Refused
+        (503) when no exporter renders it; the page then keeps the text preview and says why,
+        its reason cut of server paths (the log has it whole)."""
         previews = self._ws().previews
         if previews is None:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
         try:
-            return previews.pdf(folder / piece["file"])
+            return previews.pdf(folder / piece["file"]) if data is None else previews.pdf_of(data)
         except pages.Unavailable:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF) from None
         except pages.ExportError as e:

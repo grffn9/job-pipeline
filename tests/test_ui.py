@@ -10893,6 +10893,99 @@ def test_an_unapproved_packet_archive_is_refused_then_downloads_once_approved(si
             assert "4_Acme_AI_Resume.docx" in z.namelist()
 
 
+RESUME, LETTER = "4_Acme_AI_Resume.docx", "4_Acme_AI_Cover_Letter.docx"
+
+
+@pytest.mark.parametrize("name", [RESUME, LETTER, "answers.md"])
+def test_a_piece_changed_while_the_pdfs_render_refuses_the_zip(site, name):
+    folder = packet(site)
+    renders = with_pdfs(site)
+    export = site.ws.previews.exporters["Fake"]
+
+    def changing(src, out):
+        (folder / name).write_bytes((folder / name).read_bytes() + b"unapproved")
+        return export(src, out)
+
+    site.ws.previews.exporters = {"Fake": changing}
+    assert approve(site)[0] == 200
+    path = f"/api/review/{site.ids.ready}/packet-with-pdfs.zip"
+    status, headers, body = raw_get(site, path)
+    assert renders and status == 403 and "Approve 4_Acme_AI first" in json.loads(body)["error"]
+    assert "content-disposition" not in headers  # nothing of the zip was sent
+    assert raw_get(site, f"/api/review/{site.ids.ready}/packet.zip")[0] == 403  # approval's gone
+
+
+def test_a_piece_added_while_the_pdfs_render_refuses_the_zip(site):
+    folder = packet(site, answers=False)
+    with_pdfs(site)
+    export = site.ws.previews.exporters["Fake"]
+
+    def adding(src, out):
+        (folder / "answers.md").write_text("unapproved", encoding="utf-8")
+        return export(src, out)
+
+    site.ws.previews.exporters = {"Fake": adding}
+    assert approve(site)[0] == 200
+    assert raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")[0] == 403
+
+
+def test_a_packet_changed_and_approved_again_while_the_pdfs_render_refuses_the_zip(site):
+    folder = packet(site)
+    with_pdfs(site)
+    export = site.ws.previews.exporters["Fake"]
+    again = []
+
+    def approving(src, out):
+        if not again:
+            (folder / "answers.md").write_text("a newer answer", encoding="utf-8")
+            again.append(approve(site)[0])
+        return export(src, out)
+
+    site.ws.previews.exporters = {"Fake": approving}
+    assert approve(site)[0] == 200
+    path = f"/api/review/{site.ids.ready}/packet-with-pdfs.zip"
+    assert raw_get(site, path)[0] == 403 and again == [200]
+    assert raw_get(site, path)[0] == 200  # the newer version, as approved
+
+
+@pytest.mark.parametrize("name", [RESUME, "answers.md"])
+def test_a_piece_changed_just_after_the_approval_check_refuses_the_zip(site, monkeypatch, name):
+    folder = packet(site)
+    assert approve(site)[0] == 200
+    real = previews.Previews.approval
+
+    def then_changed(self, checked):
+        found = real(self, checked)
+        monkeypatch.setattr(previews.Previews, "approval", real)
+        (folder / name).write_bytes(b"unapproved")
+        return found
+
+    monkeypatch.setattr(previews.Previews, "approval", then_changed)
+    assert raw_get(site, f"/api/review/{site.ids.ready}/packet.zip")[0] == 403
+
+
+def test_the_zip_and_its_pdfs_are_of_the_approved_bytes_whatever_the_files_hold(site):
+    """A document rewritten and put back while the zip is made never gets into it."""
+    import io
+    import zipfile
+
+    folder = packet(site)
+    approved = {n: (folder / n).read_bytes() for n in (RESUME, LETTER, "answers.md")}
+    renders = with_pdfs(site)
+    export = site.ws.previews.exporters["Fake"]
+
+    def swapping(src, out):
+        (folder / LETTER).write_bytes(approved[LETTER] if renders else b"unapproved")
+        return export(src, out)
+
+    site.ws.previews.exporters = {"Fake": swapping}
+    assert approve(site)[0] == 200
+    status, _, body = raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")
+    assert status == 200 and renders == [approved[RESUME], approved[LETTER]]
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert {n: z.read(n) for n in approved} == approved
+
+
 def test_the_preview_is_plain_text_and_says_whether_the_packet_is_approved(site):
     packet(site)
     path = f"/api/review/preview?job_id={site.ids.ready}"

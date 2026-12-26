@@ -148,7 +148,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   the packet API preview its text, notes included), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
-  runs and downloads them as one zip, with the PDFs only once every one is ready.
+  runs and downloads them as one zip, with the PDFs only once every one is ready; the zip and
+  its PDFs are made from the bytes the approval covers (`Previews.approved_files`), never a reread,
+  and the approval is checked again before it is sent.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); the Profile page saves it with the list it
   showed (`base`), and `Onboarding.answer_companies` makes only the changes from that one to the
