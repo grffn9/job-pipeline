@@ -1580,6 +1580,76 @@ def test_cancel_right_after_a_pick_on_the_profile_saves_nothing():
     assert shown["posted"] == []
 
 
+def test_cancel_during_a_save_starts_no_scan_and_shows_what_was_saved():
+    after = survey_view({i: ["x"] for i in IDS} | {"education": {"college": "Elm"}}, None, True)
+    views = DONE | {"POST /api/onboarding/answer": {"held": after}}
+    actions = ["click:Edit Education", "submit", "click:Cancel editing Education", "release"]
+    shown = run_survey(views, actions)
+    assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/answer"]
+    assert shown["scans"] == 0
+    assert shown["question"] == "Your profile"
+    assert "Elm" in shown["summary"]["Education"]
+
+
+def test_a_new_choice_is_off_while_the_last_one_is_saving():
+    after = survey_view({i: ["x"] for i in IDS[: IDS.index("authorization")]}, "authorization")
+    held = {"POST /api/onboarding/answer": {"held": after}}
+    saving = pick_experience(ENTRY, "timer", MID, "timer", **held)
+    assert saving["picked"] == ENTRY.removeprefix("click:")  # what is being saved, not Mid level
+    saved = pick_experience(ENTRY, "timer", MID, "timer", "release", **held)
+    assert saved["posted"] == [experience_saved(ENTRY)]
+    assert saved["question"] == question("authorization")
+
+
+def test_choices_are_on_again_after_a_refused_save():
+    refused = {"POST /api/onboarding/answer": {"held": {"fails": "try later"}}}
+    shown = pick_experience(ENTRY, "timer", "release", MID, "timer", **refused)
+    assert shown["posted"] == [experience_saved(ENTRY), experience_saved(MID)]
+
+
+@pytest.mark.parametrize("answer", ["saved", "refused"])
+def test_back_during_a_save_stays_on_the_question_gone_back_to(answer):
+    after = survey_view({i: ["x"] for i in IDS[: IDS.index("authorization")]}, "authorization")
+    reply = after if answer == "saved" else {"fails": "try later"}
+    held = {"POST /api/onboarding/answer": {"held": reply}}
+    shown = pick_experience(ENTRY, "timer", "click:Back", "release", **held)
+    assert shown["question"] == question("workplace")
+    assert shown["error"] == ""
+
+
+def test_back_during_the_save_that_sets_the_profile_up_still_starts_the_scan():
+    before = {i: ["x"] for i in IDS if i != "experience"}
+    done = survey_view(before | {"experience": "entry"}, None, complete=True)
+    shown = pick_experience(
+        ENTRY, "timer", "click:Back", "release",
+        **{"*": survey_view(before, "experience"), "POST /api/onboarding/answer": {"held": done},
+           "/api/onboarding/pull": IDLE_PULL},
+    )  # fmt: skip
+    assert shown["scans"] == 1
+    assert shown["question"] == "Your profile"
+
+
+def refused_upload(step_id: str, path: str, *actions: str) -> dict:
+    """An upload on the step's question, refused only at a "release" action."""
+    before = {i: ["x"] for i in IDS[: IDS.index(step_id)]}
+    views = {
+        "*": survey_view(before, at=step_id),
+        f"POST /api/onboarding/{path}": {"held": {"fails": "too big"}},
+    }
+    return run_survey(views, ["upload", *actions])
+
+
+@pytest.mark.parametrize(
+    ("step_id", "path"), [("resume", "files/resume"), ("experiences", "attachments")]
+)
+def test_an_uploads_error_shows_only_on_its_own_question(step_id, path):
+    shown = refused_upload(step_id, path, "release")
+    assert "too big" in shown["error"]
+    shown = refused_upload(step_id, path, "click:Back", "release")
+    assert shown["question"] == question(IDS[IDS.index(step_id) - 1])
+    assert shown["error"] == ""
+
+
 def _screen(step_id: str, fields: list[str], saved=None, actions=()) -> dict:
     before = {i: ["x"] for i in IDS[: IDS.index(step_id)]}
     answers = before | {"fields": fields} | ({step_id: saved} if saved else {})
