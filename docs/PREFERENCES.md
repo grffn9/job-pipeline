@@ -141,6 +141,7 @@ corrected, or one on a job you have started on, is never replaced.
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
-and `commute` into the prefs file, keeping every other key and its comments. It refuses to
+and `commute` into the prefs file, keeping every other key and its comments. The tiers are written
+best first even when the table there was in another order, each keeping the comments above it. It refuses to
 replace an existing commute table unless you pass `--force`, and writes nothing when the
 answer doesn't validate. Check the tiers by hand afterwards.

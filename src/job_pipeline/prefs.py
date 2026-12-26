@@ -531,7 +531,10 @@ def _dump(data: dict) -> str:
     return yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=True)
 
 
-_TOP_KEY = re.compile(r"([A-Za-z_][\w-]*)\s*:(?:\s|$)")
+# A key at the start of its line, spaces inside it included (a tier named "30 min").
+_TOP_KEY = re.compile(r"(\w(?:[\w -]*[\w-])?)\s*:(?:\s|$)")
+# Mappings whose order means something: commute lists the best tier first.
+_ORDERED = ("commute",)
 
 
 def _lines(text: str) -> list[str]:
@@ -556,7 +559,8 @@ def _spans(lines: list[str]) -> tuple[list[tuple[int, str]], dict[str, tuple[int
 def _nested(text: str, key: str, old: object, new: dict) -> str | None:
     """key's block in text with only the entries of new that differ from old rewritten (new
     ones last) and those new lacks taken out, every other line and comment in it kept; None
-    when the block isn't an indented mapping."""
+    when the block isn't an indented mapping. The entries of an _ORDERED key also go in new's
+    order, each with its comments; None when that can't be done line by line."""
     if not isinstance(old, dict):
         return None
     lines = _lines(text)
@@ -570,9 +574,49 @@ def _nested(text: str, key: str, old: object, new: dict) -> str | None:
         return None
     inner = "".join(line.removeprefix(pad) for line in body)
     changed = {k: _dump({k: v}) for k, v in new.items() if k not in old or old[k] != v}
-    changed |= {k: "" for k in old if k not in new}
-    spliced = _lines(_splice(inner, changed, at_end=True))
+    gone = {k: "" for k in old if k not in new}
+    if key in _ORDERED:
+        inner = _in_order(inner, list(new))
+        # Every entry is named, the kept ones as they are, so a new one goes in its place.
+        rows, spans = _lines(inner), _spans(_lines(inner))[1]
+        kept = {k: "".join(rows[slice(*spans[k])]) for k in new if k in spans}
+        inner = _splice(inner, {k: changed.get(k) or kept.get(k, "") for k in new} | gone)
+        try:
+            written = yaml.load(inner, Loader=_Loader)
+        except yaml.YAMLError:
+            return None
+        if written != new or list(written) != list(new):
+            return None
+    else:
+        inner = _splice(inner, changed | gone, at_end=True)
+    spliced = _lines(inner)
     return lines[span[0]] + "".join(pad + line if line.strip() else line for line in spliced)
+
+
+def _in_order(text: str, names: list[str]) -> str:
+    """YAML text with the top-level keys in names put in that order, in the places those keys
+    have now; other keys stay put. The comments above a key move with it, but not the blank
+    lines between keys, nor a heading set off by a blank line above the first."""
+    lines = _lines(text)
+    starts, spans = _spans(lines)
+    blocks: dict[str, list[str]] = {}
+    gaps: dict[str, list[str]] = {}  # what stays in place above each key
+    end = 0
+    for i, key in starts:
+        own = end
+        blanks = [n for n in range(end, i) if not lines[n].strip()]
+        if end == 0 and blanks:
+            own = blanks[-1] + 1
+        while own < i and not lines[own].strip():
+            own += 1
+        gaps[key] = lines[end:own]
+        end = spans[key][1]
+        blocks[key] = lines[own:end]
+    order = iter([name for name in names if name in spans])
+    out: list[str] = []
+    for _, key in starts:
+        out += gaps[key] + blocks[next(order) if key in names else key]
+    return "".join(out + lines[end:])
 
 
 def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
@@ -664,8 +708,9 @@ def write_keys(
     remove, keeping every other key and its comments; a key it lacks goes above its first key
     (at_end: after its last).
     A mapping already in the file has only its changed entries rewritten, so the comments in
-    it stay too. check(the whole new mapping) raises on one that doesn't make sense, and then
-    nothing is written. Written atomically."""
+    it stay too; the commute tiers also go in the order given, best first. check(the whole new
+    mapping) raises on one that doesn't make sense, and then nothing is written. Written
+    atomically."""
     text, bom, newline = _file_text(path)
     data = read_mapping(path)
     wanted = _without(data, *remove) | values
