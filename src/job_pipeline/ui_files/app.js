@@ -4761,7 +4761,8 @@ async function trackJob(event) {
 }
 
 // A form of labeled boxes, one per field ([key, label]), filled from values; send gets what
-// was typed ({key: text}) and the form.
+// was typed ({key: text}) and the form, and the button is off until it is done, so pressing
+// twice saves once.
 function interviewForm(kind, fields, values, submitText, send, cancel) {
   const boxes = {};
   const rows = fields.map(([key, label]) => {
@@ -4775,6 +4776,7 @@ function interviewForm(kind, fields, values, submitText, send, cancel) {
     boxes[key] = box;
     return el("label", { class: `field f-${key}` }, el("span", { text: label }), box);
   });
+  const submit = el("button", { type: "submit", class: "primary", text: submitText });
   const form = el(
     "form",
     { class: `interview-form ${kind}`, "data-keep": kind },
@@ -4782,13 +4784,19 @@ function interviewForm(kind, fields, values, submitText, send, cancel) {
     el(
       "div",
       { class: "interview-form-actions" },
-      el("button", { type: "submit", class: "primary", text: submitText }),
+      submit,
       cancel ? el("button", { type: "button", class: "cancel", text: "Cancel", onclick: cancel }) : null,
     ),
   );
-  form.addEventListener("submit", (e) => {
+  form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])), form);
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      await send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])), form);
+    } finally {
+      submit.disabled = false;
+    }
   });
   return form;
 }
