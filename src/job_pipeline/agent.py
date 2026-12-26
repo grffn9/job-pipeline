@@ -439,7 +439,9 @@ def check_linux_sandbox(tools: tuple[str, ...] = ("bwrap", "socat")) -> None:
             raise LLMError(
                 f"the agent sandbox can't start here: {why.rstrip('.')}. Something refuses the "
                 "second user namespace Claude Code starts inside bubblewrap's, most likely "
-                "Ubuntu's AppArmor profile bwrap-userns-restrict: see Ubuntu in docs/APPLY.md, "
+                "Ubuntu's AppArmor profile bwrap-userns-restrict: see Ubuntu in docs/APPLY.md "
+                "(in Docker, load the repo's current deploy/apparmor-job-pipeline: see "
+                "docs/DEPLOY.md), "
                 f"{off}"
             )
         raise LLMError(

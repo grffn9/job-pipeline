@@ -38,7 +38,6 @@ profile job-pipeline flags=(attach_disconnected,mediate_deleted) {
   pivot_root oldroot=/newroot/ /newroot/,
   # A file bubblewrap writes itself (Codex's empty stand-ins for hidden ones), bound in place.
   mount options in (rw, silent, bind, rbind) /bindfile* -> /newroot/**,
-  mount options in (rw, silent, bind, rbind) "/#*" -> /newroot/**,
   # Inside bubblewrap's sandbox Claude Code starts each command in another, with its own /proc.
   mount options in (rw, silent, private, rprivate) -> /proc/,
   mount fstype=proc -> /proc/,

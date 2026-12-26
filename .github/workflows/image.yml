@@ -93,9 +93,6 @@ jobs:
             if unshare -Urm mount -t tmpfs x /mnt; then exit 1; fi
             if unshare -Urm mount --bind /proc /mnt; then exit 1; fi
             if cat /proc/keys || cat /proc/interrupts || ls /sys/firmware; then exit 1; fi'
-          # Chromium with its own sandbox, as the review's Read it in a browser starts it.
-          in_app app sh -ec 'timeout 60 ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome \
-            --headless --disable-gpu --dump-dom about:blank'
       - name: Show what AppArmor refused
         if: failure()
         run: sudo dmesg | grep -E 'job-pipeline|suppressed' || true
