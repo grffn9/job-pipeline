@@ -12,7 +12,16 @@ from job_pipeline.location import judge
 from job_pipeline.match import clearance_status
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
-from job_pipeline.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
+from job_pipeline.sources import (
+    amazon,
+    ashby,
+    eightfold,
+    greenhouse,
+    lever,
+    oracle_hcm,
+    workable,
+    workday,
+)
 
 
 class FakeHTTP:
@@ -733,6 +742,61 @@ def test_oracles_list_gives_only_a_summary(monkeypatch):
     monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP({"items": [{"requisitionList": [raw]}]}))
     [job] = oracle_hcm.fetch(OHCM, ["ai"])
     assert job.summary_only
+
+
+# ---------------------------------------------------------------- eightfold
+
+EIGHTFOLD = {"base": "https://careers.acme.example", "domain": "acme.example"}
+
+
+def eightfold_job(monkeypatch, **kw):
+    p = {
+        "id": 700077,
+        "name": "ML Engineer",
+        "location": "Bangalore, India",
+        "locations": ["Bangalore, India", "Boston, MA, United States"],
+        "canonicalPositionUrl": "https://careers.acme.example/careers/job/700077",
+    }
+    monkeypatch.setattr(
+        eightfold, "get_json", FakeHTTP({"count": 1, "positions": [p | kw]}, {"positions": []})
+    )
+    [job] = eightfold.fetch(EIGHTFOLD, ["ml"])
+    return job
+
+
+def test_eightfold_keeps_a_job_whose_other_location_suits(monkeypatch):
+    job = eightfold_job(monkeypatch)
+    assert job.location == "Bangalore, India"
+    assert job.extra_locations == ["Boston, MA, United States"]
+    us_only = Prefs(filter_countries=frozenset({"US"}))
+    verdict = judge([job.location, *job.extra_locations], us_only, job.workplace, job.countries)
+    assert verdict.keep and verdict.best == "Boston, MA, United States"
+
+
+@pytest.mark.parametrize(
+    ("location", "locations", "expected"),
+    [
+        # More than three, the primary not first, one listed twice and an empty one.
+        ("Pune", ["Austin", "Pune", "Boston", "Austin", "", None, "Rome"],
+         ("Pune", ["Austin", "Boston", "Rome"])),
+        ("Pune", ["Boston"], ("Pune", ["Boston"])),  # the primary missing from the list
+        ("Pune", ["Pune"], ("Pune", [])),
+        ("Pune", None, ("Pune", [])),
+        (None, ["Pune", "Austin", "Rome", "Boston"], ("Pune", ["Austin", "Rome", "Boston"])),
+        ("", [], ("", [])),
+    ],
+)  # fmt: skip
+def test_eightfold_reads_every_location_once(monkeypatch, location, locations, expected):
+    job = eightfold_job(monkeypatch, location=location, locations=locations)
+    assert (job.location, job.extra_locations) == expected
+
+
+@pytest.mark.parametrize(
+    ("option", "workplace"),
+    [("onsite", "onsite"), ("hybrid", "hybrid"), ("remote", "remote"), ("other", ""), (None, "")],
+)
+def test_eightfold_workplace_from_work_location_option(monkeypatch, option, workplace):
+    assert eightfold_job(monkeypatch, work_location_option=option).workplace == workplace
 
 
 # ---------------------------------------------------------------- workable

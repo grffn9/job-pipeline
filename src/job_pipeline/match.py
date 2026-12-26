@@ -28,6 +28,11 @@ _SENIOR = (
     r"|chief|distinguished|fellow|executive)\b"
     r"|\b(?:iii|iv|v)\b|\b(?:engineer|scientist|developer)\s*(?:3|4|5)\b|\blevel\s*(?:3|4|5)\b"
 )
+# "Member of Technical Staff" is a job title used at every level: its "Staff" is no level.
+_MEMBER_OF_STAFF = (
+    r"\bmembers?,?\s+(?:of\s+)?(?:the\s+)?(?:product\s*(?:/|&|and)\s*)?technical\s+staff\b"
+    r"|\btechnical\s+staff\s+members?\b"
+)
 _INTERN = (
     r"\bintern(?:ship)?s?\b|\bco-?op\b|\bapprentice|\bsummer (?:20\d\d|student)|\bphd resident"
 )
@@ -38,16 +43,19 @@ AUTO_RE = re.compile(_AUTOMATION, re.I)
 ENG_RE = re.compile(_ENG, re.I)
 SENIOR_RE = re.compile(_SENIOR, re.I)
 INTERN_RE = re.compile(_INTERN, re.I)
+MEMBER_OF_STAFF_RE = re.compile(_MEMBER_OF_STAFF, re.I)
 
 
 def excluded_level(title: str, level: str = "", within: str = "") -> str | None:
     """Return why a title is out of scope for a search at this level (a LEVELS value; "" is
     today's early-career search, "any" accepts every level), or None if it's in. Words of
     within, the survey title the posting matched, never count as a level ("Product Manager" is
-    no manager's job)."""
+    no manager's job), nor does the "Staff" of "Member of Technical Staff"."""
     if level == "any":
         return None
-    t = title
+    t, members = MEMBER_OF_STAFF_RE.subn(" ", title)
+    if members:  # so a "Staff" left in the title is a level, even when within has the phrase too
+        within = MEMBER_OF_STAFF_RE.sub(" ", within)
     for word in re.findall(r"[A-Za-z0-9]+", within):
         t = re.sub(rf"\b{re.escape(word)}s?\b", " ", t, flags=re.I)
     if INTERN_RE.search(t) and level != "internship":

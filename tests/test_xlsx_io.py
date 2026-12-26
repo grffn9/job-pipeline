@@ -693,6 +693,73 @@ def test_import_keeps_links_to_places_inside_the_workbook(tmp_path):
     assert rec["notes"] == "Position link: #'2025 archive'!A7"
 
 
+def test_import_keeps_the_part_of_a_link_after_the_hash(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.worksheet.hyperlink import Hyperlink
+
+    rows = [["MLE", "Acme", "Apply"], ["MLE", "Acme", "Apply"]]
+    path = make_workbook(tmp_path / "log.xlsx", rows)
+    wb = load_workbook(path)
+    for ref, location in (("C2", "/job/11"), ("C3", "/job/22")):
+        wb.active[ref].hyperlink = Hyperlink(
+            ref=ref, target="https://careers.example/jobs", location=location
+        )
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).added == 2
+        result = import_xlsx(path, db, delete=True)
+        assert (result.added, result.merged, result.deleted) == (0, 0, True)
+        assert sorted(r["url"] for r in db.list()) == [
+            "https://careers.example/jobs#/job/11",
+            "https://careers.example/jobs#/job/22",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("target", "location", "expected"),
+    [
+        ("https://a/jobs", "/job/11", "https://a/jobs#/job/11"),
+        ("https://a/jobs", "#/job/11", "https://a/jobs#/job/11"),
+        ("https://a/jobs#", "/job/11", "https://a/jobs#/job/11"),
+        ("https://a/jobs?q=ml", "/job/11", "https://a/jobs?q=ml#/job/11"),
+        ("https://a/jobs#/job/11", None, "https://a/jobs#/job/11"),
+        ("https://a/jobs#/job/11", "/job/11", "https://a/jobs#/job/11"),  # not added twice
+        ("https://a/jobs#ML%20Engineer", "ML Engineer", "https://a/jobs#ML%20Engineer"),
+        ("https://a/jobs", "/job/a%2Fb", "https://a/jobs#/job/a%2Fb"),  # encoding untouched
+        ("https://a/jobs#/list", "/job/11", "https://a/jobs#/list#/job/11"),  # both kept
+        ("2025.xlsx", "Sheet1!A7", "2025.xlsx#Sheet1!A7"),
+        (None, "Sheet1!A7", "#Sheet1!A7"),
+        (None, "#Sheet1!A7", "#Sheet1!A7"),
+        (None, None, ""),
+    ],
+)
+def test_link_target_joins_target_and_location(target, location, expected):
+    from openpyxl.worksheet.hyperlink import Hyperlink
+
+    from job_pipeline.xlsx_io import _link_target
+
+    cell = Workbook().active["C2"]
+    cell.hyperlink = Hyperlink(ref="C2", target=target, location=location)
+    assert _link_target(cell) == expected
+
+
+def test_a_comment_on_a_header_cell_blocks_delete(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+
+    path = make_workbook(tmp_path / "log.xlsx", [ROWS[0]])
+    wb = load_workbook(path)
+    wb.active["H1"].comment = Comment("Ask Dana before naming anyone here", "me")
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        result = import_xlsx(path, db)
+        assert result.added == 1
+        assert any("H1: the comment on the header 'Network?'" in w for w in result.warnings)
+        with pytest.raises(DBError, match="was kept(.|\n)*comment on the header 'Network\\?'"):
+            import_xlsx(path, db, delete=True)
+    assert path.exists()
+
+
 def test_import_rejects_a_file_that_is_not_xlsx(tmp_path):
     path = tmp_path / "log.xlsx"
     path.write_text("not a workbook", encoding="utf-8")

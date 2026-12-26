@@ -8,7 +8,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 import pytest
-from test_packet_api import GENERATED_REPLY, REVISED_ANSWERS_REPLY, FakeAI, _setup_user
+from test_packet_api import GENERATED_REPLY, REVISED_ANSWERS_REPLY, FakeAI, _approve, _setup_user
 
 from job_pipeline import apply, packet_api
 from job_pipeline.db import JobDB
@@ -124,7 +124,7 @@ def test_a_queued_run_refuses_the_write_before_any_ai_call(packet, route):
 @pytest.mark.parametrize("route", ROUTES)
 def test_a_run_that_starts_during_the_ai_call_refuses_the_write(packet, route, during):
     folder, job_id, packet_dir = packet
-    assert packet_api.approve_packet(folder, {"job_id": job_id})[0] == HTTPStatus.OK
+    assert _approve(folder, job_id)[0] == HTTPStatus.OK
     seen: dict = {}
 
     def ai(prompt, web=False, task=None):
@@ -165,9 +165,7 @@ def test_approve_waits_for_a_run_on_the_packet(packet, held):
     folder, job_id, packet_dir = packet
     if held == "lock":
         (packet_dir / apply.LOCK).touch()
-    status, _ = packet_api.approve_packet(
-        folder, {"job_id": job_id}, working=lambda _: held == "queued"
-    )
+    status, _ = _approve(folder, job_id, working=lambda _: held == "queued")
     assert status == HTTPStatus.CONFLICT
     assert packet_api.preview_packet(folder, {"job_id": job_id})[1]["approved"] is False
 

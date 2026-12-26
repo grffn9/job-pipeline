@@ -9,7 +9,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 import pytest
-from test_packet_api import GENERATED_REPLY, FakeAI, _assert_no_paths, _setup_user
+from test_packet_api import GENERATED_REPLY, FakeAI, _approve, _assert_no_paths, _setup_user
 
 from job_pipeline import ai_adapters, ai_usage, apply, packet_api, router
 from job_pipeline.onboarding import Onboarding
@@ -277,7 +277,7 @@ def test_tailor_builds_the_packet_from_the_upload_and_it_flows_into_preview_and_
     packet_dir = next((folder / "applications").iterdir())
     assert preview["approved"] is False
 
-    status, approved = packet_api.approve_packet(folder, {"job_id": job_id})
+    status, approved = _approve(folder, job_id)
     assert status == HTTPStatus.OK and approved["approved"] is True
     status, archive = packet_api.download_archive(folder, {"job_id": job_id})
     assert status == HTTPStatus.OK
@@ -472,7 +472,7 @@ def test_custom_questions_merge_with_extracted_ones_without_duplicates(tmp_path)
     folder, job_id = _setup_user(tmp_path, "alice")
     packet_dir = seed_packet(tmp_path, folder, job_id)
     assert "Why Acme?" in (packet_dir / "answers.md").read_text(encoding="utf-8")
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
 
     ai = questions_ai(("What is your biggest strength?", "Shipping reliable systems."))
     status, body = ask(

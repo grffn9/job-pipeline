@@ -65,12 +65,13 @@ from . import (
 )
 from .db import DBError, JobDB, JobNotFound, NoDatabase
 from .llm import AI_SETUP_REQUIRED, NO_AI, AISetupRequired, LLMError, extract_json
-from .previews import ApprovalRequired, Previews, answer_sections
+from .previews import ApprovalRequired, PacketChanged, Previews, answer_sections
 
 __all__ = [
     "APPROVAL_REQUIRED",
     "ENDPOINTS",
     "NO_AI",
+    "PACKET_CHANGED",
     "PACKET_MISSING",
     "POSTING_MISSING",
     "REVISABLE",
@@ -95,6 +96,7 @@ log = logging.getLogger(__name__)
 SETUP_REQUIRED = AI_SETUP_REQUIRED  # llm.AISetupRequired: 409 {"error": NO_AI, "code": ...}
 APPROVAL_REQUIRED = "approval_required"
 PACKET_MISSING = "packet_missing"
+PACKET_CHANGED = "packet_changed"  # approve: its files aren't the ones that were shown
 POSTING_MISSING = "posting_missing"
 REVISABLE = ("resume", "letter", "answers")
 
@@ -1509,8 +1511,10 @@ def approve_packet(
     exporters: Mapping[str, pages.Exporter] | None = None,
     working: Working | None = None,
 ) -> Result:
-    """``POST /api/review/approve``: explicitly approve a job's current packet; refused (409)
-    while a run is on it, whose half-written packet nobody has read."""
+    """``POST /api/review/approve``: explicitly approve a job's packet as it was shown:
+    ``digest`` is the one its preview gave. Refused (409) while a run is on it, whose
+    half-written packet nobody has read, and once any of its files differ from that digest
+    (``PACKET_CHANGED``); without a digest nothing says what was read, so that is a 400."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1518,11 +1522,23 @@ def approve_packet(
         job_id = _id(body, "job_id")
         approved_by = _text(body, "approved_by")
         note = _text(body, "note")
+        shown = _text(body, "digest")
+        if not shown:
+            raise _BadRequest(
+                "nothing says which version you read: reload the page and read the packet again"
+            )
 
         _, packet_dir = _require_packet(root, job_id)
         cache = _previews(root, exporters=exporters)
         with _writing(root, job_id, packet_dir, working, {}):
-            state = cache.approve(packet_dir, approved_by=approved_by, note=note)
+            try:
+                state = cache.approve(packet_dir, approved_by=approved_by, note=note, shown=shown)
+            except PacketChanged as e:
+                raise _Refusal(
+                    HTTPStatus.CONFLICT,
+                    "it changed after you opened it: read the new version, then approve it",
+                    PACKET_CHANGED,
+                ) from e
         return HTTPStatus.OK, {
             "job_id": job_id,
             "packet": packet_dir.name,
