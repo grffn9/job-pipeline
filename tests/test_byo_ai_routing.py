@@ -506,7 +506,30 @@ def test_the_real_bridge_starts_claude_after_the_switch_on_the_plan_alone(
     monkeypatch.setattr(llm.shutil, "which", REAL_WHICH)  # model_backends has to find Node
     with pytest.raises(llm.LLMError) as failed:  # it only wrote down its environment
         over_openrouters_cap(tmp_path).run("p", task="classify")
-    assert said.exists(), f"claude wasn't started: {failed.value}"
+    notes = [f"no folder, plan env: started={said.exists()} {failed.value}"]
+    spec = next(b for b in router.Router.load().backends if b.id == "claude-cli")
+    for folder in (False, True):
+        if folder:
+            os.makedirs(switched, exist_ok=True)
+        for trimmed in (True, False):
+            for user in ({"keys": {}, "claudeConfigDir": switched}, None):
+                said.unlink(missing_ok=True)
+                try:
+                    model_backends.run(
+                        [model_backends.backend_to_mb(spec)],
+                        [{"id": spec.account, "label": "c", "kind": "subscription"}],
+                        "p",
+                        user=user,
+                        env=llm.claude_plan_env(spec.login) if trimmed else None,
+                    )
+                    why = "answered"
+                except model_backends.ModelBackendsError as e:
+                    why = str(e)
+                notes.append(
+                    f"folder={folder} trimmed={trimmed} user={bool(user)}: "
+                    f"started={said.exists()} {why}"
+                )
+    pytest.fail(" || ".join(notes))
     env = dict(line.split("=", 1) for line in said.read_text("utf-8").splitlines() if "=" in line)
     assert env["CLAUDE_CONFIG_DIR"] == switched
     assert KEY_OPENROUTER not in env.values()
