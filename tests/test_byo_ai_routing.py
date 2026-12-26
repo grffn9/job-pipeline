@@ -476,6 +476,7 @@ SERVER_CLAUDE = {
     "ANTHROPIC_CUSTOM_HEADERS": "x-gateway: the server's",
     "ANTHROPIC_MODEL": "the-servers-model",
     "CLAUDE_CODE_USE_BEDROCK": "1",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": "the server's refresh token",
 }
 
 
@@ -584,3 +585,24 @@ def test_the_packet_agent_still_signs_in_through_openrouter_after_the_switch(swi
     assert env.items() >= OPENROUTER_AGENT.items()
     assert env["ANTHROPIC_API_KEY"] == ""  # blank: Claude Code then uses the token
     assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"].startswith("anthropic/")
+    assert not SERVER_CLAUDE.keys() & env.keys()
+
+
+def test_a_run_loading_dotenv_brings_no_server_claude_setting_to_an_accounts_agent(
+    tmp_path, monkeypatch
+):
+    # a run is a process of its own, started with the account's environment, that then loads .env
+    monkeypatch.setattr(accounts, "check_key", lambda *a, **kw: True)
+    cred = accounts.Credential(tmp_path / "acct", SECRET)
+    cred.save(KEY_A)
+    dotenv = tmp_path / ".env"
+    server = SERVER_CLAUDE | {"ANTHROPIC_BASE_URL": "https://gateway.example.com"}
+    dotenv.write_text("".join(f"{k}={v}\n" for k, v in server.items()), encoding="utf-8")
+    run = cred.environ()
+    with monkeypatch.context() as in_run:
+        in_run.setattr(os, "environ", run)
+        cli.load_env(dotenv)
+    assert run["ANTHROPIC_BASE_URL"]  # loaded: the agent's own environment is what leaves it out
+    env = agent.child_env(run)
+    assert env["ANTHROPIC_API_KEY"] == KEY_A
+    assert not server.keys() & env.keys()

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, llm
+from job_pipeline import accounts, agent, llm
 from job_pipeline.llm import LLMError
 
 # ---------------------------------------------------------------- parse
@@ -1231,6 +1231,73 @@ def test_an_auth_token_that_isnt_the_accounts_openrouter_key_never_reaches_the_a
 ):
     env = agent.child_env(OPENROUTER_AGENT | change)
     assert "ANTHROPIC_AUTH_TOKEN" not in env and "ANTHROPIC_API_KEY" not in env
+
+
+# What the server's owner may set for their own Claude Code: each signs in, adds a header, or picks
+# the address, provider or model.
+SERVER_CLAUDE = {
+    "ANTHROPIC_CUSTOM_HEADERS": "x-gateway-key: the server's",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": "the server's refresh token",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "3",
+    "CLAUDE_CODE_CLIENT_KEY": "/etc/the-servers.key",
+    "ANTHROPIC_FOUNDRY_API_KEY": "the server's",
+    "ANTHROPIC_IDENTITY_TOKEN": "the server's",
+    "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock.example.com",
+    "ANTHROPIC_UNIX_SOCKET": "/run/the-servers.sock",
+    "CLAUDE_CODE_USE_BEDROCK": "1",
+    "CLAUDE_CODE_USE_VERTEX": "1",
+    "CLAUDE_CODE_USE_FOUNDRY": "1",
+    "CLAUDE_CODE_EXTRA_BODY": "{}",
+    "ANTHROPIC_MODEL": "the-servers-model",
+    "ANTHROPIC_SMALL_FAST_MODEL": "the-servers-model",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "the-servers-model",
+    "anthropic_betas": "the-servers-beta",  # Windows names are case-insensitive
+}
+SERVER_GATEWAY = {"ANTHROPIC_BASE_URL": "https://gateway.example.com",
+                  "ANTHROPIC_DEFAULT_SONNET_MODEL": "the-servers-model"}  # fmt: skip
+# Claude Code settings that hold nothing of the server's: every agent keeps them.
+HARMLESS = {
+    "CLAUDE_CODE_GIT_BASH_PATH": r"C:\Git\bin\bash.exe",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
+    "DISABLE_TELEMETRY": "1",
+    "HTTPS_PROXY": "http://proxy:3128",
+}
+OWN_KEY = {"PATH": "/bin", "ANTHROPIC_API_KEY": "sk-ant-own"}
+OWN_PLAN = {"PATH": "/bin", "CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+OWN_OPENROUTER = {
+    k: v
+    for k, v in OPENROUTER_AGENT.items()
+    if k not in ("JOB_PIPELINE_OWN_AI_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+}
+
+
+@pytest.mark.parametrize(
+    ("account", "gets"),
+    [
+        (OWN_KEY | {"JOB_PIPELINE_OWN_AGENT": "anthropic"}, OWN_KEY),
+        (OWN_KEY, OWN_KEY),  # an older run's environment, with no OWN_AGENT_VAR
+        (OWN_PLAN | {"JOB_PIPELINE_OWN_AGENT": "claude"}, OWN_PLAN),
+        (OPENROUTER_AGENT | {"JOB_PIPELINE_OWN_AGENT": "openrouter"}, OWN_OPENROUTER),
+    ],
+    ids=["key", "older-key", "plan", "openrouter"],
+)
+def test_on_an_accounts_own_ai_the_agent_gets_none_of_the_servers_claude_settings(
+    windows, account, gets
+):
+    server = SERVER_CLAUDE | SERVER_GATEWAY | HARMLESS
+    env = agent.child_env(server | {"JOB_PIPELINE_OWN_AI_KEY": "1"} | account)
+    assert env == gets | HARMLESS
+
+
+def test_the_servers_own_agent_keeps_the_servers_claude_settings(windows):
+    server = SERVER_CLAUDE | SERVER_GATEWAY | HARMLESS | {"CLAUDE_CODE_OAUTH_TOKEN": "its sign-in"}
+    assert agent.child_env(server) == server
+
+
+def test_the_openrouter_agent_keeps_everything_the_account_signs_in_with():
+    sets = {"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", *accounts.OPENROUTER_AGENT_MODELS}
+    assert sets == agent.OPENROUTER_CLAUDE_ENV
 
 
 def test_on_own_keys_without_anthropic_or_openrouter_no_agent_runs():

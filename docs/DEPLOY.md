@@ -49,7 +49,9 @@ PDF check. It signs in to your Claude subscription, never an API key. On any mac
 to Claude Code, run `claude setup-token` and put the token it prints in `.env` as
 `CLAUDE_CODE_OAUTH_TOKEN`. The token lasts a year; treat it like a password. Without it Apply
 fails with "isn't signed in". With it, Claude Code also becomes one of the models the AI steps
-may use.
+may use. Other Claude Code settings you give the server, such as a gateway's `ANTHROPIC_BASE_URL`
+and `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, Bedrock or Vertex, or a model
+name, reach your own Apply agent but never one that builds packets on an account's own AI.
 
 The agent's shell runs in Claude Code's OS sandbox (`JOB_PIPELINE_AGENT_SANDBOX=on`, the
 compose default): bubblewrap, which the image includes, gives each command its own process
