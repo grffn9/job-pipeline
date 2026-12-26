@@ -702,12 +702,12 @@ def parse_answers(text: str, count: int) -> list[str]:
 
 
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
-_ANSWER_RE = re.compile(r"^## (\d+)\. ", re.M)
 
 
 def _last_answer(text: str) -> int:
-    """The number of answers.md's last question ("## 2. ..."); 0 when it has none."""
-    return max((int(n) for n in _ANSWER_RE.findall(text)), default=0)
+    """The number of answers.md's last question ("## 2. ..."); 0 when it has none. A heading
+    inside a fenced draft is part of that draft, not a question."""
+    return max((s["number"] for s in answer_sections(text.split("\n"))), default=0)
 
 
 _QUESTION_RE = re.compile(r"^## \d+\. (.+)$", re.M)
@@ -1180,8 +1180,8 @@ def _other_materials(materials: str | list[str]) -> list[str]:
 
 def _letter_status(materials: str | list[str], want: bool) -> str:
     need = letter_need(materials)
-    if want:
-        return f"written ({need})"
+    if want:  # one the posting doesn't ask for is there because you added it (add)
+        return f"written ({'added from the review' if need == 'none' else need})"
     if need == "optional":
         return "optional and not written (use --optional-letters)"
     return "not needed"
@@ -1282,8 +1282,8 @@ def build(
     entry is the company's sources.yaml entry (posting.lookup). A .lock file keeps a second
     run out of the folder meanwhile, and row is read again once it is held, so a job built or
     marked applied since the command read it is skipped. On failure the folder is kept as it
-    is, with the agent's logs in .work/, and the job keeps its status; a failed rebuild also
-    gets its last packet back.
+    is, with the agent's logs in .work/, and the job keeps its status; a job that had a packet,
+    a ready one or one set back to new, also gets that packet back.
 
     survey (see survey_source) gives the resume sources from the setup survey's uploads
     instead of resume_dir, and drafts the cover letter template once when it was skipped.
@@ -1329,7 +1329,7 @@ def build(
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:  # e.g. no agent CLI
         out.message = str(e)
     finally:  # also on Ctrl+C or an error that ends the whole command
-        if job.rebuilding and out.status != "built" and (stuck := job.put_back()):
+        if job.had_packet and out.status != "built" and (stuck := job.put_back()):
             old = job.moved[0][1].parent.name
             out.message = (
                 f"{out.message}; the last packet is still in {old}/: couldn't restore "
@@ -1495,15 +1495,26 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         if earlier is None:
             out.message = f"there's no earlier {label} to go back to"
             return out
-        file = earlier.name.partition("-")[2]  # its own name, for a piece no longer there
+        n, _, file = earlier.name.partition("-")  # its own name, for a piece no longer there
+        # one kept from before the piece was added: this takes the added one out again
+        unadded = int(n) <= _added_over(folder).get(piece, {}).get("version", 0) and was_added(
+            folder, piece
+        )
         try:
             os.replace(earlier, folder / file)
         except OSError:
             out.message = f"couldn't put the earlier {label} back (is {file} open in Word?)"
             return out
         day = (today or date.today()).isoformat()
+        note = f"- {day} {piece}: undid the last change"
+        if unadded:
+            note = f"- {day} removed the {label}: undid adding it, so the earlier one is back"
+            try:
+                _drop_checked(folder, piece)
+            except OSError:
+                out.flags.append(f"couldn't take the added {label} out of {CHECKED}")
         try:
-            _add_revisions(folder, row, [f"- {day} {piece}: undid the last change"])
+            _add_revisions(folder, row, [note])
         except OSError:
             out.flags.append(f"couldn't note the undo in {NOTES}")
         try:
@@ -1637,8 +1648,12 @@ def _renamed_record(text: str, names: dict[str, str]) -> str:
     except (ValueError, RecursionError):
         return text
     items = record.get("documents") if isinstance(record, dict) else None
+    items = list(items) if isinstance(items, list) else []
+    added = record.get("added") if isinstance(record, dict) else None
+    for noted in added.values() if isinstance(added, dict) else ():  # _added_over
+        items.append(noted.get("checked") if isinstance(noted, dict) else None)
     changed = False
-    for item in items if isinstance(items, list) else []:
+    for item in items:
         if isinstance(item, dict) and isinstance(item.get("file"), str) and item["file"] in names:
             item["file"], changed = names[item["file"]], True
     return json.dumps(record, indent=2) + "\n" if changed else text
@@ -1654,7 +1669,8 @@ _ADDED_RE = re.compile(
 def was_added(folder: Path, piece: str) -> bool:
     """Whether piece (REVISABLE) of this packet folder is one add wrote, from the review: the
     last line notes.md's Revisions list has for it says it was added, not removed, and the
-    file is there. A rebuild starts a new notes.md, so what it writes never counts."""
+    file is there. A rebuild starts a new notes.md, so what it writes never counts; an
+    --essays-only one carries over the lines for the documents it keeps."""
     if piece not in REVISABLE or not plain_file(folder / piece_file(folder, piece)):
         return False
     try:
@@ -1669,28 +1685,80 @@ def was_added(folder: Path, piece: str) -> bool:
     return last == "added"
 
 
-def _drop_checked(folder: Path, piece: str) -> None:
-    """Take piece's entry out of the packet's CHECKED record, so --essays-only never reuses a
-    document that is gone."""
-    path = folder / CHECKED
+# The Revisions lines for the resume or the letter: added or removed whole, revised or undone.
+_DOCUMENT_REVISION_RE = re.compile(
+    r"- \d{4}-\d{2}-\d{2} (?:(?:added|removed) the (?:resume|cover letter)(?::|$)"
+    r"|(?:resume|letter): )"
+)
+
+
+def _document_revisions(folder: Path) -> list[str]:
+    """The lines of notes.md's Revisions list for the resume and the letter, each with what it
+    flagged: what an --essays-only run, which keeps those two, carries into its new notes.md."""
     try:
-        found = json.loads(read_plain(path))
-    except FileNotFoundError:
-        return
-    except (ValueError, RecursionError):  # a damaged record: --essays-only ignores it anyway
-        return
-    items = found.get("documents") if isinstance(found, dict) else None
+        notes = read_plain(folder / NOTES)
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return []
+    lines, keep = [], False
+    for line in notes.partition("\n## Revisions\n")[2].splitlines():
+        if not line.startswith("  "):  # not a flag of the entry above it
+            keep = _DOCUMENT_REVISION_RE.match(line) is not None
+        if keep:
+            lines.append(line)
+    return lines
+
+
+def _checked_record(folder: Path) -> dict:
+    """The packet's CHECKED record, {} when there is none or it is damaged."""
+    try:
+        found = json.loads(read_plain(folder / CHECKED))
+    except (OSError, ValueError, RecursionError):  # --essays-only ignores it too
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _added_over(folder: Path) -> dict[str, dict]:
+    """What add noted in CHECKED for each piece it wrote where the packet had kept an earlier one
+    ("generate" can leave a letter out): {piece: {"version": the newest version kept by then,
+    "checked": the earlier one's entry}}."""
+    found = _checked_record(folder).get("added")
+    return {
+        piece: noted
+        for piece, noted in (found.items() if isinstance(found, dict) else ())
+        if isinstance(noted, dict) and type(noted.get("version")) is int
+    }
+
+
+def _save_added_over(folder: Path, added: dict[str, dict]) -> None:
+    """Put added, as _added_over reads it, in CHECKED, which is written only if that changes."""
+    if added != _added_over(folder):
+        record = _checked_record(folder)
+        record.pop("added", None)
+        record |= {"added": added} if added else {}
+        _write_plain(folder / CHECKED, json.dumps(record, indent=2) + "\n")
+
+
+def _drop_checked(folder: Path, piece: str) -> None:
+    """Take piece, one add wrote, out of the packet's CHECKED record, so --essays-only never
+    reuses a document that is gone; the entry of the earlier one it was added over goes back."""
+    record, added = _checked_record(folder), _added_over(folder)
+    noted, items = added.pop(piece, None), record.get("documents")
     if not isinstance(items, list):
-        return
+        items = []
     kept = [i for i in items if not (isinstance(i, dict) and i.get("kind") == piece)]
-    if len(kept) != len(items):
-        path.write_text(json.dumps({**found, "documents": kept}, indent=2) + "\n", "utf-8")
+    if noted and isinstance(noted.get("checked"), dict):
+        kept.append(noted["checked"])
+    if noted or len(kept) != len(items):
+        new = {k: v for k, v in record.items() if k != "added"} | {"documents": kept}
+        new |= {"added": added} if added else {}
+        _write_plain(folder / CHECKED, json.dumps(new, indent=2) + "\n")
 
 
 def remove(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
     """Delete one piece of a job's built packet that add wrote (was_added), from the page's
     review, with the versions its revisions kept, and note the removal in notes.md; a piece
-    the build wrote is never removed. Outcome "removed", or "failed" with why (the packet is
+    the build wrote is never removed, nor an earlier one kept from before the add, which undo
+    still puts back. Outcome "removed", or "failed" with why (the packet is
     then as it was)."""
     out = Outcome(row["id"], "failed")
     if piece not in REVISABLE:
@@ -1717,13 +1785,14 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
                 "with the packet"
             )
             return out
+        before = _added_over(folder).get(piece, {}).get("version", 0)
         try:
             (folder / file).unlink()
         except OSError:
             out.message = f"couldn't remove the {label} (is {file} open in Word?)"
             return out
         for n, kept in _versions(folder):
-            if kept.name == f"{n}-{file}":
+            if n > before and kept.name == f"{n}-{file}":
                 kept.unlink(missing_ok=True)
         try:
             (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
@@ -1918,6 +1987,8 @@ class _Job:
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
     found: str | None = None  # adding a document the form also asks for: what it asks (add)
     drafted: list[str] = field(default_factory=list)  # the questions answers.md had (add)
+    letter_added: bool = False  # --essays-only: the letter kept is one add wrote (was_added)
+    revisions: list[str] = field(default_factory=list)  # and the kept documents' notes.md lines
 
     @property
     def id(self) -> int:
@@ -1930,6 +2001,12 @@ class _Job:
     @property
     def rebuilding(self) -> bool:
         return self.row.get("status") == "ready"
+
+    @property
+    def had_packet(self) -> bool:
+        """Whether what move_aside moves is the job's packet: a ready job's, or one built before
+        the job was set back to new, and not what a build that never finished left there."""
+        return self.rebuilding or self.row.get("packet") == self.name
 
     def recheck(self) -> str:
         """Read the row again now the folder is locked: the command read it before building
@@ -1946,10 +2023,10 @@ class _Job:
         return f"its status is now {status}"
 
     def put_back(self) -> list[str]:
-        """Undo move_aside after a rebuild that didn't finish, so the job's packet is the one
-        it had. This run's failed documents go to .work/ for inspection. Each file is tried on
-        its own, since Word may hold one open, and old-N goes only once all are back. The
-        names that couldn't be restored."""
+        """Undo move_aside after a build that didn't finish, for a job that had_packet, so its
+        packet is the one it had. This run's failed documents go to .work/ for inspection. Each
+        file is tried on its own, since Word may hold one open, and old-N goes only once all are
+        back. The names that couldn't be restored."""
         stuck = []
         for was, now in self.moved:
             try:
@@ -1974,8 +2051,12 @@ class _Job:
         """Move an earlier attempt's documents, their record and notes, and the applications/
         folder a prompt may have saved some under, into the next old-N folder, so only what
         this run writes can pass the checks (and a rebuild keeps the last packet). With
-        --essays-only just the notes and answers move: the documents are reused in place."""
+        --essays-only just the notes and answers move: the documents are reused in place, and
+        what the notes say of their revisions is read for the new ones."""
         whole = not self.opts.essays_only
+        if not whole:  # read before notes.md moves
+            self.letter_added = was_added(self.folder, "letter")
+            self.revisions = _document_revisions(self.folder)
         items = sorted(
             p
             for p in self.folder.iterdir()
@@ -2085,9 +2166,10 @@ class _Job:
         want = wants_letter(materials, self.opts.optional_letters)
         docs = [("resume", resume)]
         if only:
-            # an optional letter the last build wrote is reused even without --optional-letters
+            # an optional letter the last build wrote is reused even without --optional-letters,
+            # and one you added whether or not the form has a field for it
             kept = "letter" in record and plain_file(self.folder / letter)
-            want = want or (kept and letter_need(materials) != "none")
+            want = want or (kept and (self.letter_added or letter_need(materials) != "none"))
             docs += [("letter", letter)] if want else []
             for kind, file in docs:
                 self._reuse(record, kind, file)
@@ -2628,6 +2710,13 @@ class _Job:
         path = self.folder / file
         more = piece == "answers" and plain_file(path)  # more questions, after those there
         before = self.folder / WORK / f"before-{file}"
+        # noted with the piece, so remove takes only it and its own versions
+        added = _added_over(self.folder)
+        if not more:
+            added.pop(piece, None)
+            if earlier_version(self.folder, piece) is not None:
+                newest = max(n for n, _ in _versions(self.folder))
+                added[piece] = {"version": newest, "checked": self._read_checked().get(piece)}
         saved = False  # whether before holds the answers.md there was, to put back on a failure
         try:
             if more:
@@ -2662,6 +2751,7 @@ class _Job:
             else:
                 lines = [f"- {self.today.isoformat()} added the {REVISABLE[piece]}"]
                 lines[0] += f": {what}" if what else ""
+            _save_added_over(self.folder, added)  # _make's record starts without it
             _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
             if more:  # Undo last change takes the new questions back off
                 _keep_version(self.folder, file, before)
@@ -2849,6 +2939,8 @@ class _Job:
                     heading += " (second run to fit it)"
                 seen.add(kind)
                 lines += [f"### {heading}", "", said, ""]
+        if self.revisions:
+            lines += ["", "## Revisions", "", *self.revisions]
         _write_plain(self.folder / NOTES, "\n".join(lines).rstrip() + "\n")
 
     def _mark_ready(self) -> None:
