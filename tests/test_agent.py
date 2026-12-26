@@ -504,7 +504,23 @@ def test_the_sandboxed_shell_reads_no_other_agents_files_or_runs(on_path, posix,
     files = _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["filesystem"]
     for hidden in ("~/.codex", "~/.gemini", "~/.copilot", str(tmp_path)):
         assert hidden in files["denyRead"]
+    assert {"~/.claude", "~/.claude.json"} < set(files["denyRead"])  # nor claude's own
     assert files["allowRead"] == files["allowWrite"] == [str(tmp_path / "agent-uv")]
+
+
+def test_the_sandboxed_shell_cannot_read_a_claude_folder_set_elsewhere(
+    on_path, posix, tmp_path, monkeypatch
+):
+    def denied():
+        argv = agent.headless_argv(agent.AgentSpec("claude"))
+        return _settings(argv)["sandbox"]["filesystem"]["denyRead"]
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    usual = denied()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "plan"))
+    assert set(denied()) - set(usual) == {str((tmp_path / "plan").resolve())}
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(Path.home()))  # hiding it would hide python and uv
+    assert denied() == usual
 
 
 def test_private_paths_reach_the_sandbox_as_absolute_paths(on_path, posix, tmp_path, monkeypatch):

@@ -328,12 +328,10 @@ SANDBOX_DENY_READ = ("~/.ssh", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.con
                      "~/.pypirc", "~/.npmrc")  # fmt: skip
 
 
-# The other agents' sign-ins and sessions: hidden from claude's shell, and from copilot, which
-# needs its own folder but none of claude's. (Not ~/.claude from claude's shell: Claude Code keeps
-# files of its own there that its shell may need.)
-_AGENT_FOLDERS = ("~/.codex", "~/.gemini")
-CLAUDE_DENY_READ = (*_AGENT_FOLDERS, "~/.copilot")
-OTHER_AGENTS = ("~/.claude", "~/.claude.json", *_AGENT_FOLDERS)
+# The agents' sign-ins and sessions: OTHER_AGENTS is hidden from copilot, which needs its own
+# folder, and with that one too from claude's shell. Claude Code reads its own outside its sandbox.
+OTHER_AGENTS = ("~/.claude", "~/.claude.json", "~/.codex", "~/.gemini")
+CLAUDE_DENY_READ = (*OTHER_AGENTS, "~/.copilot")
 
 
 def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
@@ -359,12 +357,21 @@ def agent_uv_cache() -> Path:
     return Path.home() / ".cache" / "job-pipeline" / "agent-uv"
 
 
+def _claude_home() -> list[str]:
+    """CLAUDE_CONFIG_DIR, where Claude Code then keeps its sign-in and sessions, if it is set. Not
+    one that holds the home folder: without that no command could run."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if not folder or Path.home().resolve().is_relative_to(real := Path(folder).resolve()):
+        return []
+    return [str(real)]
+
+
 def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -> dict:
     """Claude Code settings (passed with --settings) that run every shell command the agent
     starts, and their children, in the OS sandbox: writes only to the working folder (the
     packet), its temp folder and its own uv cache, network only to SANDBOX_DOMAINS, no reads of
-    common credential stores, the other agents' folders, other runs' folders (beside the uv
-    cache) or the `private` paths (apply.private_roots: every account's
+    common credential stores, the agents' folders (Claude Code's own too), other runs'
+    folders (beside the uv cache) or the `private` paths (apply.private_roots: every account's
     files, the packets, the project's .env and the server's own database, runs, prefs and
     applicant files), and no retrying a command outside it. The uv cache and the run's
     own `packet` are read again with allowRead, which wins inside a denied
@@ -376,7 +383,7 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     cache.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
     files: dict[str, list[str]] = {
         "allowWrite": [str(cache)],
-        "denyRead": [*SANDBOX_DENY_READ, *CLAUDE_DENY_READ, str(cache.parent),
+        "denyRead": [*SANDBOX_DENY_READ, *CLAUDE_DENY_READ, *_claude_home(), str(cache.parent),
                      *(str(Path(p).resolve()) for p in private)],
         "allowRead": [str(cache)],
     }  # fmt: skip

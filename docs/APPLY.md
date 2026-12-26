@@ -123,20 +123,20 @@ limits back it up:
   (and its journal), runs folder, prefs and applicant files (`JOB_PIPELINE_DB`, `JOB_PIPELINE_RUNS`,
   `JOB_PIPELINE_PREFS`, `JOB_PIPELINE_APPLICANT`, else `jobs.db`, `runs/`, `prefs.yaml` and
   `applicant.yaml`, plus any `--db` or `--prefs` given; a ui account's run is kept from both its own
-  and the server's): of those it reads only the packet it is building. Nor can it read the other
-  agents' sign-ins and sessions (`~/.codex`, `~/.gemini`, `~/.copilot`) or their runs' folders in
-  `~/.cache/job-pipeline`, where only the uv cache is open to it. Claude's own folder (`~/.claude`)
-  stays readable. `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux bubblewrap
-  can only hide a file that exists when the run starts, so one of those files first written during
-  the run (a database journal, say) stays readable, while a new file inside a denied folder stays
-  hidden. If it can't start, the run stops rather than going ahead without it: on Linux, apply
-  checks bubblewrap first and says why. The container runs it too, under the repo's own seccomp
-  profile ([docs/DEPLOY.md](DEPLOY.md)).
-  [tests/test_claude_sandbox.py](../tests/test_claude_sandbox.py) tries it with the real CLI and a
-  stand-in for Anthropic's API, on Linux and macOS (CI runs it). LibreOffice can't start inside it,
-  which is one reason the one-page check runs outside the agent. `JOB_PIPELINE_AGENT_SANDBOX=off`
-  turns it off. There is no sandbox on Windows or for `--interactive` sessions (you approve what
-  runs). Copilot has one of a different kind, below.
+  and the server's): of those it reads only the packet it is building. Nor can it read the agents'
+  sign-ins and sessions (`~/.codex`, `~/.gemini`, `~/.copilot` and Claude Code's own `~/.claude`,
+  `~/.claude.json` or `CLAUDE_CONFIG_DIR`, unless that is set to hold your home folder) or their
+  runs' folders in `~/.cache/job-pipeline`, where only the uv cache is open to it.
+  `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux bubblewrap can only hide a
+  file that exists when the run starts, so one of those files first written during the run (a
+  database journal, say) stays readable, while a new file inside a denied folder stays hidden. If it
+  can't start, the run stops rather than going ahead without it: on Linux, apply checks bubblewrap
+  first and says why. The container runs it too, under the repo's own seccomp profile
+  ([docs/DEPLOY.md](DEPLOY.md)). [tests/test_claude_sandbox.py](../tests/test_claude_sandbox.py)
+  tries it with the real CLI and a stand-in for Anthropic's API, on Linux and macOS (CI runs it).
+  LibreOffice can't start inside it, which is one reason the one-page check runs outside the agent.
+  `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows or for
+  `--interactive` sessions (you approve what runs). Copilot has one of a different kind, below.
 
 **Ubuntu**: recent releases load an AppArmor profile, `bwrap-userns-restrict`, under which bubblewrap
 starts but every command in claude's sandbox fails. Apply's check finds that and stops before the
