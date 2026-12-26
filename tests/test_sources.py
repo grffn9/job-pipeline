@@ -19,6 +19,7 @@ from job_pipeline.sources import (
     greenhouse,
     lever,
     oracle_hcm,
+    smartrecruiters,
     workable,
     workday,
 )
@@ -797,6 +798,55 @@ def test_eightfold_reads_every_location_once(monkeypatch, location, locations, e
 )
 def test_eightfold_workplace_from_work_location_option(monkeypatch, option, workplace):
     assert eightfold_job(monkeypatch, work_location_option=option).workplace == workplace
+
+
+# ---------------------------------------------------------------- smartrecruiters
+
+
+def sr_location(**flags):
+    return {"city": "Boston", "country": "us", "fullLocation": "Boston, MA, United States"} | flags
+
+
+SR_WORKPLACES = pytest.mark.parametrize(
+    ("flags", "workplace"),
+    [
+        ({"remote": True, "hybrid": False}, "remote"),
+        ({"remote": False, "hybrid": True}, "hybrid"),
+        ({"remote": True, "hybrid": True}, "hybrid"),
+        ({"remote": False, "hybrid": False}, ""),  # no flag says onsite, so it stays unknown
+        ({}, ""),
+    ],
+)
+
+
+@SR_WORKPLACES
+def test_smartrecruiters_list_flags_set_the_workplace(monkeypatch, flags, workplace):
+    posting = {"id": "744", "name": "ML Engineer", "location": sr_location(**flags)}
+    listing = {"totalFound": 1, "content": [posting]}
+    monkeypatch.setattr(smartrecruiters, "get_json", FakeHTTP(listing))
+    [job] = smartrecruiters.fetch({"company": "acme"}, ["ml"])
+    assert (job.location, job.workplace) == ("Boston, MA, United States", workplace)
+
+
+@SR_WORKPLACES
+def test_smartrecruiters_describe_sets_the_workplace(monkeypatch, flags, workplace):
+    detail = {
+        "location": sr_location(**flags),
+        "jobAd": {"sections": {"jobDescription": {"text": "<p>Build models.</p>"}}},
+    }
+    monkeypatch.setattr(smartrecruiters, "get_json", FakeHTTP(detail))
+    job = Job(company="Acme", title="ML Engineer", url="", location="", source="smartrecruiters",
+              job_id="sr:acme:744")  # fmt: skip
+    assert smartrecruiters.describe(job, {"company": "acme"}).strip() == "Build models."
+    assert job.workplace == workplace
+
+
+def test_smartrecruiters_describe_without_flags_keeps_the_listed_workplace(monkeypatch):
+    monkeypatch.setattr(smartrecruiters, "get_json", FakeHTTP({"jobAd": {"sections": {}}}))
+    job = Job(company="Acme", title="ML Engineer", url="", location="", source="smartrecruiters",
+              job_id="sr:acme:744", workplace="remote")  # fmt: skip
+    smartrecruiters.describe(job, {"company": "acme"})
+    assert job.workplace == "remote"
 
 
 # ---------------------------------------------------------------- workable

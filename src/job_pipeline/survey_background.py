@@ -14,6 +14,7 @@ from . import onboarding
 
 LIMIT = 8_000
 SKILLS_LIMIT = 1_000  # characters of the skills line: each experience can list many
+LONGEST_WORD = 100  # a longer run without spaces may be cut inside
 
 
 def read(folder: Path, limit: int = LIMIT) -> str:
@@ -36,7 +37,25 @@ def from_answers(answers: Mapping[str, object], limit: int = LIMIT) -> str:
         parts.append("\n\n".join(["Experiences:", *shared(entries, room)]))
     if extra := _text(answers.get("extra")):
         parts.append(f"Also: {extra}")
-    return "\n\n".join(parts)[:limit].strip()
+    return cut("\n\n".join(parts), limit).strip()
+
+
+def cut(text: str, limit: int) -> str:
+    """text, or as much of it as fits in limit characters with "…" after it, ending at a whole
+    word: half a figure reads as another figure. Only a run with no spaces that is most of the
+    text, like a paragraph of Japanese, is cut inside, and then never within a number."""
+    if len(text) <= limit:
+        return text
+    if limit < 1:
+        return ""
+    head = text[: limit - 1]
+    if head and not head[-1].isspace() and not text[limit - 1].isspace():
+        word = head.split()[-1]
+        if len(word) > max(limit // 2, LONGEST_WORD):
+            head = head.rstrip("0123456789.,")
+        else:
+            head = head[: -len(word)]
+    return head.rstrip() + "…"
 
 
 def _text(value: object) -> str:
@@ -60,7 +79,7 @@ def _education(answers: Mapping[str, object]) -> str:
 
 def _skills(answers: Mapping[str, object]) -> str:
     skills = ", ".join(onboarding.skills_answered(dict(answers)))
-    return f"Skills: {skills[:SKILLS_LIMIT]}" if skills else ""
+    return f"Skills: {cut(skills, SKILLS_LIMIT)}" if skills else ""
 
 
 def _experience(item: object) -> str:
@@ -71,13 +90,13 @@ def _experience(item: object) -> str:
     where = ", ".join(
         p for p in (_text(item.get("company")), onboarding.experience_dates(item)) if p
     )
-    lines = [title, where, f"Skills used: {skills[:SKILLS_LIMIT]}" if skills else "", about]
+    lines = [title, where, f"Skills used: {cut(skills, SKILLS_LIMIT)}" if skills else "", about]
     return "\n".join(line for line in lines if line)
 
 
 def shared(texts: list[str], room: int) -> list[str]:
     """texts cut to fit room characters together: a short one stays whole, and what it doesn't
-    need goes to the longer ones."""
+    need goes to the longer ones, each cut as cut does."""
     share = 0
     for left, size in zip(range(len(texts), 0, -1), sorted(map(len, texts)), strict=True):
         share = max(room, 0) // left
@@ -85,4 +104,4 @@ def shared(texts: list[str], room: int) -> list[str]:
             break
         room -= size
         share = size
-    return [t[:share].rstrip() for t in texts]
+    return [cut(t, share) for t in texts]

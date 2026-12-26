@@ -151,7 +151,8 @@ minutes for answers, then goes on without them and says so in the review.
 list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
-does, and the review shows the new version. Each revision keeps the version it replaced in the
+does (blanks left to fill; for essay answers also one over its limit or left without a draft), and
+the review shows the new version. Each revision keeps the version it replaced in the
 packet's `old-revisions/` folder (the last 10 for each piece; the oldest is deleted when an
 11th is kept): **Undo last change** puts it back (and notes the undo in notes.md), one change
 at a time, as does `job-pipeline revise <id> resume|letter|answers --undo`; a rebuild moves those versions aside with the last packet, and
@@ -171,7 +172,9 @@ told not to repeat, with each new one's length against its limit (`job-pipeline 
 The review's own packet builder (build or tailor the packet, revise a piece, answer your questions)
 keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
 does; approving covers only the version the review shows, so a packet that changed since is not
-approved and the review shows the new version to read first; a job you have marked applied, or moved further on, keeps the packet it has.
+approved and the review shows the new version to read first. For a job you
+have marked applied, or moved further on, the builder changes none of the packet's documents and
+says so.
 It writes for the job's posting: the one saved in the packet, else the one it reads again from the
 job's link, and when neither can be read it says so and writes nothing.
 Its **Revise
@@ -227,7 +230,7 @@ Every account is the same, yours included: none of them uses the `--db`, prefs o
 `applications/` the command line uses. To start an account with the jobs and packets you
 already have, copy them in once with `job-pipeline import-account EMAIL` (it reads `--db` or
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
-already has jobs or packets; the originals are left as they are).
+already has jobs (removed ones count), packets or interview prep; the originals are left as they are).
 
 **Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
 the profile is set up), gives the signed-in account a zip of its own data:
@@ -389,7 +392,9 @@ The page opens on its sign-in screen. Who signs people in is `AUTH_PROVIDER` in 
 - `app` (the default on your own computer, `APP_ENV=development`): accounts of the page's own,
   with an email and a password. The screen has **Sign in**, **Create an account** and **Use a
   reset code**; a browser stays signed in for 30 days, or until **Sign out** in the profile
-  picture's menu, and signing in again opens the same account and its jobs. The owner
+  picture's menu, and signing in again opens the same account and its jobs. If **Sign out**
+  doesn't work (the server restarted since the page was opened, say), the page stays open and
+  says so: reload it and sign out again. The owner
   (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) creates their own account first: locally with no
   code, hosted with the one-time link the server prints at start. Anyone else needs an invite
   code from the owner to create an account. `SIGN_UP=open` is no longer supported.

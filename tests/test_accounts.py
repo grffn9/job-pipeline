@@ -15,7 +15,7 @@ from threading import Barrier
 
 import pytest
 
-from job_pipeline import accounts, llm, model_backends, redact
+from job_pipeline import accounts, llm, model_backends, prep_file, redact
 from job_pipeline.db import JobDB
 from job_pipeline.file_lock import locked
 
@@ -165,6 +165,44 @@ def test_import_never_overwrites_an_account_with_jobs_or_packets(tmp_path):
     with pytest.raises(accounts.AccountError, match="already has packets"):
         accounts.import_files(paths, db, applications, prefs)
     assert not paths.db.exists()  # refused before anything was copied
+
+
+@pytest.mark.parametrize(
+    ("kept", "says"), [(0, "already has 2 removed jobs"), (1, "already has 1 job and 2 removed")]
+)
+def test_import_never_overwrites_an_accounts_removed_jobs(tmp_path, kept, says):
+    db, applications, prefs = server_files(tmp_path)
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "me@example.com"})
+    with JobDB(paths.db) as jobs:
+        with jobs.write():
+            for n in range(2 + kept):
+                jobs.insert(company="Zeta", title=f"Mine {n}", url=f"https://example.com/z{n}",
+                            notes="spoke to them")  # fmt: skip
+        for row in jobs.list()[:2]:
+            jobs.remove(row["id"], "2026-01-02")
+    with pytest.raises(accounts.AccountError, match=says):
+        accounts.import_files(paths, db, applications, prefs)
+    with JobDB(paths.db, create=False) as jobs:
+        assert [r["notes"] for r in jobs.list(removed=True)] == ["spoke to them"] * 2
+    assert not paths.applications.exists()  # refused before anything was copied
+
+
+@pytest.mark.parametrize("database", [True, False], ids=["empty database", "no database"])
+def test_import_never_leaves_old_prep_under_an_imported_job(tmp_path, database):
+    db, applications, prefs = server_files(tmp_path)
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "me@example.com"})
+    if database:
+        JobDB(paths.db).close()
+    prep = paths.folder / "interview_prep.json"
+    prep_file.write(prep, {"job-1": {"questions": ["Why Zeta?"]}})
+    with pytest.raises(accounts.AccountError, match="already has interview prep"):
+        accounts.import_files(paths, db, applications, prefs)
+    assert prep_file.read(prep) == {"job-1": {"questions": ["Why Zeta?"]}}
+    assert paths.db.exists() == database and not paths.applications.exists()
+    prep_file.write(prep, {})  # what is left once each job's prep was dropped with its job
+    accounts.import_files(paths, db, applications, prefs)
+    with JobDB(paths.db, create=False) as jobs:
+        assert [r["title"] for r in jobs.list()] == ["AI Engineer"]
 
 
 def test_import_skips_what_the_server_does_not_have(tmp_path):
