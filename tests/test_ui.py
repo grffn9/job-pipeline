@@ -7137,6 +7137,21 @@ def test_import_account_refuses_an_account_with_jobs(tmp_path, capsys):
     assert "already has 1 job" in capsys.readouterr().out
 
 
+def test_import_account_says_why_it_refuses_an_account_whose_jobs_are_all_removed(tmp_path, capsys):
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        insert(db, title="My old job")
+    folder = folder_of({"email": "me@example.com"})
+    with JobDB(folder / "jobs.db") as db:
+        insert(db, title="Removed here")
+        db.remove(1, "2026-01-02")
+    assert cli.main(["import-account", "me@example.com", "--db", str(db_path)]) == 1
+    out = capsys.readouterr().out
+    assert "already has 1 removed job in" in out and "nothing was copied" in out
+    with JobDB(folder / "jobs.db", create=False) as db:
+        assert [r["title"] for r in db.list(removed=True)] == ["Removed here"]
+
+
 def test_import_account_needs_an_email(capsys):
     assert cli.main(["import-account", "not-an-email"]) == 2
     out = capsys.readouterr().out
