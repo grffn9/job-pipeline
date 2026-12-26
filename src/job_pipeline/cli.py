@@ -2636,7 +2636,9 @@ def cmd_ui(args) -> int:
         )
 
     app = ui.App(
-        workspace_for=ui.Workspaces(build),
+        workspace_for=ui.Workspaces(
+            build, folder=lambda user: accounts.own_paths(profiles, user).folder
+        ),
         suggest=suggest,
         suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
         classify_company=lambda name, own_ai=None: llm.classify_company(

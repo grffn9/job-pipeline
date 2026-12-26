@@ -205,7 +205,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `AI_PLANS_KEY` for the ai-plans service, the `ownOnly` `plans` backend in `ai_models.yaml`, which
   takes only tasks with no web search or tools and never runs on a key set for the server); `service_tokens.py` keeps that token from every
   process the app starts; `job-pipeline import-account` copies existing files into one account,
-  `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's
+  `remove-account` deletes one (never `OWNER_EMAIL`'s; the same identity's next folder is
+  `profiles/<key>-2/`, counted in `profiles/<key>.removed`, so a running server's old `Workspace`
+  and runs never touch it: always get the folder from `accounts.own_paths`), `ui.account_archive` is the page's
   Download my data zip, `--account EMAIL` points a CLI command at an existing account's files
   (`accounts.existing`, `cli._account_environ`), and `job-pipeline accounts` lists them from each
   folder's `account.json`. Every ui request works only on `Handler._ws()`, the signed-in account's

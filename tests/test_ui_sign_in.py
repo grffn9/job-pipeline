@@ -3,17 +3,19 @@ the first thing a visitor sees, accounts are made and signed in to there, and th
 manages everyone else's from the Account page."""
 
 import http.client
+import io
 import json
 import re
 import threading
 import time
+import zipfile
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
 
 import pytest
-from test_ui import FakeFetch, FakeLaunch
+from test_ui import FakeFetch, FakeLaunch, FakeServer, set_up_profile
 
-from job_pipeline import accounts, cli, onboarding, ui
+from job_pipeline import accounts, cli, link_check, onboarding, ui
 from job_pipeline.auth import users
 from job_pipeline.auth.mailer import NOT_SENT, MailError
 from job_pipeline.auth.users import UserStore
@@ -750,3 +752,163 @@ def test_remove_account_waits_until_the_sign_in_is_off_then_removes_it_too(monke
     assert cli.main(["remove-account", "pat@example.com", "--yes"]) == 0
     assert not paths.folder.exists()
     assert store.listing()["users"] == []  # it can't be turned back on into an empty folder
+
+
+# --- an account removed while the server runs, then invited again ---
+
+PAT = "pat@example.com"
+
+
+@pytest.fixture
+def running(monkeypatch):
+    """`job-pipeline ui` itself, with its own sign-in: each process its runs would start is a
+    FakeLaunch, and every link it checks is dead."""
+    monkeypatch.setenv("AUTH_PROVIDER", "app")
+    monkeypatch.setenv("OWNER_EMAIL", OWNER)
+    launch, apps = FakeLaunch(), []
+
+    class Stopped(FakeServer):
+        def __init__(self, app, port, *rest):
+            super().__init__(app, port, *rest)
+            apps.append(app)
+
+    real_serve = ui.serve
+    monkeypatch.setattr(ui, "launch", lambda args, log, cwd=None, environ=None: launch(args, log))
+    monkeypatch.setattr(link_check, "problem", lambda job, *, listed=False: "the job is gone")
+    monkeypatch.setattr(ui, "serve", Stopped)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    server = real_serve(apps[0], port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    port = server.server_address[1]
+    yield SimpleNamespace(app=apps[0], port=port, host=f"127.0.0.1:{port}", launch=launch)
+    launch.release.set()
+    server.shutdown()
+    server.server_close()
+
+
+def remove_account(site, owner: str) -> None:
+    """Turn Pat's sign-in off on the page, then remove the account from a terminal."""
+    body = {"email": PAT, "disabled": True}
+    assert call(site, "POST", "/api/users/disable", body, cookie=owner)[0] == 200
+    assert cli.main(["remove-account", PAT, "--yes"]) == 0
+
+
+def set_up_with_a_job(ws: ui.Workspace, title: str) -> None:
+    set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+    with ws.open_db(create=True) as db, db.write():
+        db.insert(company="Acme", title=title, url="https://example.com/1")
+
+
+def test_an_account_invited_again_shows_no_earlier_scan_run_or_link_check(running):
+    owner = sign_up_owner(running)
+    cookie = invited(running, owner, PAT)
+    old = running.app.workspace_for({"email": PAT})
+    set_up_with_a_job(old, "Old job")
+    old.scan_run.start(["Acme"])
+    old.runs.submit([1], ["apply", "1"])
+    assert old.scan_run.wait_idle(10) and old.runs.wait_idle(10)
+    assert call(running, "POST", "/api/jobs/links", {}, cookie=cookie)[0] < 300
+    assert old.links.wait_idle(10)
+    assert call(running, "GET", "/api/scan", cookie=cookie)[2]["state"] == "done"
+    assert len(call(running, "GET", "/api/runs", cookie=cookie)[2]["runs"]) == 1
+    (dead,) = call(running, "GET", "/api/jobs/links", cookie=cookie)[2]["jobs"]
+    assert dead["title"] == "Old job"
+
+    remove_account(running, owner)
+    cookie = invited(running, owner, PAT)
+    assert call(running, "GET", "/api/scan", cookie=cookie)[2] == {"state": "idle"}
+    set_up_with_a_job(running.app.workspace_for({"email": PAT}), "New job")  # job 1 again
+    assert call(running, "GET", "/api/runs", cookie=cookie)[2] == {"runs": []}
+    assert call(running, "GET", "/api/jobs/links", cookie=cookie)[2] == {"state": "idle"}
+
+
+def test_an_account_invited_again_downloads_its_data_before_its_survey_is_finished(running):
+    owner = sign_up_owner(running)
+    assert call(running, "GET", "/", cookie=invited(running, owner, PAT))[0] == 200
+    remove_account(running, owner)
+    cookie = invited(running, owner, PAT)
+    body = {"step": "fields", "value": ["Finance"]}
+    status, _, view = call(running, "POST", "/api/onboarding/answer", body, cookie=cookie)
+    assert status == 200 and view["complete"] is False
+    conn = http.client.HTTPConnection("127.0.0.1", running.port, timeout=20)
+    sent = {"Host": running.host, "Cookie": f"{users.COOKIE}={cookie}"}
+    conn.request("GET", "/api/export", headers=sent)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    assert resp.status == 200, data
+    assert "survey/answers.json" in zipfile.ZipFile(io.BytesIO(data)).namelist()
+
+
+def test_what_a_removed_accounts_run_still_writes_never_reaches_the_next_person(running):
+    owner = sign_up_owner(running)
+    invited(running, owner, PAT)
+    old = running.app.workspace_for({"email": PAT})
+    folder = old.account_folder()
+    running.launch.release.clear()
+    old.runs.poll = old.runs.beat = 60  # its slot's threads touch no file while they are deleted
+    old.runs.submit([1], ["apply", "1"])
+    until = time.monotonic() + 10
+    while not list(folder.rglob("*-run1.log")) and time.monotonic() < until:
+        time.sleep(0.01)
+    remove_account(running, owner)
+    invited(running, owner, PAT)
+    new = running.app.workspace_for({"email": PAT})
+    set_up_with_a_job(new, "New job")
+    kept = new.onboarding.answers()
+
+    set_up_with_a_job(old, "Old job")  # as a scan or a draft that was still going would
+    old.onboarding.save_count(9)
+    running.launch.release.set()
+    assert old.runs.wait_idle(10)
+    with new.open_db() as db:
+        assert [r["title"] for r in db.list()] == ["New job"]
+    assert new.onboarding.answers() == kept and new.runs.snapshot() == []
+
+
+def test_a_request_that_began_before_the_removal_never_goes_on_in_the_new_account(
+    running, monkeypatch
+):
+    owner = sign_up_owner(running)
+    cookie = invited(running, owner, PAT)
+    here, go_on = threading.Event(), threading.Event()
+    body = ui.Handler._body
+
+    def slow_body(self):
+        if self.path == "/api/onboarding/company-count":
+            here.set()
+            go_on.wait(10)
+        return body(self)
+
+    monkeypatch.setattr(ui.Handler, "_body", slow_body)
+    slow = threading.Thread(
+        target=call, args=(running, "POST", "/api/onboarding/company-count", {"count": 7}, cookie)
+    )
+    slow.start()
+    assert here.wait(10)
+    remove_account(running, owner)
+    invited(running, owner, PAT)
+    new = running.app.workspace_for({"email": PAT})
+    go_on.set()
+    slow.join(10)
+    assert new.onboarding.answers() == {}
+
+
+def test_requests_at_once_after_an_invite_share_one_new_workspace(tmp_path):
+    folders, built = [tmp_path / "a"], []
+
+    def build(user):
+        time.sleep(0.05)
+        built.append(object())
+        return built[-1]
+
+    spaces = ui.Workspaces(build, folder=lambda user: folders[-1])
+    old = spaces({"email": PAT})
+    folders.append(tmp_path / "b")
+    got = []
+    asking = [threading.Thread(target=lambda: got.append(spaces({"email": PAT}))) for _ in range(8)]
+    for t in asking:
+        t.start()
+    for t in asking:
+        t.join()
+    assert len(built) == 2 and set(got) == {built[1]} and old is built[0]

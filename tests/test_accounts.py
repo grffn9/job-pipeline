@@ -254,6 +254,29 @@ def test_remove_deletes_the_accounts_whole_folder_and_nothing_else(tmp_path):
     assert other.folder.is_dir() and other.prefs.is_file()
 
 
+def test_a_removed_accounts_folder_is_never_used_again(tmp_path):
+    profiles, user = tmp_path / "profiles", {"email": "gone@example.com"}
+    names = []
+    for _ in range(3):
+        paths = accounts.own_paths(profiles, user)
+        paths.prepare()
+        assert accounts.existing(profiles, "gone@example.com") == paths
+        assert [r.folder for r in accounts.listing(profiles)] == [paths.folder]
+        names.append(paths.folder.name)
+        accounts.remove_files(paths)
+    key = accounts.key(user)
+    assert names == [key, f"{key}-2", f"{key}-3"]
+    other = accounts.own_paths(profiles, {"email": "stays@example.com"})
+    assert other.folder.name == accounts.key({"email": "stays@example.com"})
+
+
+def test_an_unreadable_record_of_removals_is_never_guessed_at(tmp_path):
+    user = {"email": "gone@example.com"}
+    (tmp_path / f"{accounts.key(user)}.removed").write_text("?", encoding="utf-8")
+    with pytest.raises(accounts.AccountError, match="can't be read"):
+        accounts.own_paths(tmp_path, user)
+
+
 def test_remove_refuses_an_account_with_no_folder(tmp_path):
     paths = accounts.own_paths(tmp_path / "profiles", {"email": "never@example.com"})
     with pytest.raises(accounts.AccountError, match="no account folder"):

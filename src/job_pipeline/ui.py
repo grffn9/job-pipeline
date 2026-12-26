@@ -2064,21 +2064,30 @@ class Workspace:
 
 class Workspaces:
     """Each account's Workspace, built by build the first time it signs in and kept while the
-    server runs, so its queued runs and survey drafts carry on between requests."""
+    server runs, so its queued runs and survey drafts carry on between requests. folder(user) is
+    where the account's files are now: once that is another folder (`job-pipeline remove-account`
+    deleted the one before, and the account was invited again), it gets a new Workspace, with
+    none of the earlier runs. None: an account's folder never changes."""
 
-    def __init__(self, build: Callable[[dict], Workspace]):
+    def __init__(
+        self,
+        build: Callable[[dict], Workspace],
+        folder: Callable[[dict], Path] | None = None,
+    ):
         self._build = build
+        self._folder = folder or (lambda user: None)
         self._lock = threading.Lock()
-        self._spaces: dict[str, Workspace] = {}
+        self._spaces: dict[str, tuple[Path | None, Workspace]] = {}
 
     def __call__(self, user: dict | None) -> Workspace:
         if user is None:
             raise accounts.AccountError("nobody is signed in")
         key = accounts.key(user)
         with self._lock:
-            if key not in self._spaces:
-                self._spaces[key] = self._build(user)
-            return self._spaces[key]
+            folder = self._folder(user)  # with the lock held, so an older answer never wins
+            if key not in self._spaces or self._spaces[key][0] != folder:
+                self._spaces[key] = (folder, self._build(user))
+            return self._spaces[key][1]
 
 
 @dataclass
@@ -2191,6 +2200,7 @@ class Handler(BaseHTTPRequestHandler):
     server: UIServer
     server_version = "job-pipeline-ui"
     sys_version = ""
+    _space: Workspace | None = None  # the account's, once this request asks for it (_ws)
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002 - the base class's name
         pass  # quiet: the terminal is for the apply runs' messages
@@ -2232,6 +2242,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self, route: Callable[[str], None]) -> None:
         self._unread = _declared_size(self.headers.get("Content-Length"))
         self._answering = False  # whether any of the answer has been sent
+        self._space = None  # a connection can carry more than one request
         try:
             self._route(route)
         finally:
@@ -2752,6 +2763,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path: str) -> None:
         self._check_caller()
+        if self._user() is not None:
+            self._ws()  # before the body, which can take a while to come: see _ws
         if path.startswith(UPLOAD_PATH):
             self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
             return
@@ -3012,8 +3025,12 @@ class Handler(BaseHTTPRequestHandler):
         return getattr(self, "user", None)
 
     def _ws(self) -> Workspace:
-        """The signed-in account's Workspace: the only data this request can reach."""
-        return self.app.workspace_for(self._user())
+        """The signed-in account's Workspace: the only data this request can reach. The same one
+        for the whole request, so one that began before the account was removed never goes on in
+        the files of the person invited after."""
+        if self._space is None:
+            self._space = self.app.workspace_for(self._user())
+        return self._space
 
     def _onboarding(self) -> survey.Onboarding:
         return self._ws().onboarding
