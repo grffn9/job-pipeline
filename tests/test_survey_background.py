@@ -74,3 +74,47 @@ def test_the_background_is_read_from_a_survey_folder(tmp_path):
     assert "Fired 200 pieces." in survey_background.read(tmp_path)
     (tmp_path / ANSWERS_FILE).write_text("{not json", encoding="utf-8")
     assert survey_background.read(tmp_path) == ""
+
+
+def test_a_figure_is_never_cut_in_half_wherever_the_cut_falls():
+    text = "Raised sales to $1,250,000 in 2024"
+    words = text.split()
+    whole = {" ".join(words[:n]) + "…" for n in range(len(words))}
+    cuts = [survey_background.cut(text, limit) for limit in range(1, len(text))]
+    assert set(cuts) == whole
+    assert all(len(c) <= limit for limit, c in enumerate(cuts, start=1))
+    assert survey_background.cut(text, len(text)) == text
+    assert survey_background.cut(text, 0) == ""
+
+
+def test_a_long_run_without_spaces_is_cut_inside_but_not_within_a_number():
+    text = "Potter " + "窯" * 150 + "1,250,000" + "円" * 50
+    assert survey_background.cut(text, 162) == "Potter " + "窯" * 150 + "…"
+    assert survey_background.cut(text, 111) == "Potter " + "窯" * 103 + "…"
+
+
+def _is_whole_words_of(short: str, text: str) -> bool:
+    return short.endswith("…") and text.startswith(short[:-1] + " ")
+
+
+def test_long_experiences_are_each_cut_at_a_word_and_marked():
+    abouts = [f"{'x' * n} " + "Grew sales to $1,250,000 a year. " * 10 for n in range(1, 26)]
+    text = survey_background.from_answers(
+        {"experiences": [{"title": "Lead", "description": about} for about in abouts]}, 8000
+    )
+    got = [entry.split("\n", 1)[1] for entry in text.split("\n\n")[1:]]
+    assert len(text) <= 8000 and len(got) == 25
+    assert all(_is_whole_words_of(g, a) for g, a in zip(got, abouts, strict=True))
+
+
+def test_long_skills_and_extra_notes_are_cut_at_a_word_and_marked():
+    skills = ["wheel throwing"] * 100
+    job = {"title": "Potter", "skills": skills}
+    text = survey_background.from_answers({"experiences": [job]})
+    used = text.split("Skills used: ")[1]
+    assert _is_whole_words_of(used, ", ".join(skills)) and len(used) <= 1000
+
+    extra = "Sold $1,250,000 of pots. " * 40
+    for limit in range(100, 130):
+        text = survey_background.from_answers({"extra": extra}, limit)
+        assert _is_whole_words_of(text, f"Also: {extra}") and len(text) <= limit
