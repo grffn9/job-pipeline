@@ -214,6 +214,40 @@ def test_a_redirect_to_another_public_page_is_followed(net):
 
 
 @pytest.mark.parametrize(
+    "target", ["/poste/ingénieur ml", "http://jobs.example.com/poste/ingénieur ml"]
+)
+def test_a_redirect_from_and_to_a_raw_address_is_followed(net, target):
+    """A server sends such a Location as UTF-8 bytes, which send_header takes as Latin-1."""
+    net.pages |= {
+        "jobs.example.com/caf%C3%A9": target.encode().decode("latin-1"),
+        "jobs.example.com/poste/ing%C3%A9nieur%20ml": PAGE,
+    }
+    page = http.get_page("http://jobs.example.com/café")
+    assert (page.url, page.html) == (
+        "http://jobs.example.com/poste/ing%C3%A9nieur%20ml",
+        PAGE.decode(),
+    )
+
+
+def test_the_address_checked_is_the_one_asked_for(net, monkeypatch):
+    checked = []
+    is_public = addresses.is_public_url
+    monkeypatch.setattr(addresses, "is_public_url", lambda u: checked.append(u) or is_public(u))
+    net.pages["jobs.example.com/caf%C3%A9%201"] = PAGE
+    assert http.get_page("http://jobs.example.com/café 1").url == checked[0]
+    assert checked == ["http://jobs.example.com/caf%C3%A9%201"]
+
+
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1/café 1", "http://jobs .example.com/é", "http://a@jobs.example.com/é"]
+)
+def test_a_raw_address_does_not_get_past_the_public_check(net, url):
+    with pytest.raises(http.FetchError, match="public"):
+        http.get_page(url)
+    assert net.dialled == []
+
+
+@pytest.mark.parametrize(
     "target", ["http://127.0.0.1/admin", "http://inside.example.com/admin", "http://app:80/admin"]
 )
 def test_a_redirect_to_a_private_address_is_not_followed(net, target):

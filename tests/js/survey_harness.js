@@ -7,14 +7,14 @@
 // {"fails": message} refuses the request with that error; {"held": view} answers view only at a
 // "release" action.
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
-// that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
+// that text or aria-label (nothing happens in an inert part of the page), "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, "check:<id>" ticks or unticks the checkbox with that id, and "set:<id>=<value>" types value into the input with that id.
 // "profile" opens the Profile tab again (window.refreshProfile).
 // With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round), or a "timer" action, which runs only the
 // oldest one, as two set a moment apart fire; without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
-// each labelled button, `links` each link's text, href and download name, `sliders` each
+// each labelled button, `picked` the chosen radio's text, `links` each link's text, href and download name, `sliders` each
 // slider, `numbers` each number input, `inputs` each text/url input's value by id, `summary`,
 // `sections` and `overview` what the summary shows, and `progress` each pull progress the
 // survey handed the Jobs tab (window.showPullProgress).
@@ -33,6 +33,7 @@ class Node {
     this.style = {};
     this.hidden = false;
     this.disabled = false;
+    this.inert = false;
     this.value = "";
     this.files = [];
     this.classList = { add() {}, remove() {} };
@@ -118,6 +119,12 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+// Whether a browser would let the person use node: not when it is in an inert part of the page.
+const usable = (node) => {
+  for (const n of root.walk()) if (n.inert) for (const inside of n.walk()) if (inside === node) return false;
+  return true;
+};
+
 const tick = () => new Promise((r) => setImmediate(r));
 
 async function main() {
@@ -154,6 +161,9 @@ async function main() {
     if (view && view.held) {
       await new Promise((r) => held.push(r));
       view = view.held;
+    }
+    if (view && view.fails) {
+      return { ok: false, status: 400, statusText: "Bad Request", json: async () => ({ ...view, error: view.fails }) };
     }
     return { ok: true, json: async () => view };
   };
@@ -208,7 +218,7 @@ async function main() {
         (n) => n.tag === "button" && (n.textContent === label || n.attrs["aria-label"] === label),
       );
       if (!button) throw new Error(`no button labelled ${label}`);
-      for (const fn of button.listeners.click || []) fn({ target: button });
+      if (usable(button)) for (const fn of button.listeners.click || []) fn({ target: button });
     } else if (action.startsWith("slide:")) {
       const range = [...root.walk()].find((n) => n.tag === "input" && n.attrs.type === "range");
       if (!range) throw new Error("no slider");
@@ -266,6 +276,7 @@ async function main() {
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
+  const radio = [...root.walk()].find((n) => n.attrs["aria-checked"] === "true");
   const links = [...root.walk()]
     .filter((n) => n.tag === "a" && !n.hidden)
     .map((n) => ({ text: n.textContent, href: n.attrs.href, download: n.attrs.download }));
@@ -320,6 +331,7 @@ async function main() {
       sections,
       overview,
       buttons,
+      picked: radio ? radio.textContent : null,
       links,
       sliders,
       numbers,
