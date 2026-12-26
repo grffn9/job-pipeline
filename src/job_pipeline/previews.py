@@ -163,40 +163,6 @@ def _packet_digest(packet: Path | str) -> str | None:
     return _content_digest(snapshot) if snapshot is not None else None
 
 
-def _layout_text(layout: Mapping) -> str:
-    """Extract plain text from a docx_page.read() layout, its paths as the document has them."""
-
-    def paragraph_text(block: Mapping) -> str:
-        parts: list[str] = []
-        for run in block.get("runs", []):
-            if "text" in run:
-                parts.append(str(run["text"]))
-            elif run.get("tab"):
-                parts.append("\t")
-            elif run.get("br"):
-                parts.append("\n")
-        return "".join(parts)
-
-    lines: list[str] = []
-    for block in layout.get("blocks", []):
-        if block.get("kind") == "p":
-            text = paragraph_text(block)
-            if text:
-                lines.append(text)
-        elif block.get("kind") == "table":
-            for row in block.get("rows", []):
-                cells = [
-                    " ".join(
-                        paragraph_text(b) for b in cell.get("blocks", []) if b.get("kind") == "p"
-                    ).strip()
-                    for cell in row.get("cells", [])
-                ]
-                line = " | ".join(c for c in cells if c)
-                if line:
-                    lines.append(line)
-    return _plain_text("\n".join(lines), multiline=True)
-
-
 def answer_sections(lines: Iterable[str]) -> list[dict]:
     """The questions of answers.md's lines, exactly as written: each one's number, question,
     help_text, answer and length, any other lines it has outside its fence (other), the lines
@@ -569,7 +535,7 @@ class Previews:
                         except (pages.Unavailable, pages.ExportError, OSError):
                             pdf_path = None
                     layout = docx_page.read(copy)
-                    text = _layout_text(layout)
+                    text = _plain_text(docx_page.text(layout), multiline=True)
             except ValueError:
                 pass  # not a readable .docx: shown without its text
             except OSError:

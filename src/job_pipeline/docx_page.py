@@ -15,6 +15,9 @@ rows and rows that can't split: the flags each row carries). Contextual and
 auto spacing are worked out here. Every sheet gets the default header and footer of the body's
 section. An image is drawn in its line at its size, a floating one too, and a text box's
 paragraphs come after the paragraph it is anchored to: neither is placed where Word puts it.
+Footnotes and endnotes come after the document's last paragraph. What it can't draw (an
+equation's layout, a chart, a header only the first page has) it says in the layout's notes, so
+no one approves a document believing they saw all of it.
 The layout only names an image; image() reads its bytes, from word/media/ alone.
 """
 
@@ -25,7 +28,7 @@ import posixpath
 import re
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
@@ -36,6 +39,8 @@ _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 _PIC = "{http://schemas.openxmlformats.org/drawingml/2006/picture}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_V = "{urn:schemas-microsoft-com:vml}"
 _REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 # Word's own defaults for what a document doesn't say: a Letter page with one-inch margins,
@@ -45,7 +50,12 @@ DEFAULT_TAB = 36
 DEFAULT_FONT = "Times New Roman"
 DEFAULT_SIZE = 10
 MAX_BLOCKS = 5000  # a document longer than this is cut: the review is a preview, not a reader
+MAX_LEVELS = 9  # a list's levels, and the highest number one may start at, as in Word
+MAX_START = 32767
 MAX_MARGIN_BLOCKS = 100  # the same for a header or footer, which is drawn on every sheet
+MAX_OTHER_MARGINS = 20  # the headers and footers not drawn whose text the notes give
+MAX_OTHER_PART = 1024 * 1024  # what one of those may unpack to: there may be 20 at once
+MAX_NOTE = 1000  # characters of such a header or footer
 MARGIN_DISTANCE = 36  # a header's or footer's distance from the page's edge, unless it says
 
 # The most a part may unpack to: a small zip can hold gigabytes of zeros (a zip bomb).
@@ -102,8 +112,8 @@ _SYMBOLS = {0xF0B7: "•", 0xF0A7: "▪", 0xF06E: "■", 0xF0A8: "□",
 def read(path: Path) -> dict:
     """The page layout of a .docx: {page: {width, height, top, right, bottom, left}, tab: the
     default tab stop, blocks: [paragraph | table | {kind: "break"}], header and footer: {blocks,
-    distance: from the page's edge} or None}, in points. ValueError when it isn't a Word
-    document."""
+    distance: from the page's edge} or None, notes: a sentence for each thing in it that isn't
+    drawn, or not whole}, in points. ValueError when it isn't a Word document."""
     try:
         with zipfile.ZipFile(path) as z:
             z.getinfo("[Content_Types].xml")
@@ -113,20 +123,35 @@ def read(path: Path) -> dict:
                 for name in ("styles", "numbering", "settings", "theme/theme1")
             }
             rels = _rels(z, "word/document.xml")
-            margins = {
-                side: _margin_part(z, root.find(f"{_W}body"), side, rels)
-                for side in ("header", "footer")
+            named = {side: _margin_name(root.find(f"{_W}body"), side, rels) for side in _SIDES}
+            margins = {side: _part_and_media(z, name) for side, name in named.items() if name}
+            undrawn = _other_margins(root, parts["settings"], rels, named)
+            others = [
+                (label, _part_and_media(z, name, MAX_OTHER_PART) if name else None)
+                for label, name in undrawn[:MAX_OTHER_MARGINS]
+            ]
+            marks = {
+                kind: _part_and_media(z, f"word/{kind}s.xml") for kind in ("footnote", "endnote")
             }
     except _UNREADABLE as e:
         raise ValueError(f"Not a readable .docx: {Path(path).name} ({e})") from e
     if root.tag != f"{_W}document":
         raise ValueError(f"Not a readable .docx: {Path(path).name} (no w:document)")
     body = root.find(f"{_W}body")
-    doc = _Document(parts)
+    doc = _Document(parts, marks)
     doc.media = _media(rels)
     try:
         marked_blocks = doc.blocks(body, section_markers=True) if body is not None else []
-        drawn_margins = {side: _margin(doc, body, side, part) for side, part in margins.items()}
+        drawn_margins = {side: _margin(doc, body, side, margins.get(side)) for side in _SIDES}
+        for side, name in named.items():
+            if name is not None and margins.get(side) is None:
+                doc.note(f"The page {side} couldn't be read.")
+        shown = {_said(part["blocks"]) for part in drawn_margins.values() if part}
+        for label, part in others:
+            _note_margin(doc, label, part, shown)
+        if len(undrawn) > len(others):
+            doc.note("The document has more headers and footers that aren't shown.")
+        marked_blocks += doc.mark_blocks()
     except RecursionError as e:  # nested deeper than any real document
         raise ValueError(f"Not a readable .docx: {Path(path).name} (nested too deep)") from e
     sections = _sections(body, marked_blocks)
@@ -135,9 +160,42 @@ def read(path: Path) -> dict:
     return {
         "page": page,
         "tab": doc.default_tab,
-        "blocks": blocks[:MAX_BLOCKS],
+        "blocks": doc.cut(blocks, MAX_BLOCKS),
         "sections": sections,
+        "notes": list(doc.notes),
     } | drawn_margins
+
+
+def text(layout: dict) -> str:
+    """All the text of a read() layout, a line per paragraph or table row: its header, body and
+    footer with their list numbers, then what its notes say isn't drawn."""
+    try:
+        parts = [(layout.get("header") or {}).get("blocks", []), layout.get("blocks", []),
+                 (layout.get("footer") or {}).get("blocks", [])]  # fmt: skip
+        lines = [line for part in parts for line in _lines(part)]
+    except RecursionError as e:  # tables nested deeper than any real document's
+        raise ValueError("the document is nested too deep") from e
+    return "\n".join([*lines, *(f"Note: {note}" for note in layout.get("notes", []))])
+
+
+def _lines(blocks: list[dict]) -> list[str]:
+    lines = []
+    for block in blocks:
+        if block["kind"] == "p":
+            marker = block.get("marker", {}).get("text", "")
+            line = "".join(_run_text(run) for run in block["runs"])
+            lines.append(f"{marker} {line}" if marker else line)
+        elif block["kind"] == "table":
+            for row in block["rows"]:
+                cells = [" ".join(_lines(cell["blocks"])).strip() for cell in row["cells"]]
+                lines.append(" | ".join(cell for cell in cells if cell))
+    return [line for line in lines if line]
+
+
+def _run_text(run: dict) -> str:
+    if run.get("mark"):  # "grew 5" and a footnote 1 must not read "grew 51"
+        return f"(note {run['text']})"
+    return run.get("text") or ("\t" if run.get("tab") else "\n" if run.get("br") else "")
 
 
 def image(path: Path, name: str) -> tuple[bytes, str]:
@@ -193,7 +251,28 @@ def _media(rels: dict[str, str]) -> dict[str, str]:
     }
 
 
+_SIDES = ("header", "footer")
 _HEADER_KINDS = ("default", "first", "even")
+
+
+def _shown_margins[T](
+    root: ElementTree.Element,
+    settings: ElementTree.Element | None,
+    side: str,
+    load: Callable[[str], T],
+) -> Iterator[dict[str, T | None]]:
+    """The headers (or footers: side) each section shows, in order, by kind: each what load
+    gives for its relationship id, None for one the section leaves empty."""
+    even = _switch(settings, "evenAndOddHeaders")
+    former = {s for c in root.iter(f"{_W}sectPrChange") for s in c.iter(f"{_W}sectPr")}
+    named: dict[str, T | None] = dict.fromkeys(_HEADER_KINDS)
+    for sect in root.iter(f"{_W}sectPr"):
+        if sect in former:  # a tracked change's old settings
+            continue
+        for ref in sect.findall(f"{_W}{side}Reference"):  # the others carry over
+            named[_attr(ref, "type") or "default"] = load(ref.get(f"{_R}id") or "")
+        shown = {"default": True, "first": _switch(sect, "titlePg"), "even": even}
+        yield {kind: named[kind] for kind in _HEADER_KINDS if shown[kind]}
 
 
 def headers(path: Path) -> list[dict[str, ElementTree.Element | None]]:
@@ -208,37 +287,80 @@ def headers(path: Path) -> list[dict[str, ElementTree.Element | None]]:
             settings = None
             if "word/settings.xml" in z.namelist():
                 settings = ElementTree.fromstring(_unpacked(z, "word/settings.xml", MAX_PART))
-            even = _switch(settings, "evenAndOddHeaders")
-            former = {s for c in root.iter(f"{_W}sectPrChange") for s in c.iter(f"{_W}sectPr")}
-            named: dict[str, ElementTree.Element | None] = dict.fromkeys(_HEADER_KINDS)
-            found = []
-            for sect in root.iter(f"{_W}sectPr"):
-                if sect in former:  # a tracked change's old settings
-                    continue
-                for ref in sect.findall(f"{_W}headerReference"):  # the others carry over
-                    part = rels[ref.get(f"{_R}id") or ""]
-                    named[_attr(ref, "type") or "default"] = ElementTree.fromstring(
-                        _unpacked(z, part, MAX_PART)
-                    )
-                shown = {"default": True, "first": _switch(sect, "titlePg"), "even": even}
-                found.append({kind: named[kind] for kind in _HEADER_KINDS if shown[kind]})
+
+            def load(rid: str) -> ElementTree.Element:
+                return ElementTree.fromstring(_unpacked(z, rels[rid], MAX_PART))
+
+            return list(_shown_margins(root, settings, "header", load))
     except _UNREADABLE as e:
         raise ValueError(f"Not a readable header in {Path(path).name} ({e})") from e
-    return found
 
 
-def _margin_part(
-    z: zipfile.ZipFile, body: ElementTree.Element | None, side: str, rels: dict[str, str]
-) -> tuple[ElementTree.Element, dict[str, str]] | None:
-    """The default header (or footer: side) of the body's section and the images it refers to.
-    A section that names none has the one of the section before it, as in Word."""
+def _margin_name(body: ElementTree.Element | None, side: str, rels: dict[str, str]) -> str | None:
+    """The part of the default header (or footer: side) of the body's section, "" when the
+    package has none under the name the section gives. A section that names none has the one of
+    the section before it, as in Word."""
     for sect in reversed(_section_properties(body)):
         for ref in sect.findall(f"{_W}{side}Reference"):
             if (_attr(ref, "type") or "default") == "default":
-                name = rels.get(ref.get(f"{_R}id") or "", "")
-                root = _part(z, name) if name else None
-                return None if root is None else (root, _media(_rels(z, name)))
+                return rels.get(ref.get(f"{_R}id") or "", "")
     return None
+
+
+def _part_and_media(
+    z: zipfile.ZipFile, name: str, limit: int = MAX_PART
+) -> tuple[ElementTree.Element, dict[str, str]] | None:
+    """A part and the images it refers to; None when it isn't there or can't be read."""
+    root = _part(z, name, limit)
+    return None if root is None else (root, _media(_rels(z, name)))
+
+
+_MARGIN_LABELS = {"default": "{} of another section", "first": "first page's {}",
+                  "even": "even pages' {}"}  # fmt: skip
+
+
+def _other_margins(
+    root: ElementTree.Element,
+    settings: ElementTree.Element | None,
+    rels: dict[str, str],
+    drawn: dict[str, str | None],
+) -> list[tuple[str, str]]:
+    """The headers and footers the document shows on some pages besides the drawn ones, as
+    (what it is, its part)."""
+    found: dict[str, str] = {}
+    for side in _SIDES:
+        for section in _shown_margins(root, settings, side, lambda rid: rels.get(rid, "")):
+            for kind, name in section.items():
+                if name is not None and name != drawn[side] and name not in found:
+                    found[name] = _MARGIN_LABELS[kind].format(side)
+    counted: dict[str, int] = {}
+    out = []
+    for name, label in found.items():
+        counted[label] = n = counted.get(label, 0) + 1
+        out.append((label if n == 1 else f"{label} ({n})", name))
+    return out
+
+
+def _note_margin(
+    doc: _Document,
+    label: str,
+    part: tuple[ElementTree.Element, dict[str, str]] | None,
+    shown: set[str],
+) -> None:
+    """Note the text of a header or footer that isn't drawn, unless a drawn one says it too."""
+    if part is None:
+        doc.note(f"The {label} couldn't be read.")
+        return
+    root, doc.media = part
+    said = _said(doc.blocks(root))
+    if said and said not in shown:
+        cut = " (cut short)" if len(said) > MAX_NOTE else ""
+        doc.note(f"The {label} isn't drawn. It says: {said[:MAX_NOTE]}{cut}")
+
+
+def _said(blocks: list[dict]) -> str:
+    """The text of blocks on one line."""
+    return " / ".join(" ".join(line.split()) for line in _lines(blocks))
 
 
 def _section_properties(body: ElementTree.Element | None) -> list[ElementTree.Element]:
@@ -260,17 +382,17 @@ def _margin(
     root, doc.media = part
     distance = _num(_section_properties(body)[-1].find(f"{_W}pgMar"), side)
     return {
-        "blocks": doc.blocks(root)[:MAX_MARGIN_BLOCKS],
+        "blocks": doc.cut(doc.blocks(root), MAX_MARGIN_BLOCKS),
         "distance": _pt(distance)
         if distance is not None and 0 <= distance <= 31680
         else MARGIN_DISTANCE,
     }
 
 
-def _part(z: zipfile.ZipFile, name: str) -> ElementTree.Element | None:
+def _part(z: zipfile.ZipFile, name: str, limit: int = MAX_PART) -> ElementTree.Element | None:
     """An optional part of the package: None when it isn't there or can't be read."""
     try:
-        return ElementTree.fromstring(_unpacked(z, name, MAX_PART))
+        return ElementTree.fromstring(_unpacked(z, name, limit))
     except _UNREADABLE:
         return None
 
@@ -489,9 +611,14 @@ def _merge_ppr(base: dict, over: dict) -> dict:
 
 
 class _Document:
-    """A document's styles, list definitions and theme fonts, and the counters of its lists."""
+    """A document's styles, list definitions and theme fonts, the counters of its lists, its
+    footnotes and endnotes as they are met, and the notes on what isn't drawn."""
 
-    def __init__(self, parts: dict[str, ElementTree.Element | None]):
+    def __init__(
+        self,
+        parts: dict[str, ElementTree.Element | None],
+        marks: dict[str, tuple[ElementTree.Element, dict[str, str]] | None],
+    ):
         theme = parts["theme/theme1"]
         self.theme = {}
         if theme is not None:
@@ -506,6 +633,19 @@ class _Document:
         self._numbering(parts["numbering"])
         self.counts: dict[str, dict[int, int]] = {}
         self.media: dict[str, str] = {}  # the images of the part being read (_media)
+        self.notes: dict[str, None] = {}  # each said once, in order
+        self.mark_parts = marks  # the footnotes and endnotes parts, by kind
+        self.marks: dict[tuple[str, str | None], str] = {}  # (kind, id) met -> its number
+        self.numbered = {"footnote": 0, "endnote": 0}  # how many have a number, by kind
+        self.mark = ""  # the number of the footnote or endnote being read
+
+    def note(self, sentence: str) -> None:
+        self.notes.setdefault(sentence)
+
+    def cut(self, blocks: list[dict], limit: int) -> list[dict]:
+        if len(blocks) > limit:
+            self.note("The document is too long to show whole: some of it is left out.")
+        return blocks[:limit]
 
     def _styles(self, styles: ElementTree.Element | None) -> None:
         self.styles: dict[str, ElementTree.Element] = {}
@@ -547,6 +687,7 @@ class _Document:
 
     def _numbering(self, numbering: ElementTree.Element | None) -> None:
         self.levels: dict[str, dict[int, ElementTree.Element]] = {}
+        self.starts: dict[tuple[str, int], float] = {}  # (numId, level) -> the list's own start
         if numbering is None:
             return
         abstract = {}
@@ -554,13 +695,31 @@ class _Document:
             levels = {}
             for lvl in definition.findall(f"{_W}lvl"):
                 level = _num(lvl, "ilvl")
-                if level is not None:
+                if level is not None and 0 <= level < MAX_LEVELS:
                     levels[int(level)] = lvl
             abstract[_attr(definition, "abstractNumId")] = levels
         for num in numbering.findall(f"{_W}num"):
             ref = _attr(num.find(f"{_W}abstractNumId"), "val")
             if ref in abstract:
-                self.levels[_attr(num, "numId")] = abstract[ref]
+                num_id = _attr(num, "numId")
+                self.levels[num_id] = abstract[ref]
+                for override in num.findall(f"{_W}lvlOverride"):
+                    level = _num(override, "ilvl")
+                    if level is None or not 0 <= level < MAX_LEVELS:
+                        continue
+                    if (lvl := override.find(f"{_W}lvl")) is not None:
+                        self.levels[num_id] = self.levels[num_id] | {int(level): lvl}
+                    start = _num(override.find(f"{_W}startOverride"), "val")
+                    if start is not None:
+                        self.starts[num_id, int(level)] = start
+
+    def start(self, num_id: str, level: int) -> int:
+        """The number a list's level starts at: the list's own, or its definition's."""
+        start = self.starts.get((num_id, level))
+        if start is None:
+            lvl = self.levels.get(num_id, {}).get(level)
+            start = _num(lvl.find(f"{_W}start"), "val") if lvl is not None else None
+        return int(start) if start is not None and 0 <= start <= MAX_START else 1
 
     # blocks
 
@@ -589,7 +748,7 @@ class _Document:
     def _blocks(
         self, parent: ElementTree.Element, *, section_markers: bool = False
     ) -> Iterator[dict]:
-        for child in parent:
+        for child in _known(parent):
             if child.tag == f"{_W}p":
                 yield from self.paragraph(child)
                 sect = child.find(f"{_W}pPr/{_W}sectPr")
@@ -600,6 +759,35 @@ class _Document:
                 yield self.table(child)
             elif child.tag in (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml"):
                 yield from self._blocks(child, section_markers=section_markers)
+            elif child.tag in (f"{_M}oMath", f"{_M}oMathPara"):  # one outside any paragraph
+                holder = ElementTree.Element(f"{_W}p")
+                holder.append(child)
+                yield from self.paragraph(holder)
+            elif child.tag == f"{_W}altChunk":
+                self.note("Another file is inserted in the document, and its text isn't shown.")
+
+    def mark_blocks(self) -> list[dict]:
+        """The footnotes and endnotes the document refers to, in order, under a line."""
+        out: list[dict] = []
+        found: dict[tuple[str, str | None], ElementTree.Element] = {}
+        for kind, part in self.mark_parts.items():
+            if part is not None:
+                for elem in part[0].findall(f"{_W}{kind}"):
+                    found.setdefault((kind, _attr(elem, "id")), elem)
+        waiting = list(self.marks)
+        for key in waiting:
+            kind, number, elem = key[0], self.marks[key], found.get(key)
+            if elem is None:
+                self.note(f"The text of {kind} {number or '(with its own sign)'} is missing.")
+                continue
+            self.mark, self.media = number, self.mark_parts[kind][1]
+            met = len(self.marks)
+            out += self.blocks(elem)
+            waiting += list(self.marks)[met:]  # no Word file has a note on a note: shown too
+        self.mark = ""
+        if out and out[0]["kind"] == "p":
+            out[0].setdefault("border", {"top": {"width": 0.5, "space": 4, "color": "000000"}})
+        return out
 
     def paragraph(self, p: ElementTree.Element) -> Iterator[dict]:
         direct_elem = p.find(f"{_W}pPr")
@@ -640,12 +828,17 @@ class _Document:
                     yield block | {"box": True}
 
     def runs(self, parent: ElementTree.Element, base: dict) -> Iterator[dict | object]:
-        for child in parent:
+        for child in _known(parent):
             tag = child.tag
             if tag == f"{_W}r":
                 yield from self.run(child, base)
-            elif tag in (f"{_W}del", f"{_W}moveFrom", f"{_W}pPr", f"{_MC}Fallback"):
+            elif tag in (f"{_W}del", f"{_W}moveFrom", f"{_W}pPr"):
                 continue
+            elif tag == f"{_M}oMath":
+                said = " ".join(t.text for t in child.iter() if t.tag in _MATH_TEXT and t.text)
+                if said:
+                    yield {"text": said} | _run_style(base)
+                self.note("Equations are shown as plain text, without their layout or some signs.")
             else:  # hyperlinks, insertions, fields, content controls: their runs
                 yield from self.runs(child, base)
 
@@ -672,6 +865,35 @@ class _Document:
                 char = _symbol(_attr(child, "char"))
                 if char:
                     yield {"text": char} | style
+            elif tag == "ruby":  # the text, then the reading Word sets above it in brackets
+                for part, before, after in (("rubyBase", "", ""), ("rt", "(", ")")):
+                    elem = child.find(f"{_W}{part}")
+                    runs = list(self.runs(elem, base)) if elem is not None else []
+                    if runs:
+                        yield from [{"text": before} | style, *runs, {"text": after} | style]
+            elif tag in ("footnoteReference", "endnoteReference"):
+                own = _attr(child, "customMarkFollows")  # its sign is the run's next text
+                number = self.met(
+                    tag.removesuffix("Reference"),
+                    _attr(child, "id"),
+                    own is not None and own.lower() not in _OFF,
+                )
+                if number:
+                    yield {"text": number, "mark": True} | style | {"valign": "super"}
+            elif tag in ("footnoteRef", "endnoteRef") and self.mark:
+                yield {"text": self.mark, "mark": True} | style | {"valign": "super"}
+            elif tag == "object":
+                self.note(_UNDRAWN)
+
+    def met(self, kind: str, mark_id: str | None, own: bool) -> str:
+        """The number of the footnote or endnote referred to, counted from those before it as
+        Word does by default (1, 2, 3; i, ii, iii); "" for one with a sign of its own."""
+        key = (kind, mark_id)
+        if key not in self.marks:
+            self.numbered[kind] += not own
+            style = "decimal" if kind == "footnote" else "lowerRoman"
+            self.marks[key] = "" if own else _format(self.numbered[kind], style)
+        return self.marks[key]
 
     def drawing(self, elem: ElementTree.Element) -> Iterator[dict | object]:
         """A w:drawing's picture (or a w:pict's nothing), then each text box in it. A picture
@@ -694,6 +916,8 @@ class _Document:
                     "height": height,
                     "alt": alt[:300],
                 }
+        if any(_undrawn(child) for child in elem.iter()):
+            self.note(_UNDRAWN)
         for content in _text_boxes(elem):
             yield _TextBox(content)
 
@@ -701,8 +925,7 @@ class _Document:
         """A list paragraph's number or bullet, counted from the ones before it."""
         num_id, level = num
         counts = self.counts.setdefault(num_id, {})
-        start = _num(lvl.find(f"{_W}start"), "val")
-        counts[level] = counts.get(level, int(start if start is not None else 1) - 1) + 1
+        counts[level] = counts.get(level, self.start(num_id, level) - 1) + 1
         for deeper in [k for k in counts if k > level]:
             del counts[deeper]
         fmt = _attr(lvl.find(f"{_W}numFmt"), "val") or "decimal"
@@ -720,7 +943,7 @@ class _Document:
                 at = int(m.group(1)) - 1
                 other = levels.get(at)
                 kind = _attr(other.find(f"{_W}numFmt"), "val") if other is not None else fmt
-                return _format(counts.get(at, 1), kind or "decimal")
+                return _format(counts.get(at, self.start(num_id, at)), kind or "decimal")
 
             text = re.sub(r"%([1-9])", number, text)
         suffix = _attr(lvl.find(f"{_W}suff"), "val") or "tab"
@@ -742,12 +965,15 @@ class _Document:
         cols = [_pt(_num(col, "w") or 0) for col in tbl.findall(f"{_W}tblGrid/{_W}gridCol")]
         rows = []
         heading = True  # header rows repeat only while they run on from the table's top
-        for tr in tbl.findall(f"{_W}tr"):
+        for tr in _wrapped(tbl, f"{_W}tr"):
             cells = []
-            for tc in tr.findall(f"{_W}tc"):
+            for tc in _wrapped(tr, f"{_W}tc"):
                 span = _num(tc.find(f"{_W}tcPr/{_W}gridSpan"), "val")
                 cells.append(
-                    {"span": max(1, int(span or 1)), "blocks": self.blocks(tc)[:MAX_BLOCKS]}
+                    {
+                        "span": max(1, int(span or 1)),
+                        "blocks": self.cut(self.blocks(tc), MAX_BLOCKS),
+                    }
                 )
             row: dict = {"cells": cells}
             trpr = tr.find(f"{_W}trPr")
@@ -761,6 +987,8 @@ class _Document:
 
 
 _PAGE_BREAK = object()
+_MATH_TEXT = (f"{_M}t", f"{_W}t")
+_UNDRAWN = "A chart, diagram, WordArt or embedded file in the document isn't shown."
 
 
 @dataclass
@@ -768,6 +996,23 @@ class _TextBox:
     """A text box met in a paragraph's runs: its content is drawn after the paragraph."""
 
     content: ElementTree.Element
+
+
+def _wrapped(parent: ElementTree.Element, tag: str) -> Iterator[ElementTree.Element]:
+    """A table's rows (or a row's cells: tag), those inside content controls too."""
+    for child in _known(parent):
+        if child.tag == tag:
+            yield child
+        elif child.tag in (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml"):
+            yield from _wrapped(child, tag)
+
+
+def _undrawn(elem: ElementTree.Element) -> bool:
+    """Whether a part of a drawing holds text of a kind that isn't read: a chart's or a
+    diagram's, which is in another part, a shape's of DrawingML's own, or WordArt's."""
+    if elem.tag == f"{_A}graphicData":
+        return (elem.get("uri") or "").rpartition("/")[2] in ("chart", "chartex", "diagram")
+    return elem.tag == f"{_A}t" or (elem.tag == f"{_V}textpath" and bool(elem.get("string")))
 
 
 def _known(parent: ElementTree.Element) -> Iterator[ElementTree.Element]:
@@ -851,6 +1096,7 @@ def _joined(runs: list[dict]) -> list[dict]:
             last is not None
             and "text" in run
             and "text" in last
+            and not run.get("mark")  # two footnote numbers side by side stay two
             and {k: v for k, v in run.items() if k != "text"}
             == {k: v for k, v in last.items() if k != "text"}
         ):
@@ -874,7 +1120,7 @@ _ROMAN = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "x
 
 def _format(n: int, kind: str) -> str:
     """A list number in its format: 3 as "3", "c", "C", "iii" or "III"."""
-    if kind in ("lowerLetter", "upperLetter") and n > 0:
+    if kind in ("lowerLetter", "upperLetter") and 0 < n <= 780:  # "z" thirty times: Word's last
         letter = chr(ord("a") + (n - 1) % 26) * ((n - 1) // 26 + 1)
         return letter.upper() if kind == "upperLetter" else letter
     if kind in ("lowerRoman", "upperRoman") and 0 < n < 4000:
