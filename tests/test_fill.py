@@ -3,6 +3,7 @@ the person, and what stops the fill. The browser half is in test_fill_browser.py
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -661,6 +662,8 @@ class FormPage:
         self.at, self.navigates, self.told = at, navigates, told
         self.closed = False
         self.guarded = False
+        self.next_guarded = False  # whether a page this one goes on to starts out guarded
+        self.moves = False  # goes on to another page once something is typed
         self.typed = {}
 
     def call(self, kind):
@@ -683,6 +686,11 @@ class FormPage:
 
     def wait_for_timeout(self, ms):
         self.call("wait")
+
+    def add_init_script(self, script):
+        assert script == fill._GUARD_NEXT
+        self.next_guarded = True
+        return SimpleNamespace(close=lambda: setattr(self, "next_guarded", False))
 
     def evaluate(self, script, on=None):
         if script == fill._GUARD:
@@ -714,6 +722,8 @@ class FormField:
         self.page.call("fill")
         assert self.page.guarded  # nothing is typed while the page could submit
         self.page.typed[self.selector] = value
+        if self.page.moves:
+            self.page.guarded = self.page.next_guarded
 
 
 class FormBrowser:
@@ -807,8 +817,17 @@ def test_a_page_that_navigates_away_stops_only_its_own_tab(fill_pages, at):
     assert results[0].stopped is results[2].stopped is None
     assert not any(r.closed for r in results)
     assert len(handed) == 1 and moved in handed[0]
+    assert not moved.guarded and not moved.next_guarded  # the person can submit what it shows
     if at == "guard":  # submitting couldn't be blocked, so nothing was typed
         assert "navigated away" in results[1].stopped and moved.typed == {}
+
+
+def test_a_form_that_goes_on_to_another_page_is_guarded_there_and_released(fill_pages):
+    moves = FormPage()
+    moves.moves = True
+    results, _, _ = fill_pages(moves)
+    assert len(results[0].filled) == 2 and results[0].stopped is None
+    assert not moves.guarded and not moves.next_guarded  # the person can submit it
 
 
 MOVER = Applicant("Ada", "Lovelace", "ada@example.com", relocate=True)

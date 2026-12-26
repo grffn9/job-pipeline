@@ -92,24 +92,30 @@ CAPTCHA = (
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_request(self, *args):
+        self.server.asked.append(self.path.split("?")[0])
+
     def log_message(self, *args):
         pass
 
 
 @pytest.fixture
 def site(tmp_path):
-    """Serve tmp_path/www on 127.0.0.1; write(name, html) adds a page and returns its URL."""
+    """Serve tmp_path/www on 127.0.0.1; write(name, html) adds a page and returns its URL, and
+    write.asked lists the paths the browser has asked for."""
     www = tmp_path / "www"
     www.mkdir()
     server = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0), functools.partial(Quiet, directory=str(www))
     )
+    server.asked = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def write(name: str, html: str) -> str:
         (www / name).write_text(html, encoding="utf-8")
         return f"http://127.0.0.1:{server.server_address[1]}/{name}"
 
+    write.asked = server.asked
     yield write
     server.shutdown()
     server.server_close()
@@ -254,6 +260,150 @@ def test_a_page_rewritten_mid_fill_submits_only_after_the_hand_over(
         raise
     assert {"email", "uuid-auth"} <= {s.key for s in result.filled}  # both on the rewritten page
     assert seen == [["Yes", 0, False], ["Yes", 1, bool(step)]]
+
+
+# Pages that send a form of their own accord once a name is typed in them, each its own way (send);
+# the person's button does the same. The window hears no submit event from any of them.
+SENT_BY_FETCH = "onsubmit=\"event.preventDefault(); fetch('sent.html')\""
+SENDS = {
+    "script-submit": """<form id="app" action="sent.html"><input id="first_name">
+        <button id="go">Continue</button></form>
+        <script>window.send = () => app.submit();</script>""",
+    "shadow-script": f"""<input id="first_name"><div id="host"></div>
+        <button id="go" onclick="send()">Continue</button><script>
+        host.attachShadow({{mode: 'open'}}).innerHTML = `<form {SENT_BY_FETCH}></form>`;
+        window.send = () => host.shadowRoot.querySelector('form').requestSubmit();</script>""",
+    "shadow-html": """<input id="first_name"><div id="host"><template shadowrootmode="open">
+        <form action="sent.html"><button>Next</button></form></template></div>
+        <button id="go" onclick="send()">Continue</button>
+        <script>window.send = () => host.shadowRoot.querySelector('button').click();</script>""",
+    "shadow-closed": """<input id="first_name"><div id="host"></div>
+        <button id="go" onclick="send()">Continue</button><script>
+        const root = host.attachShadow({mode: 'closed'});
+        root.innerHTML = '<form action="sent.html"><button>Next</button></form>';
+        window.send = () => root.querySelector('button').click();</script>""",
+}
+SEND_ON_TYPING = "<script>first_name.addEventListener('input', () => send());</script>"
+
+
+def fill_then_send(site, tmp_path, url, *steps):
+    """Fill url's form, then press its #go as the person would: the result, and whether the site
+    had been sent the form by the hand-over."""
+    early = []
+
+    def hand_over(pages, context):
+        [page] = pages
+        page.wait_for_timeout(300)
+        early.append("/sent.html" in site.asked)
+        with page.expect_request("**/sent.html*"):
+            page.click("#go")
+
+    try:
+        [result] = fill.run(
+            [fill.Tab(url, fill.Plan(list(steps)))],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=lambda line: None,
+            hand_over=hand_over,
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    return result, early
+
+
+NAME_STEP = fill.Step("first_name", "First name", "text", "Ada")
+EMAIL_STEP = fill.Step("email", "Email", "text", "ada@example.com")
+
+
+@pytest.mark.parametrize("way", SENDS)
+def test_a_page_that_sends_its_own_form_sends_it_only_after_the_hand_over(site, tmp_path, way):
+    url = site("form.html", f"<!doctype html><title>Apply</title>{SENDS[way]}{SEND_ON_TYPING}")
+    result, early = fill_then_send(site, tmp_path, url, NAME_STEP)
+    assert result.filled == [NAME_STEP] and result.stopped is None
+    assert early == [False]
+
+
+def test_a_page_the_form_goes_on_to_mid_fill_submits_only_after_the_hand_over(
+    site, tmp_path, monkeypatch
+):
+    site(
+        "next.html",
+        """<!doctype html><title>Apply</title><form id="app" action="sent.html">
+        <input name="email" oninput="app.requestSubmit()">
+        <button id="go">Continue</button></form>""",
+    )
+    url = site(
+        "form.html",
+        """<!doctype html><title>Apply</title>
+        <input id="first_name" oninput="location.href = 'next.html'">""",
+    )
+    do = fill._do
+
+    def do_then_wait(page, step):
+        done = do(page, step)
+        if step == NAME_STEP:
+            page.wait_for_url("**/next.html")
+        return done
+
+    monkeypatch.setattr(fill, "_do", do_then_wait)
+    result, early = fill_then_send(site, tmp_path, url, NAME_STEP, EMAIL_STEP)
+    assert result.filled == [NAME_STEP, EMAIL_STEP] and result.stopped is None
+    assert early == [False]
+
+
+YES_NO = """<button type="button" onclick="window.picked = 'Yes'">Yes</button>
+    <button type="button" onclick="window.picked = 'No'">No</button>"""
+ASKED = "Are you authorized to work in the US?"
+OTHER = "<p>Are you over 18?</p>"
+# A checkbox question (#asked) and the yes/no buttons near it, which are another question's...
+ANOTHERS = {
+    "in-entries": f"""<div><label for="asked">{ASKED}</label>
+        <input type="checkbox" id="asked"></div>
+        <div>{OTHER}{YES_NO}</div>""",
+    "label-around": f"""<label><input type="checkbox" id="asked"> {ASKED}</label>
+        {OTHER}{YES_NO}""",
+    "own-input": f"""<div><input type="checkbox" id="asked"></div>
+        <div>{YES_NO}<input type="checkbox" id="adult" style="display: none"></div>""",
+    "ashby-entries": f"""<div data-field-path="asked"><input type="checkbox" id="asked"></div>
+        <div data-field-path="adult">{YES_NO}</div>""",
+}
+# ...or its own, beside another question.
+OWN = {
+    "beside": f"""<div><p>{ASKED}</p>{YES_NO}
+        <input type="checkbox" id="asked" style="display: none"></div>""",
+    "apart": f"""<div><label for="asked">{ASKED}</label> *
+        <div><input type="checkbox" id="asked" style="display: none"></div>
+        <div>{YES_NO}</div></div>""",
+    "group": f"""<fieldset id="asked"><legend>{ASKED}</legend>{YES_NO}</fieldset>""",
+}
+
+
+@pytest.mark.parametrize("layout", [*ANOTHERS, *OWN])
+def test_only_a_questions_own_yes_no_buttons_answer_it(site, tmp_path, layout):
+    html = (ANOTHERS | OWN)[layout]
+    url = site(
+        "form.html",
+        f"<!doctype html><title>Apply</title><form>{html}<div><label>Email <input></label></div>"
+        "</form>",
+    )
+    picked, said = [], []
+    try:
+        [result] = fill.run(
+            [fill.Tab(url, fill.Plan([fill.Step("asked", ASKED, "choice", "Yes")]))],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=lambda pages, context: picked.append(pages[0].evaluate("window.picked")),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert picked == (["Yes"] if layout in OWN else [None])
+    assert [s.key for s in result.missing] == ([] if layout in OWN else ["asked"])
+    assert (f"Couldn't fill {ASKED}" in "\n".join(said)) is (layout not in OWN)
 
 
 def test_a_visible_captcha_stops_the_fill_before_anything_is_typed(site, packet, tmp_path):
