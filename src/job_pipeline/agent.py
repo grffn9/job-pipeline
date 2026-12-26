@@ -376,8 +376,9 @@ def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
 
 def agent_uv_cache() -> Path:
     """uv's cache for sandboxed agents: their own, so a package one downloads (or plants)
-    never reaches the person's own uv runs."""
-    return Path.home() / ".cache" / "job-pipeline" / "agent-uv"
+    never reaches the person's own uv runs. Its real path: a link on the way (~/.cache kept on
+    another disk) may not be there in the sandbox (_rebuilt)."""
+    return (Path.home() / ".cache" / "job-pipeline" / "agent-uv").resolve()
 
 
 def _claude_home() -> list[str]:
@@ -387,6 +388,17 @@ def _claude_home() -> list[str]:
     if not folder or Path.home().resolve().is_relative_to(real := Path(folder).resolve()):
         return []
     return [str(real)]
+
+
+def _rebuilt(denied: Iterable[str], writable: Iterable[Path]) -> tuple[list[str], list[str]]:
+    """agent_sandbox.rebuilt for Claude Code's sandbox on Linux: the folders to deny and what to
+    allow again, folders and plain files. It can't put a link back, and allowing one would allow
+    what it leads to, so what a link leads to is found there only by its real path."""
+    if temp := os.environ.get("CLAUDE_CODE_TMPDIR", "").strip():
+        writable = (*writable, Path(temp))
+    folders, shown = agent_sandbox.rebuilt(map(Path, denied), writable)
+    shown = [p for p in shown if not p.is_symlink() and (p.is_dir() or p.is_file())]
+    return [str(p) for p in folders], [str(p) for p in shown]
 
 
 def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -> dict:
@@ -401,6 +413,10 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     folder. failIfUnavailable makes Claude Code refuse to start where the sandbox can't run,
     rather than run without it.
 
+    On Linux the folders that hold a denied file are denied too and the rest of what is in them
+    allowed again (_rebuilt), so that a file replaced during the run stays hidden. Seatbelt goes by
+    path, so on macOS it does anyway, and there an allowed folder would show the denied ones in it.
+
     Paths are made absolute: Claude Code reads a relative one against its settings file."""
     cache = agent_uv_cache()
     cache.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
@@ -412,6 +428,10 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     }  # fmt: skip
     if packet is not None:
         files["allowRead"].append(str(Path(packet).resolve()))
+    if LINUX:
+        folders, shown = _rebuilt(files["denyRead"], map(Path, files["allowRead"]))
+        files["denyRead"] = [*folders, *files["denyRead"]]  # outermost first
+        files["allowRead"] += shown
     sandbox = {
         "enabled": True,
         "failIfUnavailable": True,
