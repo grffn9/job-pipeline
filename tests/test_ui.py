@@ -4647,9 +4647,9 @@ def test_the_accounts_data_downloads_as_one_zip(site):
         "jobs.xlsx",
         "packets/4_Acme_AI/4_Acme_AI Resume.docx",
         "survey/answers.json",
-        "survey/resume.docx",
+        "survey/resume-2.docx",  # it replaced the resume.docx the survey was answered with
     ]
-    assert files["survey/resume.docx"] == DOCX
+    assert files["survey/resume-2.docx"] == DOCX
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])

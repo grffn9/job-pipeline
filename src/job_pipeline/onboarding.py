@@ -24,14 +24,15 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext, suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from . import redact
 from .addresses import is_public_url
 from .companies import attach_sources, is_job_board
+from .file_lock import locked
 from .file_retry import retrying
 from .location import state_code
 from .match import LEVELS, Target, is_variant
@@ -1223,6 +1224,12 @@ def _check_cleanable(path: Path) -> None:
             raise OnboardingError(f"{path.name} is no ordinary file, or too big")
 
 
+def _upload_names(step_id: str) -> list[str]:
+    """Every name an upload step's file may have in the folder. Two for each kind: a new upload
+    is saved beside the one it replaces, which stays until the new one is recorded."""
+    return [f"{step_id}{n}{ext}" for ext in _BY_ID[step_id]["accept"] for n in ("", "-2")]
+
+
 def _checked_upload(name: str, data: bytes, accept, refused: str) -> tuple[str, str]:
     """An upload's name as shown back (its last part only, tidied) and its extension;
     SurveyError for a kind accept doesn't list ("'x' <refused> one of ..."), an empty or too
@@ -1265,8 +1272,9 @@ def _counted(suggested: dict | None) -> dict | None:
 
 class Onboarding:
     """The survey's saved answers in one folder: answers.json, plus one file per upload step
-    named after the step (resume.docx), never after what the person called it. The folder is
-    made on the first answer. Safe to share between the server's threads."""
+    named after the step (resume.docx, or resume-2.docx when it replaced that one), never after
+    what the person called it. The folder is made on the first answer. Safe to share between the
+    server's threads, and with other processes (`job-pipeline prefs from-survey`)."""
 
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -1275,6 +1283,14 @@ class Onboarding:
     @property
     def path(self) -> Path:
         return self.folder / ANSWERS_FILE
+
+    @contextmanager
+    def _changing(self) -> Iterator[None]:
+        """Hold answers.json from the read to the write of one change, against this server's
+        threads and other processes; TimeoutError when another process keeps it
+        (file_lock.WAIT). Neither lock is reentrant: nothing inside may take them again."""
+        with self._lock, locked(self.path):
+            yield
 
     def _read(self) -> dict:
         if not self.path.exists():
@@ -1306,15 +1322,17 @@ class Onboarding:
 
     def clean_saved(self) -> None:
         """Take paths and AI keys out of the failed commute draft the file holds (Download my data
-        takes it as it is). Writes only when it has one in it."""
+        takes it as it is). Takes the file's lock and writes only when it has one in it."""
         with self._lock:
             _check_cleanable(self.path)
             data = self._read()
             if data["commute"] is None:
                 return
             stored = json.loads(retrying(lambda: self.path.read_text(encoding="utf-8")))
-            if stored["commute"] != data["commute"]:
-                self._write(data)
+            if stored["commute"] == data["commute"]:
+                return
+        with self._changing():
+            self._write(self._read())
 
     def _write(self, data: dict) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -1365,7 +1383,7 @@ class Onboarding:
     def answer(self, step_id: str, value) -> dict:
         """Check and save one answer; the view after it. SurveyError leaves everything as it was."""
         checked = validate(step_id, value)
-        with self._lock:
+        with self._changing():
             data = self._read()
             if step_id == "experiences":
                 checked = self._on_disk(checked)
@@ -1384,7 +1402,7 @@ class Onboarding:
         as it was."""
         mine = validate("companies", value)
         shown = None if base is None else _company_list(base)
-        with self._lock:
+        with self._changing():
             data = self._read()
             saved = data["answers"].get("companies")
             if isinstance(saved, list):
@@ -1444,21 +1462,37 @@ class Onboarding:
         return {"name": shown, "file": stored, "size": len(data)}
 
     def save_file(self, step_id: str, name: str, data: bytes) -> dict:
-        """Save an upload step's file as <step><ext> and record it; the view after it. The name
-        is only shown back: the folder never gets a path or name the person sent."""
+        """Save an upload step's file as <step><ext> (<step>-2<ext> while the one it replaces has
+        that name) and record it; the view after it. A save that fails leaves the earlier upload
+        and its record as they were. The name is only shown back: the folder never gets a path
+        or name the person sent."""
         spec = step(step_id)
         if spec["kind"] != "file":
             raise SurveyError(f"{spec['label']} doesn't take a file")
         shown, ext = _checked_upload(name, data, spec["accept"], "isn't a document: upload")
-        stored = f"{step_id}{ext}"
-        with self._lock:
+        with self._changing():
             answers = self._read()
-            self.folder.mkdir(parents=True, exist_ok=True)
+            stored = f"{step_id}{ext}"
+            if stored == self._in_use(step_id, answers["answers"]):
+                stored = f"{step_id}-2{ext}"
             _write_atomic(self.folder / stored, data)
-            self._drop_files(step_id, keep=stored)
             answers["answers"][step_id] = {"name": shown, "file": stored, "size": len(data)}
-            self._write(answers)
+            try:
+                self._write(answers)
+            except Exception:
+                with suppress(OSError):  # not recorded: the earlier upload is still the one
+                    (self.folder / stored).unlink()
+                raise
+            self._drop_files(step_id, keep=stored)
             return self._shown(answers)
+
+    def _in_use(self, step_id: str, answers: dict) -> str:
+        """The name of the file an upload step uses now, the drafted letter included, or ""."""
+        saved = answers.get(step_id)
+        if isinstance(saved, dict):
+            return str(saved.get("file") or "")
+        draft = self._draft(answers) if step_id == "cover_letter" else None
+        return draft.name if draft else ""
 
     def uploaded(self, step_id: str) -> tuple[Path, str] | None:
         """The file saved for an upload step and the name the person uploaded it as; None for a
@@ -1472,7 +1506,7 @@ class Onboarding:
         if not isinstance(saved, dict):
             return None
         stored, name = saved.get("file"), saved.get("name")
-        if stored not in [f"{step_id}{ext}" for ext in spec["accept"]]:
+        if stored not in _upload_names(step_id):
             return None
         path = self.folder / stored
         if path.is_symlink() or not path.is_file():
@@ -1480,30 +1514,44 @@ class Onboarding:
         return path, name if isinstance(name, str) and name else stored
 
     def skip(self, step_id: str) -> dict:
-        """Skip an optional upload (None: use a standard style), dropping any file it had. A
-        cover letter skipped already keeps the style drafted for it, if any: drop_letter_draft
-        is what discards that."""
+        """Skip an optional upload (None: use a standard style), dropping any file it had once
+        that is saved. A cover letter skipped already keeps the style drafted for it, if any:
+        drop_letter_draft is what discards that."""
         spec = step(step_id)
         if not (spec["kind"] == "file" and spec.get("optional")):
             raise SurveyError(f"{spec['label']} is needed: it can't be skipped")
-        with self._lock:
+        with self._changing():
             data = self._read()
-            draft = self._draft(data["answers"]) if step_id == "cover_letter" else None
-            self._drop_files(step_id, keep=draft.name if draft else "")
+            before = data["answers"].get(step_id)
+            keep = self._in_use(step_id, data["answers"]) if before is None else ""
             data["answers"][step_id] = None
             self._write(data)
+            self._drop_files(step_id, keep=keep)
+            if before is not None and self._draft(data["answers"]) is not None:
+                # The upload has the draft's name and couldn't be deleted (open in another
+                # program on Windows): it would pass for a drafted style, so it isn't skipped.
+                data["answers"][step_id] = before
+                self._write(data)
+                raise OSError(f"couldn't delete {LETTER_DRAFT}: it may be open somewhere")
             return self._shown(data)
 
-    def _drop_files(self, step_id: str, keep: str = "") -> None:
-        for ext in step(step_id)["accept"]:
-            if f"{step_id}{ext}" != keep:
-                (self.folder / f"{step_id}{ext}").unlink(missing_ok=True)
+    def _drop_files(self, step_id: str, keep: str) -> None:
+        """Delete an upload step's files but keep, those a stopped server left included. One that
+        can't be deleted now is only logged: the next upload or skip tries again."""
+        for name in _upload_names(step_id):
+            path = self.folder / name
+            if name == keep:
+                continue
+            try:
+                retrying(lambda path=path: path.unlink(missing_ok=True))
+            except OSError:
+                logging.getLogger(__name__).warning("couldn't delete the old upload %s", path)
 
     def save_count(self, value) -> dict:
         """Check and save how many companies to ask the AI for; the view after it. A list
         drafted for another number is then stale. SurveyError leaves everything as it was."""
         count = check_count(value)
-        with self._lock:
+        with self._changing():
             data = self._read()
             data["answers"][COUNT_KEY] = count
             self._write(data)
@@ -1512,7 +1560,7 @@ class Onboarding:
     def save_suggestions(self, basis: dict, companies: list[dict]) -> dict:
         """Keep the AI's last company suggestions and the fields and titles they came from, so
         a reload shows them without asking again."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             data["suggested"] = _counted({"basis": dict(basis), "companies": companies})
             self._write(data)
@@ -1529,7 +1577,7 @@ class Onboarding:
         the tiers an earlier draft gave the same home.
         current_only: change nothing when place is no longer the answered home, which the
         person may have corrected while the draft ran."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             if current_only and home(data["answers"]) != place:
                 return self._shown(data)
@@ -1548,7 +1596,7 @@ class Onboarding:
 
     def save_titles(self, drafted: Mapping[str, list[str]]) -> dict:
         """Keep AI-drafted job titles for fields the survey has no built-in titles for."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             data["titles_suggested"].update({f: list(t) for f, t in drafted.items()})
             self._write(data)
@@ -1564,7 +1612,7 @@ class Onboarding:
         """Keep AI-drafted variants of the survey's job titles (match.Target.variants), each
         replacing that title's list. new_only: leave a title that has a list by now, which the
         person may have edited while the draft ran."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             kept = data["title_variants"]
             for title, variants in drafted.items():
@@ -1577,7 +1625,7 @@ class Onboarding:
     def add_title_variant(self, title: object, variant: object) -> dict:
         """Add the person's own way of writing an answered title; the view after it.
         SurveyError, leaving everything as it was, for one match.is_variant refuses."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             title = answered_title(data["answers"], title)
             text = _line(variant, "The other way to write it")
@@ -1600,7 +1648,7 @@ class Onboarding:
     def remove_title_variant(self, title: object, variant: object) -> dict:
         """Take one way of writing an answered title off its list; the view after it. One not
         there (removed in another tab) is no error."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             title = answered_title(data["answers"], title)
             key = _variants_key(data["title_variants"], title)
@@ -1620,7 +1668,7 @@ class Onboarding:
             return self._read()["synced"]
 
     def save_synced(self, record: dict) -> None:
-        with self._lock:
+        with self._changing():
             data = self._read()
             data["synced"] = record
             self._write(data)
@@ -1629,7 +1677,7 @@ class Onboarding:
         """Change the company list in one step, as the Companies tab does: change gets a copy
         of the saved list ([] before it is answered) and returns the new one, which is checked
         as the companies answer is. The view after it; SurveyError leaves everything as it was."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             saved = data["answers"].get("companies")
             listed = saved if isinstance(saved, list) else []
@@ -1687,7 +1735,7 @@ class Onboarding:
         """Discard the drafted cover letter style, so every letter from now on uses the prompt's
         standard style; the view after it. Only a draft in place of a skipped letter, never an
         upload (a .docx one is saved under the same name)."""
-        with self._lock:
+        with self._changing():
             data = self._read()
             draft = self._draft(data["answers"])
             if draft is not None:
@@ -1722,6 +1770,24 @@ class Onboarding:
             out.append(entry)
         return out
 
+    def _documents(
+        self, tries: int = 3
+    ) -> tuple[dict, Path | None, Path | None, dict[Path, bytes]]:
+        """The answers, the resume and cover letter files they name, and what is in those. Read
+        again when the answers changed meanwhile: a packet is built in a process of its own,
+        and the server deletes an upload once another replaces it."""
+        answers = self._read()["answers"]
+        resume, letter = self._resume(answers), self._letter(answers)
+        try:
+            data = {p: p.read_bytes() for p in (resume, letter) if p}
+        except FileNotFoundError:
+            if tries == 1:
+                raise
+            return self._documents(tries - 1)
+        if tries > 1 and self._read()["answers"] != answers:
+            return self._documents(tries - 1)
+        return answers, resume, letter, data
+
     def copy_sources(self, dest: Path) -> dict[str, str | None]:
         """Write a packet's resume sources from the survey into dest: the resume (a .docx as
         template.docx, the layout the resume prompt keeps; any other file as resume.<ext>, its
@@ -1735,23 +1801,21 @@ class Onboarding:
         explains to the agent). The names written: {"resume", "letter"}. OnboardingError, nothing
         written, with neither a resume upload nor saved experiences to write a resume from."""
         with self._lock:
-            answers = self._read()["answers"]
-            resume = self._resume(answers)
+            answers, resume, letter, data = self._documents()
             if resume is None and not _has_experiences(answers):
                 raise OnboardingError(NO_SOURCES)
-            letter = self._letter(answers)
             dest.mkdir(parents=True, exist_ok=True)
             kept = None
             if resume is not None:
                 ext = resume.suffix.lower()
                 kept = "template.docx" if ext == ".docx" else f"resume{ext}"
-                shutil.copyfile(resume, dest / kept)
+                (dest / kept).write_bytes(data[resume])
             names: dict[str, str | None] = {
                 "resume": kept,
                 "letter": f"{LETTER_TEMPLATE}{letter.suffix.lower()}" if letter else None,
             }
             if letter:
-                shutil.copyfile(letter, dest / names["letter"])
+                (dest / names["letter"]).write_bytes(data[letter])
             keys = CONTEXT_KEYS if resume else (*CONTEXT_KEYS, *HEADER_KEYS)
             context = {key: answers[key] for key in keys if key in answers}
             if resume and (skills := _education_skills(answers)):

@@ -96,7 +96,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
   `file_lock.locked` holds a file's lock across processes (`.<name>.lock` beside it), from the
   read to the write, for sources.yaml and companies.md (`boards.Finder`, the start-up merge
-  and a scan's tick, `companies.set_checked`) and for companies.json (`CompanyBook._changing`, since a scan process writes it too), and
+  and a scan's tick, `companies.set_checked`), for companies.json (`CompanyBook._changing`, since a scan process writes it too),
+  for answers.json (`Onboarding._changing`) and the prefs and applicant files (`prefs.changing`, all
+  of `from_survey.sync`), since `prefs from-survey` runs beside the page, and
   around each append to the AI usage ledger and its pruning (`ai_usage.Ledger._append`).
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
@@ -228,7 +230,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   folder's `account.json`. Every ui request works only on `Handler._ws()`, the signed-in account's
   `ui.Workspace` (built in `cli._ui_workspace`); never reach another account's files.
 - Setup survey (the ui's Profile tab): `onboarding.py` defines the questions as data (`STEPS`),
-  checks and saves each answer to `onboarding/answers.json` plus uploads and the files
+  checks and saves each answer to `onboarding/answers.json` plus uploads (a new one beside the old,
+  `resume-2.<ext>` when the kind is the same, and the old deleted only once the answer is saved) and the files
   attached to experiences (`save_attachment`, deleted once a save drops them) (and the AI drafts:
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`), the scan's job titles and level (`target_for_answers`, a
