@@ -129,7 +129,9 @@ async function api(path, body) {
   if (resp.status === 401) {
     // signed out (the session ended, or the owner turned this sign-in off): sign in again
     location.assign("/signin");
-    throw new Error(data.error || "You're signed out.");
+    const error = new Error(data.error || "You're signed out.");
+    error.status = resp.status;
+    throw error;
   }
   if (!resp.ok) {
     const error = new Error(data.error || `${resp.status} ${resp.statusText}`);
@@ -5093,8 +5095,9 @@ function wireMenu() {
 }
 
 // On a server with accounts of its own (auth.provider "app"), the menu offers the Account page,
-// and Sign out ends this browser's session there and goes back to the sign-in page. Behind
-// Cloudflare Access, Sign out stays Access's own logout link.
+// and Sign out ends this browser's session there and goes back to the sign-in page. A refused
+// one (a page opened before the server restarted has an old token) stays here and says so.
+// Behind Cloudflare Access, Sign out stays Access's own logout link.
 function wireSignIn(auth) {
   if (auth.provider !== "app") return;
   $("#menu-account").hidden = false;
@@ -5102,8 +5105,10 @@ function wireSignIn(auth) {
     e.preventDefault();
     try {
       await api("/api/auth/signout", {});
-    } catch {
-      // signed out already: the sign-in page is next either way
+    } catch (err) {
+      if (err.status === 401) return; // signed out already: api opened the sign-in page
+      showError("Sign out didn't work, so you may still be signed in. Reload the page and try again.");
+      return;
     }
     location.assign("/signin");
   });

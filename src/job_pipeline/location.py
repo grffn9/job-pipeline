@@ -460,12 +460,13 @@ def _resolve(comps: list[str]) -> tuple[str, str, str]:
 
 
 _PAREN_RE = re.compile(r"\(([^()]*)\)")
-_REMOTE_RE = re.compile(
-    r"\b(?:fully[- ])?remote(?:[- ](?:friendly|first|only|eligible|optional))?\b", re.I
-)
+_REMOTE = r"remote(?:[- ](?:friendly|first|only|eligible|optional))?\b"
+_REMOTE_RE = re.compile(rf"\b(?:fully[- ])?{_REMOTE}", re.I)
 _HYBRID_RE = re.compile(r"\bhybrid\b", re.I)
-_ONSITE_RE = re.compile(r"\b(?:on[- ]?site|in[- ]office)\b", re.I)
-_MARKERS = (("remote", _REMOTE_RE), ("hybrid", _HYBRID_RE), ("onsite", _ONSITE_RE))
+# "Non-Remote" and "Not remote" are on site. A bare "no" isn't read so: "Oslo, NO - Remote".
+_ONSITE_RE = re.compile(rf"\b(?:on[- ]?site\b|in[- ]office\b|no[nt][-–—\s]*{_REMOTE})", re.I)
+# onsite comes first, so the "remote" in "Non-Remote" is gone before the remote marker is sought.
+_MARKERS = (("onsite", _ONSITE_RE), ("remote", _REMOTE_RE), ("hybrid", _HYBRID_RE))
 _DC_RE = re.compile(r"\bD\.\s?C\b\.?")
 _ONLY_RE = re.compile(r"\s+only$", re.I)  # "Remote (UK only)"
 
