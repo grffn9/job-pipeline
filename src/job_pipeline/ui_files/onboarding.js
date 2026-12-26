@@ -158,6 +158,7 @@
   // node's children become kids, leaving out the null ones (replaceChildren would print "null").
   const fill = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined));
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
   const oneLine = (text) => text.replace(/\s+/g, " ").trim();
   const hostOf = (url) => {
     try {
@@ -460,6 +461,7 @@
       custom: false,
     });
     const fromSuggested = () => (survey.suggested ? survey.suggested.companies.map((c) => entry(c, true)) : []);
+    // Kept and saved best match first, which the slider ticks from; shown by name.
     let list = Array.isArray(answer) ? answer.map((c) => ({ ...c })) : fromSuggested();
     let loading = false;
     let error = "";
@@ -473,6 +475,11 @@
       const was = survey.suggested.basis || {};
       const now = { ...survey.basis, count: asked };
       return Object.keys(now).some((k) => JSON.stringify(was[k]) !== JSON.stringify(now[k]));
+    };
+    // Whether the AI came up with fewer companies than the number it was asked for.
+    const short = () => {
+      const { basis: was, companies } = survey.suggested || {};
+      return Boolean(was && was.count && companies.length < was.count);
     };
     const picked = () => list.filter((c) => c.selected).length;
     let typed = ""; // what the Add a company box holds, not added yet: saved with the list
@@ -598,7 +605,8 @@
             },
           })
         : null;
-      const rows = list.map((c, i) => {
+      const shown = list.map((c, i) => ({ c, i })).sort((a, b) => byName(a.c, b.c));
+      const rows = shown.map(({ c, i }) => {
         const id = `company-${i}`;
         boxes[i] = el("input", {
           type: "checkbox",
@@ -672,6 +680,9 @@
                 ? el("span", { class: "muted", text: `Choose 1 to ${suggestMax}: fewer is quicker.` })
                 : null,
             ),
+        !loading && !error && !stale() && short()
+          ? el("p", { class: "muted", text: `The AI found ${survey.suggested.companies.length} of the ${asked} companies you asked for. Suggest again to look for more, or add your own.` })
+          : null,
         list.length
           ? el(
               "div",
@@ -688,7 +699,7 @@
               { class: "company-slider" },
               el("label", { for: "survey-company-count" }, "Companies to search: ", reading),
               slider,
-              el("span", { class: "muted", text: `Ticks your top ${most === 1 ? "suggestion" : `${most} suggestions`} or fewer; companies you add stay as you set them.` }),
+              el("span", { class: "muted", text: `Ticks your ${most === 1 ? "best match" : `${most} best matches`} or fewer; companies you add stay as you set them.` }),
             )
           : null,
         list.length ? el("ul", { class: "company-list" }, rows) : null,
@@ -1754,7 +1765,7 @@
       case "single":
         return tags([optionLabel(step, v)]);
       case "companies": {
-        const kept = v.filter((c) => c.selected).map((c) => c.name);
+        const kept = v.filter((c) => c.selected).sort(byName).map((c) => c.name);
         const more = kept.length - COMPANIES_SHOWN;
         return el(
           "div",

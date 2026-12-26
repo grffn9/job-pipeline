@@ -865,7 +865,7 @@ def test_plans_that_cant_search_still_suggest_companies_of_every_kind(service, a
     found = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=kinds)
     assert [c["name"] for c in found] == ["Globex"]
     recalled = [body for _, _, body in ai_plans.asked if body["model"] == "plans"]
-    assert len(recalled) == 2
+    assert len(recalled) == 4  # each kind, then each again for the companies still missing
     for body in recalled:
         assert body["messages"][0]["content"].startswith(router.NO_WEB_NOTE)
         assert not {"tools", "plugins", "web_search_options"} & set(body)

@@ -39,7 +39,7 @@ The page has three tabs:
   above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
   sort as your order), jobs found later show above the ones you placed, and **Back to rank
   order** forgets it.
-- **Companies**: the companies your profile picked, each with how it stands (scanned, with
+- **Companies**: the companies your profile picked, by name, each with how it stands (scanned, with
   the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
   jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
   from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add

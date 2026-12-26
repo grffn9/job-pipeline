@@ -991,6 +991,26 @@ def test_the_company_slider_ticks_the_top_suggestions_and_keeps_your_own():
     assert len(sent) == 11
 
 
+def test_the_company_list_is_alphabetical_and_the_slider_still_ticks_the_best_matches():
+    ranked = ["Zeta", "acme", "Globex", "Beta"]  # the AI's best match first
+    answer = [company(n) | {"name": name} for n, name in enumerate(ranked)]
+    answer.append(company(9, custom=True) | {"name": "Delta"})
+    view = {"*": companies_view(4, answer)}
+    shown = run_survey(view, ["slide:2"])
+    order = sorted([*ranked, "Delta"], key=shown["text"].index)
+    assert order == ["acme", "Beta", "Delta", "Globex", "Zeta"]
+    sent = sent_answer(run_survey(view, ["slide:2", "submit"]))["value"]
+    assert [c["name"] for c in sent] == [*ranked, "Delta"]  # saved best first, for the slider
+    assert {c["name"] for c in sent if c["selected"]} == {"Zeta", "acme", "Delta"}
+
+
+def test_a_list_shorter_than_asked_for_says_so():
+    short = run_survey({"*": counted_view(42, count=50, drafted_for=50)}, [])
+    assert "found 42 of the 50 companies you asked for" in short["text"]
+    full = run_survey({"*": counted_view(50, count=50, drafted_for=50)}, [])
+    assert "you asked for" not in full["text"]
+
+
 def test_the_company_slider_stops_at_100():
     shown = run_survey({"*": companies_view(120)}, [])
     (slider,) = shown["sliders"]

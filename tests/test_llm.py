@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import tomllib
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -953,8 +954,8 @@ def test_suggest_companies_fences_the_answers_and_may_browse_for_who_is_hiring()
     assert llm.suggest_companies(["Finance"], ["Analyst"], backend, limit=12) == [
         {"name": "Fidelity", "why": "asset manager", "type": "", "careers": ""}
     ]
-    (prompt,) = backend.prompts
-    assert backend.web == [True]
+    prompt = backend.prompts[0]
+    assert all(backend.web)
     fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
     inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
     assert "Finance" in inside and "Analyst" in inside
@@ -992,12 +993,14 @@ TYPES = [("startup", "Startups", 2), ("large", "Large enterprises", 3)]
 
 
 def test_suggest_companies_drafts_each_company_type_in_its_own_call_at_once():
-    replies = {"Startups": [{"name": "Acme"}], "Large enterprises": [{"name": "Globex"}]}
+    replies = {"Startups": [{"name": f"S{n}"} for n in range(2)],
+               "Large enterprises": [{"name": f"L{n}"} for n in range(3)]}  # fmt: skip
     backend = TypeBackend(replies, together=2)
     llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=TYPES,
                           home="Boston, MA 02108")  # fmt: skip
-    assert len(backend.prompts) == 2 and backend.web == [True, True]
-    for prompt in backend.prompts:
+    first = backend.prompts[:2]
+    assert all(backend.web)
+    for prompt in first:
         fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
         inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
         assert "Finance" in inside and "Analyst" in inside and "Boston, MA 02108" in inside
@@ -1023,8 +1026,10 @@ def test_suggest_companies_mixes_the_batches_each_name_once():
     assert companies == [
         {"name": "Globex", "why": "", "type": "large", "careers": "https://globex.com/jobs"},
         {"name": "Acme", "why": "early-stage", "type": "startup", "careers": ""},
-        {"name": "Hooli", "why": "", "type": "startup", "careers": ""},
         {"name": "Initech", "why": "", "type": "large", "careers": ""},
+        {"name": "Hooli", "why": "", "type": "startup", "careers": ""},
+        # in place of the shared name: no more large ones came, so a startup fills the list
+        {"name": "Pied Piper", "why": "", "type": "startup", "careers": ""},
     ]
 
 
@@ -1057,6 +1062,93 @@ def test_suggest_companies_is_an_error_only_when_every_batch_fails():
     replies = {"Startups": llm.LLMError("timed out"), "Large enterprises": [{"name": ""}]}
     with pytest.raises(llm.LLMError, match="no companies.*startup: .*timed out"):
         llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies), company_types=TYPES)
+
+
+class Employers:
+    """An AI that knows these employers per company type and lists the first ones it isn't told
+    to leave out, at most `most` a call; the calls numbered in failing raise."""
+
+    def __init__(self, known, most=100, failing=()):
+        self.known, self.most, self.failing = known, most, failing
+        self.asked = []  # (type's label, how many) per call
+        self._lock = threading.Lock()
+
+    def run(self, prompt, web=False, task=None):
+        fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+        inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
+        (label,) = [label for label in self.known if f"Kind of company: {label}" in inside]
+        want = int(re.search(r"List up to (\d+) ", prompt).group(1))
+        with self._lock:
+            self.asked.append((label, want))
+            call = len(self.asked)
+        if call in self.failing:
+            raise llm.LLMError("timed out")
+        listed = re.search(r"^Already listed: (.*)$", inside, re.M)
+        had = listed.group(1).split("; ") if listed else []
+        new = [name for name in self.known[label] if name not in had]
+        return json.dumps([{"name": name} for name in new[: min(want, self.most)]])
+
+
+def names(prefix, n):
+    return [f"{prefix}{i}" for i in range(n)]
+
+
+def suggested_for(backend, **kwargs):
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=TYPES,
+                                      **kwargs)  # fmt: skip
+    assert len({c["name"].lower() for c in companies}) == len(companies)
+    return Counter(c["type"] for c in companies)
+
+
+def test_suggest_companies_replaces_a_company_two_types_share():
+    backend = Employers({"Startups": names("S", 9), "Large enterprises": ["S0", *names("L", 9)]})
+    assert suggested_for(backend) == {"startup": 2, "large": 3}
+    assert backend.asked[2:] == [("Large enterprises", 1)]  # only what was missing
+
+
+def test_suggest_companies_asks_again_when_the_ai_lists_too_few():
+    backend = Employers({"Startups": names("S", 9), "Large enterprises": names("L", 9)}, most=1)
+    assert suggested_for(backend) == {"startup": 2, "large": 3}
+
+
+def test_suggest_companies_asks_a_failed_type_again():
+    # Both first calls run at once, so whichever is first fails; its type is asked again.
+    backend = Employers(
+        {"Startups": names("S", 9), "Large enterprises": names("L", 9)}, failing=(1,)
+    )
+    assert suggested_for(backend) == {"startup": 2, "large": 3}
+
+
+def test_suggest_companies_fills_a_type_that_has_run_out_from_the_others():
+    backend = Employers({"Startups": names("S", 1), "Large enterprises": names("L", 9)})
+    assert suggested_for(backend) == {"startup": 1, "large": 4}
+
+
+def test_suggest_companies_stops_asking_once_there_are_no_more():
+    backend = Employers({"Startups": names("S", 1), "Large enterprises": names("L", 1)})
+    assert suggested_for(backend) == {"startup": 1, "large": 1}
+    assert len(backend.asked) == 4  # each type asked once more, then no further
+
+
+def test_suggest_companies_keeps_what_it_has_when_a_later_call_fails():
+    backend = Employers({"Startups": names("S", 9), "Large enterprises": names("L", 9)},
+                        most=1, failing=range(3, 99))  # fmt: skip
+    assert suggested_for(backend) == {"startup": 1, "large": 1}
+
+
+def test_suggest_companies_without_types_asks_for_the_rest_too():
+    known = names("Co", 9)
+
+    class Short:
+        prompts = []
+
+        def run(self, prompt, web=False, task=None):
+            self.prompts.append(prompt)
+            start = 3 * (len(self.prompts) - 1)
+            return json.dumps([{"name": name} for name in known[start : start + 3]])
+
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], Short(), limit=5)
+    assert [c["name"] for c in companies] == known[:5]
 
 
 def test_suggest_companies_keeps_only_company_careers_sites():
