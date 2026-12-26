@@ -80,6 +80,12 @@ def test_bubblewrap_can_build_its_sandbox_without_cap_sys_admin(profile, name, a
     assert allowed(profile, name, arch=arch)
 
 
+def test_chromium_can_build_its_sandbox_with_every_capability_dropped(app, profile):
+    # its renderers' helper process moves into an empty root; Docker's default asks CAP_SYS_CHROOT
+    assert app["cap_drop"] == ["ALL"]
+    assert allowed(profile, "chroot", caps=frozenset())
+
+
 @pytest.mark.parametrize("name", STILL_REFUSED)
 def test_the_rest_of_dockers_default_filter_stays(profile, name):
     assert not allowed(profile, name)

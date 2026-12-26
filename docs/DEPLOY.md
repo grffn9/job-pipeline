@@ -58,8 +58,10 @@ cache, reads nothing under `/data/profiles` (other accounts' files) or the proje
 except the packet it is building, and reaches only PyPI. Docker's default seccomp profile refuses the user namespaces
 bubblewrap creates, so the `app` service runs under `deploy/seccomp.json` instead: Docker's
 default profile (moby `docker-v29.9.3`) with one rule added at the end, letting `clone`,
-`unshare`, `mount`, `umount2` and `pivot_root` through without `CAP_SYS_ADMIN`. Every other
-syscall rule is Docker's, and the container keeps Docker's default capabilities. The cost is
+`unshare`, `mount`, `umount2` and `pivot_root` through without `CAP_SYS_ADMIN`, and `chroot`, which
+Chromium's sandbox calls, without `CAP_SYS_CHROOT`. The kernel still asks for those capabilities,
+which a process has only inside a user namespace of its own. Every other
+syscall rule is Docker's, and the container drops every capability. The cost is
 that code in the container can create user namespaces, which reach more of the host kernel
 than Docker's default allows; `seccomp=unconfined` would also work but drops the whole filter.
 When you update Docker, take its newer default profile and add the same rule back.
@@ -139,8 +141,8 @@ browser adds a few hundred MB to the image.
 Chromium's own sandbox stays on (`JOB_PIPELINE_BROWSER_SANDBOX=on`, the compose default, which
 passes Playwright MCP `--sandbox`; on Linux it would otherwise start Chromium with
 `--no-sandbox`). It isolates the renderer that runs a career site's own scripts, and builds on the
-same user namespaces bubblewrap uses, which `deploy/seccomp.json` already lets through, so no
-other syscall or capability is added. A host that refuses unprivileged user namespaces fails
+same user namespaces bubblewrap uses, plus `chroot`, which `deploy/seccomp.json` lets through; no
+capability is added. The Image workflow starts it this way. A host that refuses unprivileged user namespaces fails
 bubblewrap's check and Chromium's start alike ("No usable sandbox"); fix the host, or set
 `JOB_PIPELINE_BROWSER_SANDBOX=off` in `.env` to run Chromium without it. Bubblewrap itself never
 wraps the browser: the agent has no shell (`--tools ""`), and Playwright MCP runs beside Claude
