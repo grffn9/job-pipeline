@@ -563,7 +563,9 @@ any answer after that, or commute tiers drafted later, updates them):
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email,
   `location` from your basics' city and state (no ZIP; nothing when the basics give no home), the
   links you gave, the work-authorization questions you answered yes or no, and `relocate` when
-  you said whether you'd move (not when you picked "Not sure").
+  you said whether you'd move (not when you picked "Not sure"). Clearing one of these answers
+  later takes the value the survey wrote back out, so it is yours to answer on each form again; a
+  value you wrote or changed in the file yourself stays.
 
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values (old → new)
