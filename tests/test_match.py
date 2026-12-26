@@ -1,3 +1,4 @@
+import unicodedata
 from datetime import date
 
 import pytest
@@ -726,3 +727,86 @@ def test_clearance_required_stands_when_a_higher_one_is_preferred(text):
 )
 def test_clearance_that_is_itself_only_preferred_is_obtainable(text):
     assert clearance_status(text) == "obtainable"
+
+
+# --- titles in any script, and C, C++ and C# ---
+
+C_TITLES = ("C Developer", "C++ Developer", "C# Developer")
+
+
+@pytest.mark.parametrize("wanted", C_TITLES)
+def test_c_cpp_and_c_sharp_are_different_titles(wanted):
+    assert [t for t in C_TITLES if Target((wanted,)).title_match(t)] == [wanted]
+    assert all(is_variant(t, wanted) for t in C_TITLES if t != wanted)
+
+
+@pytest.mark.parametrize(
+    "wanted, title, matches",
+    [
+        ("C++ Developer", "Objective C Developer", False),
+        ("C++ Developer", "Embedded Developer (C/C++)", True),
+        ("C Developer", "Embedded Developer (C/C++)", True),
+        ("C# Developer", "Developer, C#/.NET", True),
+        ("C# Developer", "\uff23\uff03 Developer", True),  # full-width "C#"
+        ("C++ Developer", "C++17 Developer", True),
+        ("C++エンジニア", "組込みC++エンジニア", True),  # Japanese writes no spaces
+        ("C++エンジニア", "C#エンジニア", False),
+        ("AI", "AIエンジニア", True),
+        # Any other sign only separates words.
+        ("AI ML Engineer", "AI+ML Engineer", True),
+        ("R&D Engineer", "Engineer, R & D", True),
+        (".NET Developer", "NET Developer #1234", True),
+        ("AI/ML Engineer", "ML/AI Engineers", True),
+        ("iOS Developer", "iOS™ Developer", True),
+        # Accents, case and Unicode forms make no difference.
+        ("Café Manager", "CAFE MANAGER", True),
+        ("Cafe Manager", "Cafe\u0301 Manager", True),
+        ("Software Engineer", "Ｓｏｆｔｗａｒｅ　Ｅｎｇｉｎｅｅｒ", True),
+        ("データエンジニア", "テ\u3099ータエンシ\u3099ニア", True),
+        # Marks that spell a word tell it from another.
+        ("ガス", "カス", False),
+        ("की", "कु", False),
+    ],
+)
+def test_a_survey_title_matches_by_its_words_in_any_form(wanted, title, matches):
+    assert (Target((wanted,)).title_match(title) == wanted) is matches
+
+
+SCRIPTS = (
+    "ソフトウェアエンジニア",
+    "Инженер-программист",
+    "软件工程师",
+    "소프트웨어 엔지니어",
+    "مهندس برمجيات",
+    "מהנדס תוכנה",
+    "सॉफ्टवेयर इंजीनियर",
+    "วิศวกรซอฟต์แวร์",
+    "Μηχανικός Λογισμικού",
+    "Kỹ sư phần mềm",
+    "匠",
+)
+
+
+@pytest.mark.parametrize("title", SCRIPTS)
+def test_a_title_in_any_script_matches_itself_and_no_other(title):
+    target = Target((title,), "entry")
+    for form in ("NFC", "NFD", "NFKC", "NFKD"):
+        written = unicodedata.normalize(form, title)
+        assert prefilter(job(written), target=target)
+        assert prefilter(job(written.upper()), target=target)
+    assert [t for t in SCRIPTS if target.title_match(t)] == [title]
+    assert not is_variant(title, title) and is_variant(title, "Accountant")
+
+
+@pytest.mark.parametrize("title", ["Sr. Cafe\u0301 Cook", "Ｓｅｎｉｏｒ Café Cook"])
+def test_a_level_counts_in_any_unicode_form(title):
+    cafe = Target(("Café Cook",), "entry")
+    assert cafe.title_match(title) and not prefilter(job(title), target=cafe)
+    assert prefilter(job(title), target=Target(cafe.titles, "senior"))
+    assert not is_variant(title, "Café Cook")
+
+
+def test_a_full_width_intern_title_is_an_internship():
+    title = "Ａｃｃｏｕｎｔａｎｔ Ｉｎｔｅｒｎ"
+    assert Target(("Accountant",), "entry").rule_match(title) is None
+    assert Target(("Accountant",), "internship").rule_match(title) == ("Accountant", "intern")
