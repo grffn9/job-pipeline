@@ -170,7 +170,11 @@ told not to repeat, with each new one's length against its limit (`job-pipeline 
 --add --request "..."`), and **Undo last change** takes them back off. Neither works while a run is working on the packet.
 The review's own packet builder (build or tailor the packet, revise a piece, answer your questions)
 keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
-does; a job you have marked applied, or moved further on, keeps the packet it has.
+does; a job you have marked applied, or moved further on, keeps the packet it has. Its **Revise
+packet** rebuilds a resume or cover letter from its text, so the document's formatting is replaced
+(the page says so first), while **Revise with AI** edits the document itself. The text of the
+page header is kept, and changed only when your notes ask for it; a header it can't keep (page
+numbers, or one that changes between sections) is refused and the document stays as it is.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay
