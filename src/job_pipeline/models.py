@@ -78,6 +78,10 @@ class Job:
     # The causes that score was rated against, as llm.causes_key ("" = unknown or unrated), so
     # a rescan after the causes change rates the stored job again (db._merge).
     mission_causes: str = ""
+    # How likely the person's experience is to get them an interview, 1-5 as the AI judged it
+    # (llm.rate_fit, on fit.py's scale); 0 = not rated (no AI, or no experience to judge by).
+    fit: int = 0
+    fit_profile: str = ""  # the background that was rated against, as llm.fit_key
     balance: int = 0  # signals for minus against work-life balance (balance.score); 0 = none
     stability: int = 0  # 1 stable, -1 temporary, 0 no signal (stability.score)
     # Where that signal came from: stability.POSTING or EMPLOYER, "" = neither gave an answer.

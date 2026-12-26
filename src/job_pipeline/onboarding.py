@@ -258,6 +258,7 @@ PRIORITIES = (
     ("culture", "Team and culture"),
     ("titles", "Job title fit"),
     ("size", "Company size"),
+    ("fit", "Fit with your experience"),
 )
 # The survey priorities a prefs rank key measures (prefs.RANK_KEYS). The rest need data per job
 # before they can rank anything.
@@ -272,10 +273,11 @@ PRIORITY_RANK = {
     "stability": "stability",
     "titles": "title",
     "size": "size",
+    "fit": "fit",
 }
 # Priorities asked since the survey first shipped: a priorities answer saved before one was
 # asked ranks it after the ones it ordered, where the survey now shows it.
-NEWER_PRIORITIES = ("titles", "size")
+NEWER_PRIORITIES = ("titles", "size", "fit")
 
 
 # The kinds of company the person ranks before the AI drafts their company list (the values
@@ -1988,7 +1990,7 @@ def board_scanner(
             if not listed:
                 return {"state": "skipped", "source": found["source"], "jobs": None,
                         "message": "no longer on your list"}  # fmt: skip
-            save(matches)
+            save([*matches, *(getattr(result, "far", None) or [])])  # far ones: only rated
         message = _jobs(len(matches))
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"

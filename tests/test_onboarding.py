@@ -778,7 +778,7 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
         Prefs(rank=("fde", "effort")),
         {"priorities": ["pay", "location"], "personal": BASICS},
     )
-    assert prefs.rank == ("comp", "location", "title", "size", "fde", "effort")  # newer ones
+    assert prefs.rank == ("comp", "location", "title", "size", "fit", "fde", "effort")  # newer ones
     assert prefs.home == "Boston, MA"
 
 
@@ -787,7 +787,7 @@ def test_survey_culture_priority_ranks_by_the_culture_key():
         Prefs(rank=("fde",)),
         {"priorities": ["culture", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("culture", "comp", "title", "size", "fde")
+    assert prefs.rank == ("culture", "comp", "title", "size", "fit", "fde")
     assert onboarding.PRIORITY_RANK["culture"] == "culture"
 
 
@@ -796,7 +796,7 @@ def test_survey_benefits_priority_ranks_by_the_benefits_key():
         Prefs(rank=("fde",)),
         {"priorities": ["benefits", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("benefits", "comp", "title", "size", "fde")
+    assert prefs.rank == ("benefits", "comp", "title", "size", "fit", "fde")
     assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
@@ -808,7 +808,7 @@ def test_job_title_fit_is_a_priority_that_ranks_by_the_title_key():
         Prefs(rank=("fde",)),
         {"priorities": ["titles", "pay", "mission"], "titles": ["AI Engineer", "Data Scientist"]},
     )
-    assert prefs.rank == ("title", "comp", "mission", "size", "fde")
+    assert prefs.rank == ("title", "comp", "mission", "size", "fit", "fde")
 
 
 def test_the_survey_titles_become_the_prefs_titles_in_the_persons_order():
@@ -821,14 +821,14 @@ def test_the_survey_titles_become_the_prefs_titles_in_the_persons_order():
 def test_an_older_priorities_answer_ranks_a_newer_priority_after_the_ones_it_ordered():
     older = [p for p in PRIORITY_ORDER if p != "titles"]  # saved before job title fit was asked
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), {"priorities": older})
-    assert prefs.rank[-3:] == ("size", "title", "fde")
+    assert prefs.rank[-3:] == ("fit", "title", "fde")
 
 
 def test_company_size_is_a_priority_that_ranks_by_the_size_key():
     assert "size" in PRIORITY_ORDER
     assert onboarding.PRIORITY_RANK["size"] == "size"
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), {"priorities": ["size", "pay"]})
-    assert prefs.rank == ("size", "comp", "title", "fde")
+    assert prefs.rank == ("size", "comp", "title", "fit", "fde")
 
 
 def test_the_company_types_and_each_companys_type_become_the_size_prefs():
@@ -848,9 +848,9 @@ def test_the_company_types_and_each_companys_type_become_the_size_prefs():
 
 
 def test_an_older_priorities_answer_ranks_company_size_last_after_job_title_fit():
-    older = [p for p in PRIORITY_ORDER if p not in ("titles", "size")]
+    older = [p for p in PRIORITY_ORDER if p not in ("titles", "size", "fit")]
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), {"priorities": older})
-    assert prefs.rank[-3:] == ("title", "size", "fde")
+    assert prefs.rank[-4:] == ("title", "size", "fit", "fde")
 
 
 def test_the_titles_step_asks_for_the_picks_in_priority_order():
@@ -865,7 +865,7 @@ def test_survey_growth_priority_ranks_by_the_growth_key():
         Prefs(rank=("fde",)),
         {"priorities": ["growth", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("growth", "comp", "title", "size", "fde")
+    assert prefs.rank == ("growth", "comp", "title", "size", "fit", "fde")
     assert onboarding.PRIORITY_RANK["growth"] == "growth"
 
 
@@ -874,7 +874,7 @@ def test_survey_job_security_priority_ranks_by_the_stability_key():
         Prefs(rank=("fde",)),
         {"priorities": ["stability", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("stability", "comp", "title", "size", "fde")
+    assert prefs.rank == ("stability", "comp", "title", "size", "fit", "fde")
     assert onboarding.PRIORITY_RANK["stability"] == "stability"
     assert onboarding.unused_priorities({"priorities": ["stability"]}) == []
 
@@ -886,7 +886,7 @@ def test_survey_mission_priority_ranks_by_the_mission_key_with_the_causes_given(
         "personal": BASICS,
     }
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), answers)
-    assert prefs.rank == ("mission", "comp", "balance", "title", "size", "fde")
+    assert prefs.rank == ("mission", "comp", "balance", "title", "size", "fit", "fde")
     assert prefs.mission == "Climate; public health"
     assert onboarding.PRIORITY_RANK["mission"] == "mission"
 
@@ -945,7 +945,7 @@ def test_survey_balance_priority_ranks_by_the_balance_key():
         Prefs(rank=("fde",)),
         {"priorities": ["balance", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("balance", "comp", "title", "size", "fde")
+    assert prefs.rank == ("balance", "comp", "title", "size", "fit", "fde")
     assert onboarding.PRIORITY_RANK["balance"] == "balance"
     assert "Work-life balance" not in onboarding.unused_priorities({"priorities": ["balance"]})
 
@@ -1675,7 +1675,7 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     store = Onboarding(tmp_path)
     assert store.view()["unused_priorities"] == []
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability",
-             "titles", "size"]  # fmt: skip
+             "titles", "size", "fit"]  # fmt: skip
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == []  # every priority ranks by its own key
     assert onboarding.unused_priorities({"priorities": ["pay", "someday"]}) == ["someday"]

@@ -482,6 +482,7 @@ EXPORT_COLUMNS = [
     ("Culture", "culture"),  # what the AI read of the team and culture; blank = no signal
     ("Growth", "growth"),  # career-growth signals it lists (growth.score); blank = none
     ("Mission", "mission"),  # fit with the person's causes, 1-5 (llm.rate_mission); blank = none
+    ("Fit", "fit"),  # chance of an interview, 1-5 (llm.rate_fit); blank = not rated
     ("Balance", "balance"),  # signals for minus against work-life balance; blank = no signal
     ("Job security", "stability"),  # Stable or Temporary (stability.label); blank = no signal
     ("Essays", "essays"),
@@ -506,6 +507,7 @@ def _cell(rec: dict, field: str, summary: dict):
         "benefits",
         "growth",
         "mission",
+        "fit",
         "balance",
     ):  # blank when there is no signal, not a zero
         return v or ""

@@ -105,6 +105,7 @@ RANK_KEYS = (
     "culture",
     "growth",
     "mission",
+    "fit",
     "balance",
     "stability",
     "title",

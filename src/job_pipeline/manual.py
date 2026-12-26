@@ -154,6 +154,16 @@ def rate_mission(job: Job, text: str, causes: str, backend: llm.Backend | llm.Ch
     job.mission, job.mission_causes = rated.mission, rated.mission_causes
 
 
+def rate_fit(job: Job, text: str, background: str, backend: llm.Backend | llm.Chain | None) -> None:
+    """Score how likely the person's background is to get them an interview, from the posting
+    text, in place (llm.rate_fit). No AI, background or text leaves fit 0 (not rated)."""
+    if backend is None or not background:
+        return
+    rated = replace(job, description=text or job.description)
+    llm.rate_fit([rated], background, backend)
+    job.fit, job.fit_profile = rated.fit, rated.fit_profile
+
+
 def fill_culture(
     job: Job, backend: llm.Backend | llm.Chain | None, book: CultureBook | None = None
 ) -> None:
