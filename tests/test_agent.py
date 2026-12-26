@@ -524,6 +524,39 @@ def test_the_sandboxed_shell_cannot_read_a_claude_folder_set_elsewhere(
     assert denied() == usual
 
 
+def test_on_linux_a_hidden_files_folder_is_hidden_and_the_rest_of_it_allowed(
+    on_path, posix, tmp_path, monkeypatch
+):
+    """Hiding the file alone ends when Claude Code, or the server, puts a new one in its place.
+    macOS hides a path, so there nothing more is asked."""
+    home, server = tmp_path / "home", tmp_path / "server"
+    for name in (".claude.json", ".ssh/id", "notes.txt", ".local/bin/uv"):
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text("x", encoding="utf-8")
+    server.mkdir()
+    (server / "prefs.yaml").write_text("x", encoding="utf-8")
+    (server / "sources.yaml").write_text("x", encoding="utf-8")
+    try:
+        (home / "keys").symlink_to(home / ".ssh", target_is_directory=True)
+        (home / "all").symlink_to(tmp_path, target_is_directory=True)
+        (home / "sources").symlink_to(server / "sources.yaml")
+    except OSError:
+        pytest.skip("can't make a link here")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(agent, "agent_uv_cache", lambda: tmp_path / "caches" / "agent-uv")
+    private = (server / "prefs.yaml",)
+    mac = agent.sandbox_settings(private=private)["sandbox"]["filesystem"]
+    assert str(home.resolve()) not in mac["denyRead"] and len(mac["allowRead"]) == 1
+    monkeypatch.setattr(agent, "LINUX", True)
+    files = agent.sandbox_settings(private=private)["sandbox"]["filesystem"]
+    assert files["denyRead"] == [str(home.resolve()), str(server.resolve()), *mac["denyRead"]]
+    # nor a link to what is hidden, which Claude Code would follow
+    shown = [home / ".local", home / "notes.txt", home / "sources", server / "sources.yaml"]
+    base = [p.parent.resolve() / p.name for p in shown]
+    assert files["allowRead"] == [*mac["allowRead"], *map(str, base)]
+
+
 def test_private_paths_reach_the_sandbox_as_absolute_paths(on_path, posix, tmp_path, monkeypatch):
     """Claude Code resolves a relative sandbox path against its settings file, not the folder
     job-pipeline means, so every path it gets is absolute."""

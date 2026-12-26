@@ -260,7 +260,11 @@ def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run
     ]
     for path in replaced[:-1]:
         path.write_text('{"note": "CANARY"}', encoding="utf-8")
+    denied = run.home / ".config" / "gh" / "hosts.yml"  # a hidden folder in one that isn't
+    denied.parent.mkdir(parents=True)
+    denied.write_text("CANARY", encoding="utf-8")
     open_ones = {
+        run.home / ".config" / "tool.txt": "CONFIG",
         run.home / "notes.txt": "NOTES",
         run.home / ".local" / "share" / "tool.txt": "TOOL",
         server / "sources.yaml": "SOURCES",
@@ -286,7 +290,7 @@ def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run
 
     replacing = threading.Thread(target=replace, daemon=True)
     replacing.start()
-    paths = [*replaced, *open_ones, run.home / "link" / "linked.txt"]
+    paths = [*replaced, denied, *open_ones, run.home / "link" / "linked.txt"]
     [read] = run.go(
         f"uv run --no-project python wait.py {' '.join(map(str, paths))}", private=replaced[2:]
     )

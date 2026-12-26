@@ -366,6 +366,28 @@ def _claude_home() -> list[str]:
     return [str(real)]
 
 
+def _rebuilt(denied: Iterable[str], writable: Iterable[Path]) -> tuple[list[str], list[str]]:
+    """agent_sandbox.rebuilt for Claude Code's sandbox on Linux: the folders to deny and what to
+    allow again, folders and plain files. Claude Code follows an allowed link, so none that leads
+    to what is hidden is allowed."""
+    denied = [Path(p).expanduser() for p in denied]
+    if temp := os.environ.get("CLAUDE_CODE_TMPDIR", "").strip():
+        writable = (*writable, Path(temp))
+    folders, shown = agent_sandbox.rebuilt(denied, writable)
+    real = [p.resolve() for p in denied]
+
+    def allowed(entry: Path) -> bool:
+        to = entry.resolve()
+        if not entry.is_symlink() or not (to.is_dir() or to.is_file()):
+            return to.is_dir() or to.is_file()
+        return not (
+            any(to.is_relative_to(p) for p in real)
+            or any(p.is_relative_to(to) for p in (*real, *folders))
+        )
+
+    return [str(p) for p in folders], [str(p) for p in shown if allowed(p)]
+
+
 def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -> dict:
     """Claude Code settings (passed with --settings) that run every shell command the agent
     starts, and their children, in the OS sandbox: writes only to the working folder (the
@@ -378,6 +400,10 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     folder. failIfUnavailable makes Claude Code refuse to start where the sandbox can't run,
     rather than run without it.
 
+    On Linux the folders that hold a denied file are denied too and the rest of what is in them
+    allowed again (_rebuilt), so that a file replaced during the run stays hidden. Seatbelt goes by
+    path, so on macOS it does anyway, and there an allowed folder would show the denied ones in it.
+
     Paths are made absolute: Claude Code reads a relative one against its settings file."""
     cache = agent_uv_cache()
     cache.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
@@ -389,6 +415,10 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     }  # fmt: skip
     if packet is not None:
         files["allowRead"].append(str(Path(packet).resolve()))
+    if LINUX:
+        folders, shown = _rebuilt(files["denyRead"], map(Path, files["allowRead"]))
+        files["denyRead"] = [*folders, *files["denyRead"]]  # outermost first
+        files["allowRead"] += shown
     sandbox = {
         "enabled": True,
         "failIfUnavailable": True,

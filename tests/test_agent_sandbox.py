@@ -96,6 +96,7 @@ def linux(box, monkeypatch):
     (run / "user" / "1000").mkdir(parents=True)
     for sock in ("docker.sock", "user/1000/docker.sock", "host.sock"):
         (run / sock).touch()
+    monkeypatch.setattr(agent_sandbox, "_SYSTEM", (run.resolve(),))
     monkeypatch.setattr(agent, "DOCKER_SOCKET", run / "docker.sock")
     monkeypatch.setattr(agent, "RUNTIME_FOLDERS", run / "user")
     monkeypatch.setattr(agent.os, "getuid", lambda: 1000, raising=False)
@@ -128,6 +129,8 @@ def test_on_linux_copilot_runs_inside_bubblewrap(linux):
     assert all(p.is_dir() for p in writable)
     caches = home / ".cache" / "job-pipeline"  # other runs' folders
     hidden = {str(linux["profiles"]), str(home / ".ssh"), str(home / ".codex"), str(caches)}
+    # and the folders that hold a hidden file, which are put back without it
+    hidden |= {str(home), str(home / ".cache"), str(linux["secret"].parent)}
     assert {p for (p,) in pairs(ours, "--tmpfs")} == {"/tmp", *hidden}
     assert {p for (p,) in pairs(ours, "--remount-ro")} == hidden
     masked = {to for of, to in pairs(ours, "--ro-bind", 2) if of == "/dev/null"}
@@ -307,6 +310,54 @@ def test_a_denied_path_is_followed_to_where_it_is(tmp_path):
         pytest.skip("can't make a link here")
     access = Access.of(None, (), (tmp_path / "link", tmp_path / "real" / "inner"))
     assert access.deny_read == ((tmp_path / "real").resolve(),)
+
+
+def rebuilt_in(base, denied, writable=()):
+    """agent_sandbox.rebuilt's folders and what it puts back, as names under base."""
+    folders, shown = agent_sandbox.rebuilt([base / p for p in denied], [base / p for p in writable])
+    base = base.resolve()
+    return tuple([p.relative_to(base).as_posix() for p in found] for found in (folders, shown))
+
+
+@pytest.fixture
+def tree(tmp_path):
+    for name in ("home/.claude.json", "home/.claude.json.backup", "home/notes.txt",
+                 "home/.ssh/id", "home/.config/gh/hosts", "home/.config/uv/uv.toml",
+                 "home/.local/bin/uv", "home/repo/.env", "home/repo/src/a.py",
+                 "home/repo/applications/1_x/posting.md"):  # fmt: skip
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    return tmp_path
+
+
+def test_a_hidden_files_folder_is_rebuilt_without_it(tree):
+    """No folder that holds a hidden path, or one the agent writes, is put back whole."""
+    denied = ["home/.claude.json", "home/.ssh", "home/.config/gh", "home/repo/.env",
+              "home/repo/applications"]  # fmt: skip
+    folders, shown = rebuilt_in(tree, denied, ["home/repo/applications/1_x"])
+    assert folders == ["home", "home/.config", "home/repo"]
+    assert shown == ["home/.config/uv", "home/.local", "home/notes.txt", "home/repo/src"]
+
+
+def test_a_hidden_path_that_is_not_there_yet_has_its_folder_rebuilt(tree):
+    folders, shown = rebuilt_in(tree, ["home/repo/jobs.db", "home/repo/src/new/x"])
+    assert folders == ["home/repo", "home/repo/src"]
+    assert shown == ["home/repo/.env", "home/repo/applications", "home/repo/src/a.py"]
+
+
+def test_only_folders_that_hold_a_hidden_file_are_rebuilt(tree, monkeypatch):
+    assert rebuilt_in(tree, ["home/.ssh"]) == ([], [])  # a mount over a folder holds
+    assert rebuilt_in(tree, ["home/repo", "home/repo/.env"]) == ([], [])  # hidden already
+    packet = "home/repo/applications/1_x"
+    assert rebuilt_in(tree, [f"{packet}/posting.md"], [packet]) == ([], [])  # the agent's own
+    monkeypatch.setattr(agent_sandbox, "_SYSTEM", ((tree / "home").resolve(),))
+    assert rebuilt_in(tree, ["home/.claude.json"]) == ([], [])
+
+
+def test_what_is_put_back_fits_a_command_line_folders_first(tree, monkeypatch):
+    each = 2 * len(str((tree / "home/.config").resolve())) + 16
+    monkeypatch.setattr(agent_sandbox, "_LISTED", 2 * each + 5)
+    assert rebuilt_in(tree, ["home/.claude.json"])[1] == ["home/.config", "home/.local"]
 
 
 REAL_WHICH, REAL_CHECK = shutil.which, agent.check_seatbelt
