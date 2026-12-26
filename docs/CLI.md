@@ -74,7 +74,9 @@ where "where" is the place that ranks the job best and its commute tier (or `rem
 one at the same company (it is only marked, never hidden), and `· packet <folder>` a job whose
 application packet `apply` built. `export` adds Title Fit (the prefs `titles` entry the job
 fits), Where, Pay, Workplace, Clearance, Effort, Essays (blank when the form wasn't read), Packet
-and Variants columns.
+and Variants columns. An Excel cell holds at most 32,767 characters: a longer text in an .xlsx ends
+with a note saying it was cut, and all of it is in a second sheet, Full text, in parts beside the
+job's ID, position and company.
 
 The database lives in the project folder (`jobs.db`, or `JOB_PIPELINE_DB`; a relative path is
 relative to the project, `--db` to the current folder). Before the first change each day
