@@ -316,7 +316,8 @@ class Tools:
         script = self._path(name)
         if not script.is_file():
             raise Refused("there is no such script")
-        if any("\0" in a for a in args):
+        # half an emoji, from a JSON escape, can't be passed on either
+        if any("\0" in a or any("\ud800" <= c <= "\udfff" for c in a) for a in args):
             raise Refused("an argument has a character that can't be passed on")
         inside = script.relative_to(self.packet).as_posix()
         code, out = _sandboxed(self.packet, [f"./{inside}", *args], self._seconds())
@@ -512,7 +513,9 @@ def run(
         {"role": "system", "content": INSTRUCTIONS},
         {"role": "user", "content": first},
     ]
-    with (log_dir / "agent.out.log").open("w", encoding="utf-8") as log:
+    # a reply may hold half an emoji, from a JSON escape: logged as its escape
+    out_log = log_dir / "agent.out.log"
+    with out_log.open("w", encoding="utf-8", errors="backslashreplace") as log:
 
         def say(role: str, text: str) -> None:
             messages.append({"role": role, "content": text})

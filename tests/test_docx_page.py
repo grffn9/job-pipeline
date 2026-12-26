@@ -938,3 +938,10 @@ def test_a_sublevel_before_any_item_of_the_level_above_has_that_levels_start(tmp
     given = overridden(start=5).replace('w:val="%2)"', 'w:val="%1.%2"')
     [p] = blocks(docx(tmp_path, item("a", 1), numbering=given))
     assert p["marker"]["text"] == "5.a"
+
+
+@pytest.mark.parametrize("code", ["D83D", "1", "-5", "110000", "F" * 30, "x"])
+def test_a_symbol_that_is_no_character_is_left_out(tmp_path, code):
+    run = f'<w:r><w:t>Jane</w:t><w:sym w:font="Arial" w:char="{code}"/><w:t> Doe</w:t></w:r>'
+    (p,) = blocks(docx(tmp_path, f"<w:p>{run}</w:p>"))
+    assert [r["text"] for r in p["runs"]] == ["Jane Doe"]
