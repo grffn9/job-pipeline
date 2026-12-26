@@ -20,6 +20,7 @@ from job_pipeline.db import (
     JobNotFound,
     NoDatabase,
     parse_date,
+    started,
 )
 from job_pipeline.models import STATUSES, Job, category_priority
 from job_pipeline.prefs import Prefs
@@ -1118,6 +1119,30 @@ def test_remove_company_deletes_its_untouched_jobs_and_keeps_the_rest(tmp_path):
         db.update(ids["Applied"], status="applied")
         assert db.remove_company("ACME AI") == (2, 2)  # (deleted, kept)
         assert sorted(r["title"] for r in db.list()) == ["Applied", "Built", "Other"]
+
+
+@pytest.mark.parametrize(
+    "typed, stored",
+    [({"network": "Sam Rivera, recruiter"}, "Sam Rivera, recruiter"),
+     ({"submitted": "12/01/2026"}, "2026-12-01")],
+    ids=["network", "submitted"],
+)  # fmt: skip
+def test_remove_company_keeps_a_job_with_only_a_contact_or_a_submitted_date(
+    tmp_path, typed, stored
+):
+    ((name, value),) = typed.items()
+    with JobDB(tmp_path / "jobs.db") as db:
+        titles = ("Typed", "Cleared", "Untouched")
+        db.add([make(t, company="Acme") for t in titles], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.update(ids["Typed"], **typed)
+        db.update(ids["Cleared"], **typed)
+        db.update(ids["Cleared"], **{name: ""})  # nothing left to keep
+        before = db.get(ids["Typed"])
+        assert (before["status"], before[name]) == ("new", stored)
+        assert not started(before)  # scans, link checks and mission ratings still cover it
+        assert db.remove_company("Acme") == (2, 1)
+        assert db.list() == [before]
 
 
 def test_remove_company_with_no_jobs_deletes_nothing(tmp_path):
