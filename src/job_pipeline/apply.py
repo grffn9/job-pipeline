@@ -60,6 +60,7 @@ from .agent_spend import AgentSpend
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
 from .prefs import Prefs, resolve_prefs_path
+from .previews import answer_sections
 
 # Where a title's qualifiers start: "Engineer, Applied AI", "Engineer (LLM)", "Engineer - NYC",
 # "Engineer / Scientist". A slash glued between words joins them instead ("AI/ML Engineer").
@@ -791,6 +792,20 @@ def recount(text: str) -> str:
         out += [text[at : line.start()], f"Length: {length}"]
         at = line.end()
     return "".join(out) + text[at:]
+
+
+def answer_drafts(text: str) -> list[tuple[int, forms.Field, str]]:
+    """answers.md's questions as a build checks them: each one's number, the question with its
+    help text (which state its limit), and its draft, "" if none. Words the person wrote under
+    a question outside its fence are its draft."""
+    return [
+        (
+            s["number"],
+            forms.Field(s["question"], "long", True, "", s["help_text"]),
+            s["answer"] or "\n".join(line for line in s["other"] if line != NO_DRAFT),
+        )
+        for s in answer_sections(text.split("\n"))
+    ]
 
 
 def answer_length(draft: str, limit: tuple[int, str] | None) -> tuple[str, bool]:
@@ -2576,6 +2591,8 @@ class _Job:
                 except (OSError, ValueError):
                     raise _Failed(f"the agent didn't leave a readable {file}") from None
                 path.write_text(recount(text), encoding="utf-8")
+                drafts = answer_drafts(text)  # only these are checked, not the lines around them
+                text = "\n\n".join(draft for _, _, draft in drafts)
             else:
                 self._saved(file, start)
                 _, flag = self._fit(kind, prompt, file, sent)
@@ -2583,6 +2600,8 @@ class _Job:
                     self.flags.append(flag)
                 text = self._final_text(file)
             self._review([(kind, file, text)])
+            if piece == "answers":
+                self._review_drafts(drafts)
             _keep_version(self.folder, file, before)
             self._note_revision(piece, request)
         except BaseException:
@@ -2717,7 +2736,13 @@ class _Job:
             f"the form has {n} required essay {questions}: drafts in {ANSWERS} to review before "
             "you paste them in (see below)"
         )
-        for i, (f, draft) in enumerate(zip(self.essays, self.drafts, strict=True), self.first):
+        pairs = zip(self.essays, self.drafts, strict=True)
+        self._review_drafts((i, f, draft) for i, (f, draft) in enumerate(pairs, self.first))
+
+    def _review_drafts(self, drafts: Iterable[tuple[int, forms.Field, str]]) -> None:
+        """Flag each numbered question of answers.md with no draft, or one over its limit."""
+        flag = self.flags.append
+        for i, f, draft in drafts:
             if not draft:
                 flag(f"{ANSWERS} has no draft for question {i}: write it yourself")
                 continue
