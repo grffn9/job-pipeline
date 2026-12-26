@@ -791,6 +791,14 @@ def test_eightfold_reads_every_location_once(monkeypatch, location, locations, e
     assert (job.location, job.extra_locations) == expected
 
 
+@pytest.mark.parametrize(
+    ("option", "workplace"),
+    [("onsite", "onsite"), ("hybrid", "hybrid"), ("remote", "remote"), ("other", ""), (None, "")],
+)
+def test_eightfold_workplace_from_work_location_option(monkeypatch, option, workplace):
+    assert eightfold_job(monkeypatch, work_location_option=option).workplace == workplace
+
+
 # ---------------------------------------------------------------- workable
 
 

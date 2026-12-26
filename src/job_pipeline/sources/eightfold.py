@@ -9,6 +9,7 @@ import re
 
 from ..http import FetchError, get_json, html_to_text
 from ..models import Job
+from ..prefs import workplace_key
 from . import SLUG_RE, Source
 
 MAX_PER_QUERY = 200
@@ -50,6 +51,8 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
                     source="eightfold",
                     job_id=f"ef:{domain}:{pid}",
                     extra_locations=extra,
+                    # A value workplace_key doesn't know stays unknown, which never drops a job.
+                    workplace=workplace_key(str(p.get("work_location_option") or "")),
                 )
             start += len(positions)
     return list(seen.values())
