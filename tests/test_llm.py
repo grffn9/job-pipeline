@@ -13,6 +13,7 @@ import pytest
 
 from job_pipeline import culture, llm
 from job_pipeline.comp import Pay
+from job_pipeline.match import Target
 from job_pipeline.models import Job
 
 UNCLEAR = "Candidates may need a security clearance for some customer work."
@@ -194,6 +195,18 @@ def test_scan_site_prompt_asks_for_workplace_pay_and_clearance_while_browsing():
     for key in ('"workplace"', '"pay"', '"clearance"', '"interval"', '"currency"'):
         assert key in prompt
     assert backend.web == [True]
+
+
+@pytest.mark.parametrize("target", [None, Target((), "entry"), Target(("Accountant",), "mid")])
+def test_the_ai_is_told_member_of_technical_staff_is_no_staff_level(target):
+    said = "'Member of Technical Staff' (MTS) is a title used at every level"
+    title = "Member of Technical Staff, Machine Learning"
+    screen = FakeBackend([{"id": 0, "match": True, "level": "mid", "category": "ML Engineer"}])
+    kept = llm.classify([Job("Acme", title, "https://x/1")], screen, target=target)
+    assert [j.title for j in kept] == [title]
+    site = FakeBackend([])
+    llm.scan_site("Acme", "https://careers.acme.com", site, target=target)
+    assert said in screen.prompts[0] and said in site.prompts[0]
 
 
 def test_scan_site_asks_for_and_sets_each_postings_culture_score():
