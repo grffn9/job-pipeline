@@ -2863,6 +2863,28 @@ def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
     assert shown["orderReset"] is False
 
 
+@pytest.mark.parametrize(
+    ("second", "order"),
+    [({}, [2, 1, 4, 3]), ({"failsWith": 500, "error": "locked"}, [1, 2, 3, 4])],
+)
+def test_a_failed_move_shows_the_last_order_saved(second, order):
+    page = views(four_jobs())
+    page["/api/order"] = [{"failsWith": 500, "error": "locked"}, second]
+    moves = [{"click": "move-down", "id": 1}, {"click": "move-down", "id": 3}]
+    held = [release("/api/order", 1), release("/api/order", 2)]
+    shown = run_page(page, held=["/api/order"], actions=[*moves, *held])
+    assert orders(shown) == [[2, 1, 3, 4], [2, 1, 4, 3]]  # the later move holds the first
+    assert shown["rows"] == order
+    assert shown["banner"] == ("Couldn't save the order: locked" if second else "")
+
+
+def test_a_failed_move_puts_back_the_move_saved_before_it():
+    page = views(four_jobs())
+    page["/api/order"] = [{}, {"failsWith": 500, "error": "locked"}]
+    moves = [{"click": "move-down", "id": 1}, {"click": "move-down", "id": 3}]
+    assert run_page(page, actions=moves)["rows"] == [2, 1, 3, 4]
+
+
 # --- the signal columns: Benefits and Growth (0-N scores) and Culture (a labelled score) ---
 
 SIGNAL_COLUMNS = [
@@ -3666,6 +3688,50 @@ def test_a_cancelled_or_failed_sign_in_says_so_on_the_profile():
     assert "connect again" in shown["aiKey"]["error"]
 
 
+def test_connecting_or_disconnecting_one_provider_keeps_a_key_typed_for_another():
+    typing = {"typeKey": "anthropic", "text": "sk-ant-half-typed"}
+    save = {"aiKey": "openai", "text": "sk-proj-whole"}
+    page = no_ai_views() | {"/api/ai-key": [ai_view(), ai_view("openai")],
+                            "/api/ai-key/remove": ai_view()}  # fmt: skip
+    remove = {"aiButton": "openai", "text": "Disconnect"}
+    for actions in ([save], [save, remove]):
+        shown = run_page(page, locked=True, actions=[typing, *actions])
+        assert shown["aiKey"]["typed"] == {
+            "anthropic": "sk-ant-half-typed", "openrouter": "", "openai": ""}  # fmt: skip
+    # typed before the answer came, the field also keeps the focus
+    answers = [save, typing, {"release": "/api/ai-key", "n": 2}]
+    shown = run_page(page, locked=True, held=["/api/ai-key"],
+                     actions=[{"release": "/api/ai-key", "n": 1}, *answers])  # fmt: skip
+    assert shown["toast"] == "Connected OpenAI"
+    assert shown["aiKey"]["typed"]["anthropic"] == "sk-ant-half-typed"
+    assert shown["aiKey"]["focused"] == "anthropic"
+    sent = [c["body"] for c in shown["calls"] if c["method"] == "POST"]
+    assert sent == [{"key": "sk-proj-whole", "provider": "openai"}]
+
+
+def test_a_typed_key_is_dropped_once_another_account_is_signed_in():
+    before = plan_view() | {"account": "ana@example.com"}
+    after = plan_view() | {"account": "ben@example.com"}
+    page = no_ai_views(before) | {"/api/ai-key/cap": after, "/api/ai-key/claude": TERMINAL}
+    before["providers"][3] = provider("openai", "OpenAI", connected=True) | {"cap": cap()}
+    typing = [CLAUDE, {"typeKey": "claude", "text": "a-code"},
+              {"typeKey": "anthropic", "text": "sk-ant-anas"}]  # fmt: skip
+    kept = run_page(page, locked=True, actions=typing)["aiKey"]["typed"]
+    assert kept["anthropic"] == "sk-ant-anas" and kept["claude"] == "a-code"
+    shown = run_page(page, locked=True, actions=[*typing, {"aiCap": "openai", "amount": "5"}])
+    assert set(shown["aiKey"]["typed"].values()) == {""}
+
+
+def test_a_cap_being_typed_survives_another_providers_change():
+    caps = {"anthropic": cap(20, own=True), "openrouter": cap(20, own=True)}
+    both = ai_view("anthropic", "openrouter", caps=caps)
+    after = ai_view("anthropic", "openrouter", caps=caps | {"openrouter": cap(7, own=True)})
+    page = no_ai_views(both) | {"/api/ai-key/cap": after}
+    actions = [{"typeCap": "anthropic", "text": "35"}, {"aiCap": "openrouter", "amount": "7"}]
+    shown = run_page(page, actions=actions)["aiKey"]["caps"]
+    assert (shown["anthropic"]["amount"], shown["openrouter"]["amount"]) == ("35", "7")
+
+
 def test_without_claude_the_apply_button_says_what_to_connect():
     page = views([job(1)]) | {"/api/auth/me": {"user": {}, "ai": True, "agent": False},
                               "/api/jobs": jobs_view([job(1)], agent=False),
@@ -3814,6 +3880,29 @@ def test_a_cancelled_claude_sign_in_ignores_a_late_answer():
     assert polls(shown, path, "GET") == 1
     cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
     assert cards["claude"] == ["Sign in to Claude"]
+
+
+def test_a_code_that_couldnt_be_sent_to_claude_stays_to_send_again():
+    path = "/api/ai-key/claude/type"
+    done = TERMINAL | {"state": "signed-in", "connected": True}
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": TERMINAL, path: [DOWN, done]}
+    actions = [CLAUDE, {"aiKey": "claude", "text": "the-code"}]
+    shown = run_page(page, locked=True, actions=actions)
+    assert shown["aiKey"]["typed"]["claude"] == "the-code"
+    assert shown["aiKey"]["error"] == DOWN["error"]
+    # on its way, it is sent only once
+    twice = [*actions, {"aiKey": "claude", "text": "the-code"}]
+    assert polls(run_page(page, locked=True, held=[path], actions=twice), path, "POST") == 1
+
+
+def test_a_code_typed_for_claude_survives_another_providers_change():
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": TERMINAL,
+                                       "/api/ai-key/device": DEVICE}  # fmt: skip
+    typing = {"typeKey": "claude", "text": "half-a-co"}
+    shown = run_page(page, locked=True, actions=[CLAUDE, typing, COPILOT])
+    assert "WXYZ-0000" in shown["text"]
+    assert shown["aiKey"]["typed"]["claude"] == "half-a-co"
+    assert shown["links"].count("https://claude.ai/oauth/authorize?code=true&state=s") == 1
 
 
 def test_a_copilot_sign_in_keeps_its_code_after_one_failed_request():

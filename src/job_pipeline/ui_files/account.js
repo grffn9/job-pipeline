@@ -11,6 +11,7 @@ const $ = (sel) => document.querySelector(sel);
 
 const aiState = {
   view: null,
+  fields: null, // each provider's key field and cap form as shown (providerCard)
   busy: false,
   claudeLogin: null,
   claudeTerm: null,
@@ -263,6 +264,7 @@ function capForm(p) {
 }
 
 function showAiKey(view) {
+  if (aiState.view && aiState.view.account !== view.account) dropTypedKeys();
   const section = $("#ai-key");
   section.hidden = !view.available;
   if (!view.available) return;
@@ -302,6 +304,7 @@ function drawTerminal(snap) {
 }
 
 function claudeTerminal() {
+  if (aiState.claudeTerm) return aiState.claudeTerm.box; // as it is, with a code being pasted in it
   const lines = el("pre", {
     className: "ai-terminal",
     "aria-live": "polite",
@@ -328,9 +331,7 @@ function claudeTerminal() {
     el("button", { type: "submit", className: "primary", textContent: "Send" }),
     el("button", { type: "button", textContent: "Cancel", onclick: cancelClaude }),
   );
-  aiState.claudeTerm = { lines, input };
-  drawTerminal(aiState.claudeLogin);
-  return el(
+  const box = el(
     "div",
     { className: "ai-terminal-box" },
     el("p", {
@@ -340,6 +341,9 @@ function claudeTerminal() {
     lines,
     form,
   );
+  aiState.claudeTerm = { lines, box };
+  drawTerminal(aiState.claudeLogin);
+  return box;
 }
 
 function deviceBox(d) {
@@ -364,8 +368,11 @@ function deviceBox(d) {
   );
 }
 
-function providerCard(p) {
-  const input = el("input", {
+// p's card. fields are the ones it was last shown with ({key, cap, capForm}): its key field, and
+// its cap form while the cap is the same, go on the new card as they are, with what is typed in
+// them, so that a key being typed is only ever in its own provider's field.
+function providerCard(p, fields = {}) {
+  const input = fields.key || el("input", {
     type: "password",
     autocomplete: "off",
     spellcheck: "false",
@@ -426,6 +433,9 @@ function providerCard(p) {
         });
   }
   const keyForm = methods.includes("key") ? form : null;
+  const cap = p.connected && p.cap ? JSON.stringify(p.cap) : null;
+  const caps = cap && (fields.cap === cap ? fields.capForm : capForm(p));
+  aiState.fields.set(p.id, { key: keyForm && input, cap, capForm: caps });
   const unavailable = !p.connected && !methods.length && p.unavailable;
   return el(
     "li",
@@ -468,12 +478,28 @@ function providerCard(p) {
     action,
     action && keyForm && !p.connected ? el("p", { className: "muted small ai-or", textContent: "or paste a key" }) : null,
     keyForm,
-    p.connected && p.cap ? capForm(p) : null,
+    caps,
   );
 }
 
 function renderProviders() {
-  $("#ai-providers").replaceChildren(...(aiState.view?.providers || []).map(providerCard));
+  const shown = aiState.fields || new Map();
+  aiState.fields = new Map();
+  const box = $("#ai-providers");
+  const field = document.activeElement; // before a new card takes it, which ends its focus
+  const [start, end] = [field?.selectionStart, field?.selectionEnd];
+  box.replaceChildren(...(aiState.view?.providers || []).map((p) => providerCard(p, shown.get(p.id))));
+  // A field put back on its card keeps the focus and caret it had.
+  if (!field || document.activeElement === field || !box.contains(field)) return;
+  field.focus({ preventScroll: true });
+  if (typeof start === "number") field.setSelectionRange(start, end);
+}
+
+// Another account is signed in now (from another tab): nothing typed for the last one is kept.
+function dropTypedKeys() {
+  aiState.fields = null;
+  aiState.claudeTerm = null;
+  $("#ai-providers").replaceChildren();
 }
 
 async function aiKeyChanged(request, done, unchecked = done) {
@@ -650,14 +676,19 @@ async function claudeChanged(snap) {
   if (snap.state === "failed") aiError(snap.error || "Claude Code didn't finish signing in: try again");
 }
 
+// The code stays in its box until it is sent, so one that couldn't be is there to send again.
 async function typeIntoClaude(input) {
   const text = input.value.trim();
-  if (!text) return;
-  input.value = "";
+  if (!text || input.readOnly) return;
+  input.readOnly = true;
   try {
-    await claudeChanged(await api("/api/ai-key/claude/type", { text }));
+    const snap = await api("/api/ai-key/claude/type", { text });
+    input.value = "";
+    await claudeChanged(snap);
   } catch (e) {
     aiError(e.message);
+  } finally {
+    input.readOnly = false;
   }
 }
 

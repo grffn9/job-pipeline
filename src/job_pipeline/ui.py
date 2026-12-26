@@ -3125,8 +3125,11 @@ class Handler(BaseHTTPRequestHandler):
                 "default": ws.own_cap_defaults.get(p),
             }
 
+        user = self._user()
         return {
             "available": True,
+            # whose view it is: the page keeps a key being typed only for the same account
+            "account": accounts.identity(user) if user else "",
             "saved": cred.saved(),
             "can_save": cred.can_save(),
             "error": error,
