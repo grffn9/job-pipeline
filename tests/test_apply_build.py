@@ -2776,7 +2776,7 @@ def rewrite_answers(env, path, *changes):
     out, _ = revise(env, "answers", "Reword it", FakeRunner([Run(save=False, during=edit)]))
     assert out.status == "revised", out.message
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
-    revision = notes.split("answers: Reword it\n", 1)[1]
+    revision = notes.rsplit("answers: Reword it\n", 1)[1]
     assert re.findall(r"^  - (.+)$", revision, re.M) == out.flags
     return out.flags
 
@@ -2795,14 +2795,15 @@ def test_a_revision_flags_the_blanks_its_drafts_have(env):
 
 
 def test_a_revised_answer_over_its_limit_is_flagged_as_a_build_flags_it(env):
-    path = essays_built(env)
     long = " ".join(["word"] * 250)
-    flags = rewrite_answers(env, path, (WHY, long))
-    assert flags == ["answers.md question 1 runs over its limit: 250 of 200 words: 50 over"]
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(), Run(answers=answers(long, STORY))]), essays=True)
+    over = "answers.md question 1 runs over its limit: 250 of 200 words: 50 over"
+    assert over in out.flags
+    path = env.folder() / "answers.md"
+    assert rewrite_answers(env, path, (long, WHY)) == ["answers.md has blanks to fill: [product]"]
+    assert rewrite_answers(env, path, (WHY, long)) == [over]
     assert "Length: 250 of 200 words: 50 over\n" in path.read_text(encoding="utf-8")
-    runner = FakeRunner([Run(), Run(answers=answers(long, STORY))])
-    out, _ = env.build(runner, essays=True, force=True)
-    assert flags[0] in out.flags
 
 
 def test_a_revision_flags_a_question_left_without_a_draft(env):
