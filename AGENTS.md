@@ -333,6 +333,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `auth.users` session; identity comes only from `request.user`.
 - Adding an auth-exempt path needs the owner's approval. Leave that PR open and explain the reason.
 - The `app` compose service never publishes `ports:`, and do not add a compose override file.
+- The `app` container's sandboxes on AppArmor hosts need `deploy/apparmor-job-pipeline`, switched on
+  by `JOB_PIPELINE_SYSTEMPATHS=unconfined` (`docs/DEPLOY.md`); the Image workflow tries every agent's
+  sandbox under it, so a CLI or bubblewrap update that mounts differently fails there.
 - UI feature tests use the development auth fixture in `tests/conftest.py` (or a signed Access token).
 - Local UI development requires `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env`.
 - Remaining multi-user limits are documented in `docs/MULTI_USER_TODO.md`.

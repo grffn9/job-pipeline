@@ -440,6 +440,7 @@ def test_a_sandbox_that_cant_start_points_at_the_deployments_seccomp_profile(lin
         agent.headless_argv(agent.AgentSpec("claude"))
     message = str(caught.value)
     assert "deploy/seccomp.json" in message and "docs/DEPLOY.md" in message
+    assert "deploy/apparmor-job-pipeline" in message  # Docker's own AppArmor profile stops it too
     assert ".." not in message
 
 

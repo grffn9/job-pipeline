@@ -29,7 +29,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from . import agent, redact
+from . import agent, agent_sandbox, redact
 from .agent import RunResult
 from .llm import PLANS_KEY_VAR, LLMError, own_keys
 
@@ -159,9 +159,8 @@ def check_sandbox() -> None:
     if code != 0:
         last = out.strip().splitlines()[-1:] or [f"it exited {code}"]
         raise LLMError(
-            f"the agent sandbox can't start here: {last[0].rstrip('.')}. Allow unprivileged user "
-            "namespaces (in Docker, run under the repo's deploy/seccomp.json profile: see "
-            "docs/DEPLOY.md)"
+            f"the agent sandbox can't start here: {last[0].rstrip('.')}. "
+            f"{agent_sandbox.ALLOW_SANDBOX}"
         )
 
 

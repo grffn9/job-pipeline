@@ -63,22 +63,38 @@ jobs:
           -e UV_PROJECT_ENVIRONMENT=/tmp/venv
           "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}"
           uv run --frozen pytest -v -p no:cacheprovider tests/test_libreoffice.py
-      # Claude's shell in the image, against a fake Anthropic API: apply's check has to pass where
-      # it works. This host's AppArmor (Ubuntu's profile for bubblewrap, and Docker's own for
-      # containers) and Docker's masks over /proc each stop bubblewrap, so they are lifted here.
-      - name: Test claude's sandbox in the image
+      # The agents' sandboxes in the image, under docker-compose.yml's own options and with this
+      # host's AppArmor as Ubuntu sets it up, against fake AI APIs. First as compose starts it by
+      # default, where Docker's AppArmor profile stops bubblewrap and apply has to say so.
+      - name: Test the agents' sandboxes in the image
         if: env.PUBLISH != 'true'
-        run: >-
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          && sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
-          && docker run --rm
-          --cap-drop ALL
-          --security-opt no-new-privileges:true
-          --security-opt seccomp=deploy/seccomp.json
-          --security-opt apparmor=unconfined
-          --security-opt systempaths=unconfined
-          -v "$PWD/tests:/app/tests:ro"
-          -e REQUIRE_CLAUDE=1
-          -e UV_PROJECT_ENVIRONMENT=/tmp/venv
-          "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}"
-          uv run --frozen pytest -v -p no:cacheprovider tests/test_claude_sandbox.py
+        env:
+          COMPOSE_PROJECT_NAME: job-pipeline
+        run: |
+          docker tag "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}" job-pipeline-app
+          in_app() {
+            docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" \
+              -e UV_PROJECT_ENVIRONMENT=/tmp/venv "$@"
+          }
+          in_app -e REQUIRE_CLAUDE=1 -e SANDBOX_BLOCKED=1 app \
+            uv run --frozen pytest -v -p no:cacheprovider tests/test_claude_sandbox.py -k apply_stops_first
+          # As docs/DEPLOY.md says for Ubuntu.
+          sudo install -m 644 deploy/apparmor-job-pipeline /etc/apparmor.d/job-pipeline
+          sudo apparmor_parser -r -W /etc/apparmor.d/job-pipeline
+          export JOB_PIPELINE_SYSTEMPATHS=unconfined
+          in_app -e REQUIRE_CLAUDE=1 -e REQUIRE_CODEX=1 -e REQUIRE_GEMINI=1 \
+            -e REQUIRE_COPILOT=1 -e JOB_PIPELINE_REQUIRE_SANDBOX=1 app \
+            uv run --frozen pytest -v -p no:cacheprovider tests/test_claude_sandbox.py \
+            tests/test_codex_sandbox.py tests/test_gemini_sandbox.py tests/test_plans_agent.py \
+            tests/test_agent_sandbox.py
+          # Any mount but bubblewrap's, and what Docker masks, stay refused.
+          in_app app sh -ec 'unshare -Urm true
+            if unshare -Urm mount -t tmpfs x /mnt; then exit 1; fi
+            if unshare -Urm mount --bind /proc /mnt; then exit 1; fi
+            if cat /proc/keys || cat /proc/interrupts || ls /sys/firmware; then exit 1; fi'
+          # Chromium with its own sandbox, as the review's Read it in a browser starts it.
+          in_app app sh -ec 'timeout 60 ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome \
+            --headless --disable-gpu --dump-dom about:blank'
+      - name: Show what AppArmor refused
+        if: failure()
+        run: sudo dmesg | grep 'profile="job-pipeline"' || true

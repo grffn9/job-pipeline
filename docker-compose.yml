@@ -72,10 +72,16 @@ services:
       AI_PLANS_URL: ${AI_PLANS_URL:-}
     cap_drop: [ALL]
     # Docker's default seccomp profile plus the namespace and mount calls bubblewrap needs to
-    # sandbox Apply's agent shell; nothing else is loosened.
+    # sandbox Apply's agent shell; nothing else is loosened. On a host with AppArmor (Ubuntu,
+    # Debian) bubblewrap also needs deploy/apparmor-job-pipeline: load it, then set
+    # JOB_PIPELINE_SYSTEMPATHS=unconfined in .env, which swaps Docker's AppArmor profile for that
+    # one and lifts Docker's masks over /proc and /sys, whose paths it denies instead (see
+    # docs/DEPLOY.md). Unset, both stay Docker's own.
     security_opt:
       - no-new-privileges:true
       - seccomp=deploy/seccomp.json
+      - apparmor=${JOB_PIPELINE_SYSTEMPATHS:+job-pipeline}
+      - ${JOB_PIPELINE_SYSTEMPATHS:+systempaths=}${JOB_PIPELINE_SYSTEMPATHS:-no-new-privileges}
     expose:
       - "${APP_PORT:-8737}"
     volumes:

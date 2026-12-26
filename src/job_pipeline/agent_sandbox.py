@@ -12,6 +12,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+# How to let a sandbox that can't start do so; agent, plans_agent and codex_agent all say it.
+ALLOW_SANDBOX = (
+    "Allow unprivileged user namespaces (in Docker, run under the repo's deploy/seccomp.json "
+    "profile and, on a host with AppArmor such as Ubuntu, its deploy/apparmor-job-pipeline with "
+    "JOB_PIPELINE_SYSTEMPATHS=unconfined: see docs/DEPLOY.md)"
+)
+
 # Its own process list, so it can't read the environment of processes outside, and no way to gain
 # privileges. It ends with job-pipeline, should that be killed.
 _BWRAP = ("--unshare-user", "--unshare-pid", "--unshare-ipc", "--die-with-parent",

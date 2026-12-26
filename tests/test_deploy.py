@@ -91,6 +91,36 @@ def test_the_profile_keeps_dockers_architectures_and_errno(profile):
     assert profile["defaultErrnoRet"] == 1  # EPERM, as Docker's default returns
 
 
+def _security(app: dict, systempaths: str) -> list[str]:
+    """The app's security_opt as compose fills it in with JOB_PIPELINE_SYSTEMPATHS set to this."""
+
+    def fill(found: re.Match) -> str:
+        kind, word = found.groups()
+        return (word if systempaths else "") if kind == "+" else (systempaths or word)
+
+    return [re.sub(r"\$\{JOB_PIPELINE_SYSTEMPATHS:([+-])([^}]*)\}", fill, o)
+            for o in app["security_opt"]]  # fmt: skip
+
+
+def test_docker_keeps_its_own_apparmor_profile_and_masks_by_default(app):
+    assert _security(app, "")[2:] == ["apparmor=", "no-new-privileges"]
+
+
+def test_the_masks_only_come_off_under_the_repos_apparmor_profile(app):
+    assert _security(app, "unconfined")[2:] == ["apparmor=job-pipeline", "systempaths=unconfined"]
+
+
+def test_the_apparmor_profile_allows_no_mount_outside_bubblewraps_paths():
+    lines = (REPO / "deploy" / "apparmor-job-pipeline").read_text(encoding="utf-8").splitlines()
+    assert "profile job-pipeline flags=(attach_disconnected,mediate_deleted) {" in lines
+    mounts = [line.strip() for line in lines if line.strip().startswith("mount")]
+    assert mounts and "mount," not in mounts
+    places = ("/", "/tmp/", "/tmp/newroot/", "/proc/", "/oldroot/")
+    for rule in mounts:
+        target = rule.rstrip(",").rpartition(" -> ")[2]
+        assert target in places or target.startswith("/newroot/"), rule
+
+
 DOCKERFILE = (REPO / "Dockerfile").read_text(encoding="utf-8")
 
 

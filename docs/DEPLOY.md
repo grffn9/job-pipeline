@@ -64,11 +64,47 @@ that code in the container can create user namespaces, which reach more of the h
 than Docker's default allows; `seccomp=unconfined` would also work but drops the whole filter.
 When you update Docker, take its newer default profile and add the same rule back.
 
-Apply checks bubblewrap before each run and stops with the reason if it can't start. Hosts
-whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubuntu releases set
-`kernel.apparmor_restrict_unprivileged_userns=1`, or load the `bwrap-userns-restrict` profile: see
-Ubuntu in [docs/APPLY.md](APPLY.md)) fail that check; fix the host, or set
+Apply checks bubblewrap before each run and stops with the reason if it can't start. On a host
+with AppArmor it can't until you do the next section. Otherwise fix the host, or set
 `JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
+
+### Ubuntu and other AppArmor hosts
+
+Docker gives containers its own AppArmor profile, `docker-default`, on hosts that have AppArmor
+(Ubuntu and Debian do, Docker Desktop doesn't). It refuses every mount, and Docker's masks over
+parts of `/proc` stop a sandbox mounting its own, so bubblewrap can't start. The repo's
+`deploy/apparmor-job-pipeline` fixes both. On the server, in the repo's folder:
+
+1. Install the profile. It then loads at every boot:
+
+   ```bash
+   sudo install -m 644 deploy/apparmor-job-pipeline /etc/apparmor.d/job-pipeline
+   sudo apparmor_parser -r -W /etc/apparmor.d/job-pipeline
+   ```
+
+2. Put `JOB_PIPELINE_SYSTEMPATHS=unconfined` in `.env` and run `docker compose up -d`. Without step
+   1 the container won't start. Any other value is refused.
+3. Check it. This prints `ok`, or what is still wrong:
+
+   ```bash
+   docker compose exec app python -c "from job_pipeline import agent; agent.check_linux_sandbox(); print('ok')"
+   ```
+
+Do step 1 again when the file changes. To go back, take the line out of `.env` and run
+`docker compose up -d`.
+
+The profile is `docker-default` plus the mounts bubblewrap makes, at the paths it makes them; any
+other mount is still refused. The setting also lifts Docker's masks (`systempaths=unconfined`),
+which the kernel requires before it allows a new `/proc`, and the profile denies the masked paths
+instead. AppArmor goes by path, so that is weaker than the masks against code that imitates
+bubblewrap's own mounts; such code still runs as an ordinary user with no capabilities. A host
+without AppArmor has nothing in the masks' place, so leave the setting out there. The host's own
+limits on user namespaces (`kernel.apparmor_restrict_unprivileged_userns`, the
+`bwrap-userns-restrict` profile) can stay on, since they don't apply inside this profile. The Image
+workflow tries the agents' sandboxes this way on Ubuntu.
+
+### The agents and their sandboxes
+
 Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
 the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside the sandbox,
 after each document is saved; the agent's shell has no LibreOffice. The image also has OpenAI's

@@ -442,9 +442,8 @@ def check_linux_sandbox(tools: tuple[str, ...] = ("bwrap", "socat")) -> None:
                 f"{off}"
             )
         raise LLMError(
-            f"the agent sandbox can't start here: {why.rstrip('.')}. Allow unprivileged user "
-            "namespaces (in Docker, run under the repo's deploy/seccomp.json profile: see "
-            f"docs/DEPLOY.md) {off}"
+            f"the agent sandbox can't start here: {why.rstrip('.')}. "
+            f"{agent_sandbox.ALLOW_SANDBOX} {off}"
         )
 
 
