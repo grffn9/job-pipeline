@@ -228,6 +228,20 @@ def test_a_long_file_is_read_in_parts(packet, monkeypatch):
         tools.do(action("read", "job_description.md", args=["4"]))
 
 
+def test_a_part_number_too_long_to_read_is_refused(packet):
+    with pytest.raises(plans_agent.Refused, match="it has 1 part"):
+        plans_agent.Tools(packet).do(action("read", "job_description.md", args=["9" * 5000]))
+
+
+@pytest.mark.parametrize("tool", ["write", "edit"])
+def test_text_that_cant_be_saved_leaves_the_file_as_it_was(packet, tool):
+    (packet / "letter.md").write_bytes(b"Dear team,\r\n")
+    half = json.loads(r'"\ud83d"')
+    with pytest.raises(plans_agent.Refused, match="a character that can't be saved"):
+        plans_agent.Tools(packet).do(action(tool, "letter.md", f"Hello {half}", "Dear"))
+    assert (packet / "letter.md").read_bytes() == b"Dear team,\r\n"
+
+
 def test_a_link_a_script_leaves_is_deleted(unboxed, packet, tmp_path):
     try:
         os.symlink(tmp_path / "secret.txt", packet / "probe")
