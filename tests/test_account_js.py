@@ -136,6 +136,57 @@ def test_each_provider_is_capped_on_its_own_card():
     assert "Type a monthly amount in US dollars for OpenAI" in refused["text"][1]
 
 
+def test_validating_one_provider_keeps_a_key_typed_for_another():
+    before = ai_view("anthropic", active="anthropic")
+    body = {"provider": "anthropic"}
+    typing = {"provider": "openai", "typing": "sk-proj-half-typed"}
+    checked = post("/validate", body, before | {"checked": True})
+    *_, shown = run_account(before, [checked], [typing, body | {"button": "Validate"}])
+    assert shown["text"][2] == "Validated Anthropic"
+    assert shown["typed"] == {"anthropic": "", "openai": "sk-proj-half-typed"}
+
+
+def test_a_typed_key_is_dropped_once_another_account_is_signed_in():
+    before = ai_view("anthropic", active="anthropic", account="ana@example.com")
+    body = {"provider": "anthropic"}
+    typing = {"provider": "openai", "typing": "sk-proj-anas"}
+    checked = post("/validate", body, before | {"checked": True, "account": "ben@example.com"})
+    *_, shown = run_account(before, [checked], [typing, body | {"button": "Validate"}])
+    assert shown["typed"] == {"anthropic": "", "openai": ""}
+
+
+def claude_view():
+    view = ai_view("anthropic", active="anthropic")
+    claude = {"id": "claude", "label": "Claude Pro or Max", "connected": False, "active": False,
+              "methods": ["terminal"], "note": ""}  # fmt: skip
+    return view | {"providers": [claude, *view["providers"]]}
+
+
+def test_a_code_pasted_for_claude_stays_until_it_is_sent():
+    view, running = claude_view(), {"state": "running", "lines": []}
+    anthropic, claude = {"provider": "anthropic"}, {"provider": "claude"}
+    views = run_account(
+        view,
+        [
+            post("/claude", {}, running),
+            post("/validate", anthropic, view | {"checked": True}),
+            post("/claude/type", {"text": "the-code"}, {"error": "Try again"}, status=503),
+            post("/claude/type", {"text": "the-code"}, running),
+        ],
+        [
+            claude | {"button": "Sign in to Claude"},
+            claude | {"typing": "the-code"},
+            anthropic | {"button": "Validate"},
+            claude | {"send": True, "button": "Send"},
+            claude | {"send": True, "button": "Send"},
+        ],
+    )
+    _, _, validated, failed, sent = views
+    assert validated["typed"]["claude"] == failed["typed"]["claude"] == "the-code"
+    assert failed["text"][1] == "Try again"
+    assert sent["typed"]["claude"] == ""
+
+
 def test_without_a_way_to_save_the_choice_no_provider_can_be_made_active():
     view = ai_view("anthropic", "openai", active="anthropic", can_save=False)
     (shown,) = run_account(view, [], [])

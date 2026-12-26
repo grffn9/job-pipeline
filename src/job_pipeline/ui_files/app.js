@@ -490,12 +490,14 @@ function moveRow(id, target, how) {
 }
 
 // Show ids as your order ([]: rank order) at once, then save it. Saves go one at a time in the
-// order made, so the last move is the one kept; one the server refuses puts the rows back.
+// order made, so the last move is the one kept. One the server refuses puts the rows back in the
+// order last saved, unless a later move is still to be saved: that one's order has this one in it.
 let orderSaves = Promise.resolve();
 let ordersOut = 0; // saves not answered yet: until they are, the rows stay as last moved
 let lastOrder = new Map(); // job id -> position, as last moved
+let savedOrder = new Map(); // job id -> position, as last saved
 function saveOrder(ids, done) {
-  const before = new Map(state.jobs.map((j) => [j.id, j.position || 0]));
+  if (!ordersOut) savedOrder = new Map(state.jobs.map((j) => [j.id, j.position || 0]));
   const position = new Map(ids.map((id, n) => [id, n + 1]));
   for (const j of state.jobs) j.position = position.get(j.id) || 0;
   lastOrder = position;
@@ -505,10 +507,12 @@ function saveOrder(ids, done) {
   orderSaves = orderSaves.then(async () => {
     try {
       await api("/api/order", { ids });
+      savedOrder = position;
       changeAnswered(jobsSeen, clock);
       toast(done);
     } catch (e) {
-      for (const j of state.jobs) if (before.has(j.id)) j.position = before.get(j.id);
+      if (ordersOut > 1) return;
+      for (const j of state.jobs) j.position = savedOrder.get(j.id) || 0;
       showError(`Couldn't save the order: ${e.message}`);
       renderGrid();
     } finally {
@@ -3738,6 +3742,7 @@ function canBuild(view) {
 }
 
 function showAiKey(view) {
+  if (state.aiView && state.aiView.account !== view.account) dropTypedKeys();
   state.ownKey = view.available;
   state.portal = view.profile || null;
   const section = $("#ai-key");
@@ -3781,8 +3786,11 @@ function providerUses(p) {
   return "Runs setup drafts and AI-checked scans, without web search or application packets.";
 }
 
-function providerCard(p) {
-  const input = el("input", {
+// p's card. fields are the ones it was last shown with ({key, cap, capForm}): its key field, and
+// its cap form while the cap is the same, go on the new card as they are, with what is typed in
+// them, so that a key being typed is only ever in its own provider's field.
+function providerCard(p, fields = {}) {
+  const input = fields.key || el("input", {
     type: "password",
     autocomplete: "off",
     spellcheck: "false",
@@ -3819,6 +3827,9 @@ function providerCard(p) {
       : el("button", { type: "button", class: "primary ai-sign-in", text: "Sign in to Claude", onclick: signInToClaude });
   }
   const keyForm = methods.includes("key") ? form : null;
+  const cap = p.connected && p.cap ? JSON.stringify(p.cap) : null;
+  const caps = cap && (fields.cap === cap ? fields.capForm : capForm(p));
+  state.aiFields.set(p.id, { key: keyForm && input, cap, capForm: caps });
   const unavailable = !p.connected && !methods.length && p.unavailable;
   return el(
     "li",
@@ -3837,18 +3848,41 @@ function providerCard(p) {
     action,
     action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
     keyForm,
-    p.connected && p.cap ? capForm(p) : null,
+    caps,
   );
 }
 
 function renderProviders() {
-  $("#ai-providers").replaceChildren(...(state.aiView?.providers || []).map(providerCard));
+  const shown = state.aiFields || new Map();
+  state.aiFields = new Map();
+  const card = (p) => providerCard(p, shown.get(p.id));
+  const box = $("#ai-providers");
+  keepTyping(box, () => box.replaceChildren(...(state.aiView?.providers || []).map(card)));
+}
+
+// Another account is signed in now (from another tab): nothing typed for the last one is kept.
+function dropTypedKeys() {
+  state.aiFields = null;
+  state.claudeTerm = null;
+  $("#ai-providers").replaceChildren();
+}
+
+// Redraw part of the page: a text field that redraw puts back in box keeps the focus and caret.
+// redraw also builds what it shows, since moving the field into a new parent takes its focus.
+function keepTyping(box, redraw) {
+  const field = document.activeElement;
+  const [start, end] = [field?.selectionStart, field?.selectionEnd];
+  redraw();
+  if (!field || document.activeElement === field || !box.contains(field)) return;
+  field.focus({ preventScroll: true });
+  if (typeof start === "number") field.setSelectionRange(start, end);
 }
 
 // --- a Claude plan: Claude Code's own sign-in, in a terminal on its card. The page only shows
 // what Claude Code prints and types what the person types into it, as any terminal would.
 
 function claudeTerminal() {
+  if (state.claudeTerm) return state.claudeTerm.box; // as it is, with a code being pasted in it
   const lines = el("pre", { class: "ai-terminal", "aria-live": "polite", "aria-label": "Claude Code's sign-in" });
   const input = el("input", {
     type: "text",
@@ -3871,15 +3905,16 @@ function claudeTerminal() {
     el("button", { type: "submit", class: "primary", text: "Send" }),
     el("button", { type: "button", text: "Cancel", onclick: cancelClaude }),
   );
-  state.claudeTerm = { lines, input };
-  drawTerminal(state.claudeLogin);
-  return el(
+  const box = el(
     "div",
     { class: "ai-terminal-box" },
     el("p", { class: "muted small", text: "Open the link Claude Code shows, sign in to Claude there, then paste the code it gives you below." }),
     lines,
     form,
   );
+  state.claudeTerm = { lines, box };
+  drawTerminal(state.claudeLogin);
+  return box;
 }
 
 function drawTerminal(snap) {
@@ -3957,14 +3992,19 @@ async function claudeChanged(snap) {
   if (snap.state === "failed") aiError(snap.error || "Claude Code didn't finish signing in: try again");
 }
 
+// The code stays in its box until it is sent, so one that couldn't be is there to send again.
 async function typeIntoClaude(input) {
   const text = input.value.trim();
-  if (!text) return;
-  input.value = "";
+  if (!text || input.readOnly) return;
+  input.readOnly = true;
   try {
-    await claudeChanged(await api("/api/ai-key/claude/type", { text }));
+    const snap = await api("/api/ai-key/claude/type", { text });
+    input.value = "";
+    await claudeChanged(snap);
   } catch (e) {
     aiError(e.message);
+  } finally {
+    input.readOnly = false;
   }
 }
 

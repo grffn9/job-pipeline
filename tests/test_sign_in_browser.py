@@ -170,6 +170,46 @@ def test_the_sign_in_form_works_before_the_page_knows_who_is_signed_in(server, b
     assert "password" not in page.url  # the browser's own submit would put it there
 
 
+def test_a_link_pasted_into_a_tab_already_on_the_page_opens_its_form(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin")
+    page.locator("#form-signin").get_by_label("Email").fill("pat@example.com")
+    page.evaluate("window.samePage = true")
+    page.goto(server + "/signin#invite=code-1")  # only the fragment differs: nothing is loaded
+    expect(page.get_by_role("heading", name="Create your account")).to_be_visible()
+    expect(page.locator("#form-signup").get_by_label("Invite code")).to_have_value("code-1")
+    page.goto(server + "/signin#reset=code-2")
+    expect(page.get_by_role("heading", name="Set a new password")).to_be_visible()
+    expect(page.locator("#form-reset").get_by_label("Reset code")).to_have_value("code-2")
+    assert page.evaluate("window.samePage") is True
+    expect(page.locator("#form-signin [name=email]")).to_have_value("pat@example.com")
+
+
+def test_a_field_a_redraw_puts_back_keeps_its_text_focus_and_caret(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin#signup")
+    sign_up(page, "Owner", OWNER)
+    expect(page).to_have_url(server + "/")
+    kept = page.evaluate("""() => {
+        const box = document.createElement("div");
+        const field = document.createElement("input");
+        field.type = "password";
+        box.append(field);
+        document.body.append(box);
+        field.value = "half-typed";
+        field.focus();
+        field.setSelectionRange(2, 4);
+        keepTyping(box, () => {
+            const card = document.createElement("p");
+            card.append(field);
+            box.replaceChildren(card);
+        });
+        const focused = document.activeElement === field;
+        return [field.value, focused, field.selectionStart, field.selectionEnd];
+    }""")
+    assert kept == ["half-typed", True, 2, 4]
+
+
 def submit_without_the_script(page, form_id):
     """Fill in every field of a form whose script never loaded and submit it both ways a person
     can, by its button and by Enter; what the browser asked the server for because of it."""

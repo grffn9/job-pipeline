@@ -20,18 +20,24 @@ SCRIPT = Path(ui.__file__).parent / "ui_files" / "onboarding.js"
 
 
 def run_survey(
-    views: dict, actions: list[str], fake_timers: bool = False, connected: bool = False
+    views: dict,
+    actions: list[str],
+    fake_timers: bool = False,
+    connected: bool = False,
+    confirm: bool = False,
 ) -> dict:
     """Show the survey with each API path answering views[path] (views["*"] otherwise). With
     fake_timers each "wait" action runs one round of the page's pending timers, and each
     "timer" action only the oldest; with
-    connected the page's nodes know they are on the page (isConnected)."""
+    connected the page's nodes know they are on the page (isConnected); confirm: what every
+    window.confirm answers."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "actions": actions,
         "fake_timers": fake_timers,
         "connected": connected,
+        "confirm": confirm,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -153,6 +159,48 @@ def test_a_refused_variant_says_why_and_keeps_what_was_typed():
                               "set:variant-new=Senior Auditor", "submit"])  # fmt: skip
     assert "Couldn't change this list: no level" in shown["summaryParts"]["Job titles"]
     assert shown["inputs"]["variant-new"] == "Senior Auditor"
+
+
+ADD_AUDITOR = "click:Add another way to write Auditor"
+TYPE_VARIANT = "set:variant-new=Senior Aud"
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize(
+    ("action", "path"),
+    [
+        ("click:Remove Staff Accountant from Accountant", "remove"),
+        ("click:Draft other ways to write Accountant again", "draft"),
+    ],
+)
+def test_changing_one_titles_variants_keeps_the_one_being_typed(action, path, refused):
+    after = {"title_variants": {"Accountant": []}, "variants_drafting": False}
+    page = titles_profile({"Accountant": ["Staff Accountant"]})
+    page[f"/api/onboarding/variants/{path}"] = {"fails": "busy"} if refused else after
+    shown = run_survey(page, [ADD_AUDITOR, TYPE_VARIANT, action])
+    assert len(shown["posted"]) == 1
+    assert shown["inputs"]["variant-new"] == "Senior Aud"
+    # and it is that title it is then saved for
+    page["/api/onboarding/variants/add"] = after
+    shown = run_survey(page, [ADD_AUDITOR, TYPE_VARIANT, action, "submit"])
+    assert shown["posted"][-1]["body"] == {"title": "Auditor", "variant": "Senior Aud"}
+    assert "variant-new" not in shown["inputs"]
+
+
+@pytest.mark.parametrize("agrees", [False, True])
+def test_typing_a_variant_for_another_title_asks_before_dropping_the_first(agrees):
+    other = "click:Add another way to write Accountant"
+    actions = [ADD_AUDITOR, TYPE_VARIANT, other]
+    shown = run_survey(titles_profile({}), actions, confirm=agrees)
+    assert shown["confirms"] == ["Discard “Senior Aud”, typed for Auditor?"]
+    assert shown["inputs"]["variant-new"] == ("" if agrees else "Senior Aud")
+    assert run_survey(titles_profile({}), [ADD_AUDITOR, other])["confirms"] == []
+
+
+def test_opening_an_answer_keeps_the_variant_being_typed():
+    shown = run_survey(titles_profile({}), [ADD_AUDITOR, TYPE_VARIANT, "click:Answer About you"])
+    assert any(b["label"] == "Save About you" for b in shown["buttons"])
+    assert shown["inputs"]["variant-new"] == "Senior Aud"
 
 
 def test_draft_again_asks_for_one_titles_variants():
@@ -536,6 +584,44 @@ def test_a_skippable_answer_can_be_skipped_from_its_editor():
     shown = run_survey(DONE, ["click:Edit Cover letter style", "click:Skip: use a standard style"])
     assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/skip"]
     assert question("cover_letter") not in shown["text"]
+
+
+TYPE_TITLE = ["click:Edit Job titles", "set:survey-custom=Bookkeeper"]
+
+
+@pytest.mark.parametrize("agrees", [False, True])
+def test_opening_another_answer_asks_before_dropping_what_was_typed(agrees):
+    shown = run_survey(DONE, [*TYPE_TITLE, "click:Edit Causes"], confirm=agrees)
+    assert shown["confirms"] == ["Discard your unsaved changes to Job titles?"]
+    opened = {b["label"] for b in shown["buttons"] if b["label"].startswith("Save ")}
+    assert opened == ({"Save Causes"} if agrees else {"Save Job titles"})
+    if not agrees:
+        assert shown["inputs"]["survey-custom"] == "Bookkeeper"
+
+
+def test_opening_another_answer_asks_nothing_when_nothing_was_changed():
+    shown = run_survey(DONE, ["click:Edit Job titles", "click:Edit Causes"])
+    assert shown["confirms"] == []
+    assert any(b["label"] == "Save Causes" for b in shown["buttons"])
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_using_my_answers_keeps_the_open_editors_typed_text(refused):
+    done = DONE["*"]
+    sync = {"written": [], "held": ["prefs.yaml"], "notes": [], "unused": [], "error": "",
+            "changes": [KEPT_HOME]}  # fmt: skip
+    used = done | {"profile_sync": sync | {"held": []}}
+    views = DONE | {
+        "/api/onboarding": done | {"profile_sync": sync},
+        "/api/onboarding/use-answers": {"fails": "disk full"} if refused else used,
+    }
+    use = "click:Use my answers instead"
+    shown = run_survey(views, [*TYPE_TITLE, use])
+    assert shown["inputs"]["survey-custom"] == "Bookkeeper"
+    assert ("Use my answers instead" in shown["notes"]) is refused
+    assert ("Couldn't use your answers: disk full" in shown["notes"]) is refused
+    shown = run_survey(views, [*TYPE_TITLE, use, "submit"])  # and it can still be saved
+    assert "Bookkeeper" in shown["posted"][-1]["body"]["value"]
 
 
 SAVE_TITLES = ["click:Edit Job titles", "submit"]

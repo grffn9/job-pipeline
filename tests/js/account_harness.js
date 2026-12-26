@@ -71,6 +71,8 @@ async function main() {
     location,
     URLSearchParams,
     fetch,
+    setTimeout: () => 0, // no poll comes back
+    clearTimeout() {},
   });
 
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -84,6 +86,11 @@ async function main() {
       card.attrs["data-provider"],
       [...card.walk()].filter((node) => node.textContent).map((node) => node.textContent),
     ])),
+    // what each card's first field (its key, or Claude's code) holds
+    typed: Object.fromEntries(providers.children.map((card) => [
+      card.attrs["data-provider"],
+      [...card.walk()].find((node) => node.tag === "input")?.value ?? "",
+    ])),
   });
   await settle();
   if (errors.length) throw new Error(errors.join("\n"));
@@ -91,7 +98,7 @@ async function main() {
     throw new Error(elements.get("#account-error").textContent);
   }
   const views = [view()];
-  for (const { provider, button, key, cap, press } of actions) {
+  for (const { provider, button, key, cap, press, typing, send } of actions) {
     if (press) { // a button of the page's own, by its id
       elements.get("#" + press).listeners.click();
       await settle();
@@ -101,6 +108,16 @@ async function main() {
     }
     const card = providers.children.find((node) => node.attrs["data-provider"] === provider);
     const nodes = [...card.walk()];
+    if (typing !== undefined) { // type in the card's first field without sending it
+      nodes.find((node) => node.tag === "input").value = typing;
+      continue;
+    }
+    if (send) { // submit the card's first form as it is
+      nodes.find((node) => node.tag === "form").listeners.submit({ preventDefault() {} });
+      await settle();
+      views.push(view());
+      continue;
+    }
     const control = nodes.find((node) => node.tag === "button" && node.textContent === button);
     if (!control) throw new Error(`Missing ${button} for ${provider}`);
     if (cap !== undefined) { // the cap form: an amount, or null for No cap

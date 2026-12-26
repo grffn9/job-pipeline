@@ -5141,6 +5141,8 @@ def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(account
     assert as_user(accounts_site, b, "GET", "/api/jobs")[2]["ai"] is True
     a = as_user(accounts_site, "a@example.com", "GET", "/api/ai-key")[2]
     assert a["saved"] is False  # another account's key is its own
+    # each view says whose it is, so a page never keeps one account's typed key for another
+    assert (view["account"], data["account"], a["account"]) == (b, b, "a@example.com")
 
 
 def test_removing_an_accounts_ai_key_deletes_it_and_its_ai(accounts_site):
