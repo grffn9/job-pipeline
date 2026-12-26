@@ -2746,14 +2746,16 @@ function pdfPath(id, piece) {
   return `/api/review/${id}/${piece.piece}.pdf`;
 }
 
+// With no PDF, it also says what the drawn page leaves out (docx_page's notes).
 function pdfNote(data, piece, pdf) {
   if (!piece || !piece.file.endsWith(".docx")) return "";
+  const missing = ((piece.page && piece.page.notes) || []).map((note) => ` ${note}`).join("");
   const shown = piece.page
     ? "this is the page drawn from the document, and Word may break a line or page a little differently"
     : "this is the document's text";
-  if (!data.pdf) return `A PDF preview isn't available on this server, so ${shown}.`;
-  if (pdf.state === "rendering") return `Making the PDF… until it's ready, ${shown}.`;
-  if (pdf.state === "failed") return `${pdf.message}. So ${shown}.`;
+  if (!data.pdf) return `A PDF preview isn't available on this server, so ${shown}.${missing}`;
+  if (pdf.state === "rendering") return `Making the PDF… until it's ready, ${shown}.${missing}`;
+  if (pdf.state === "failed") return `${pdf.message}. So ${shown}.${missing}`;
   return "";
 }
 
