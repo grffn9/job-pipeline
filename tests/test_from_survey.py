@@ -1,14 +1,15 @@
 """Turning the setup survey's answers into prefs.yaml and applicant.yaml (from_survey.py)."""
 
 import json
+import threading
 
 import pytest
 import yaml
 
-from job_pipeline import applicant, fill, from_survey
+from job_pipeline import applicant, file_lock, fill, from_survey
 from job_pipeline.forms import Field
 from job_pipeline.onboarding import Onboarding
-from job_pipeline.prefs import load_prefs
+from job_pipeline.prefs import load_prefs, write_keys
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
 PRIORITIES = ["pay", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
@@ -716,3 +717,65 @@ def test_tiers_drafted_later_fill_in_for_a_hand_written_home_with_no_commute(fil
     store.save_commute("Boston, MA", tiers=TIERS["tiers"])
     assert sync(files).conflicts == []
     assert load_prefs(prefs).tier_of("Lowell, MA") == "B"
+
+
+# --- the page and `prefs from-survey` at once ---
+
+
+def test_a_write_to_prefs_while_the_survey_fills_them_in_is_kept(files, monkeypatch):
+    store, prefs, _ = files
+    store.answer("workplace", ["Remote"])
+    other = threading.Thread(
+        target=write_keys, args=(prefs, {"filters": {"countries": ["US"]}}, lambda d: None)
+    )
+    real = from_survey._top_level
+
+    def slow(raw, changes):
+        if other.ident is None:  # prefs.yaml is read and not written yet
+            other.start()
+            other.join(0.3)
+        return real(raw, changes)
+
+    monkeypatch.setattr(from_survey, "_top_level", slow)
+    sync(files)
+    other.join(10)
+    # The later write replaces filters, as it says, on top of all the survey filled in.
+    assert load_prefs(prefs).home == "Boston, MA"
+    assert load_prefs(prefs).filter_countries == {"US"}
+
+
+def test_two_syncs_at_once_end_with_the_newest_answers(files, monkeypatch):
+    store, prefs, person = files
+    other = threading.Thread(target=lambda: sync(files))
+    real = from_survey._top_level
+
+    def slow(raw, changes):
+        if other.ident is None:
+            store.answer("personal", BASICS | {"city": "Salem"})
+            other.start()
+            other.join(0.3)
+        return real(raw, changes)
+
+    monkeypatch.setattr(from_survey, "_top_level", slow)
+    sync(files)
+    other.join(10)
+    assert load_prefs(prefs).home == "Salem, MA"
+    assert not sync(files).changes and not sync(files).held
+
+
+def test_a_dry_run_needs_no_lock(files, monkeypatch):
+    _, prefs, person = files
+    monkeypatch.setattr(file_lock, "WAIT", 0)
+    with file_lock.locked(prefs, person):
+        assert sync(files, dry_run=True).changes
+
+
+def test_a_sync_with_nothing_to_write_works_in_a_folder_that_takes_no_lock(files, monkeypatch):
+    sync(files)
+
+    def refused(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(file_lock.os, "open", refused)
+    result = sync(files)
+    assert not result.changes and not result.written

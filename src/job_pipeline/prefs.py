@@ -8,12 +8,14 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from .file_lock import locked
 from .file_retry import retrying
 from .match import LEVELS
 
@@ -660,14 +662,15 @@ def dump_commute(path: Path, home: str, tiers: dict[str, list[str]], force: bool
     """Write home and the commute tier table into a prefs file, keeping every other key (and
     its comments). Refuses to replace an existing commute table unless force. The result is
     validated before anything is written, and written atomically."""
-    data = read_mapping(path)
-    if data.get("commute") and not force:
-        raise PrefsError(f"{path.name} already has a commute table; use --force to replace it")
-    checked = _parse_named(
-        {"home": home, "commute": tiers} | _without(data, "home", "commute"), path
-    )
-    clean = {"home": checked.home, "commute": {n: list(ps) for n, ps in checked.commute}}
-    write_keys(path, clean, lambda merged: _parse_named(merged, path))
+    with changing(path):
+        data = read_mapping(path)
+        if data.get("commute") and not force:
+            raise PrefsError(f"{path.name} already has a commute table; use --force to replace it")
+        checked = _parse_named(
+            {"home": home, "commute": tiers} | _without(data, "home", "commute"), path
+        )
+        clean = {"home": checked.home, "commute": {n: list(ps) for n, ps in checked.commute}}
+        write_held(path, clean, lambda merged: _parse_named(merged, path))
 
 
 def _without(data: dict, *keys: str) -> dict:
@@ -696,6 +699,22 @@ def read_mapping(path: Path) -> dict:
     return data
 
 
+@contextmanager
+def changing(path: Path) -> Iterator[None]:
+    """Hold a YAML file's lock (file_lock) from the read to the write of one change, against
+    other threads and processes; PrefsError when another keeps it. Not reentrant: write inside
+    with write_held, not write_keys. Where the lock file can't be made (a read-only folder) the
+    file can't be written either, so what only reads goes on and a write gives its own error."""
+    with ExitStack() as held:
+        try:
+            held.enter_context(locked(path))
+        except TimeoutError as e:
+            raise PrefsError(f"Can't write {path}: {e}") from e
+        except OSError:
+            pass
+        yield
+
+
 def write_keys(
     path: Path,
     values: dict,
@@ -709,7 +728,20 @@ def write_keys(
     A mapping already in the file has only its changed entries rewritten, so the comments in
     it stay too; the commute tiers also go in the order given, best first. check(the whole new
     mapping) raises on one that doesn't make sense, and then nothing is written. Written
-    atomically."""
+    atomically, holding the file's lock."""
+    with changing(path):
+        write_held(path, values, check, at_end, remove)
+
+
+def write_held(
+    path: Path,
+    values: dict,
+    check: Callable[[dict], object],
+    at_end: bool = False,
+    remove: Collection[str] = (),
+) -> None:
+    """write_keys for a caller that already holds the file's lock (changing), as one whose
+    values come from what it read in the file does."""
     text, bom, newline = _file_text(path)
     data = read_mapping(path)
     wanted = _without(data, *remove) | values

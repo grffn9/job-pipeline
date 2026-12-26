@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -36,7 +37,7 @@ from .onboarding import (
     skills_answered,
     unused_priorities,
 )
-from .prefs import WORKPLACES, Prefs, parse_prefs, read_mapping, write_keys
+from .prefs import WORKPLACES, Prefs, changing, parse_prefs, read_mapping, write_held
 
 PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "fields",
               "experience_level", "degree", "skills", "certifications", "company_types",
@@ -244,7 +245,7 @@ def _drop(data: dict, dotted: str) -> None:
 
 def _top_level(raw: dict, changes: list[Change]) -> tuple[dict, set[str]]:
     """The top-level keys of raw that changes touch, each as it is with the changes made in it
-    ("filters" keeps its other filters), and those the changes leave nothing of: write_keys'
+    ("filters" keeps its other filters), and those the changes leave nothing of: write_held's
     values and remove."""
     merged = copy.deepcopy(raw)
     for c in changes:
@@ -308,7 +309,24 @@ def sync(
     """Bring prefs_path and applicant_path (None: no applicant profile) in line with the
     survey's answers, as the module docstring describes. A file with a conflict is held unless
     force; dry_run works out the changes and writes nothing. A file that can't be read raises
-    (PrefsError or ApplicantError) before anything is written."""
+    (PrefsError or ApplicantError) before anything is written. Both files' locks are held from
+    the reads to the writes (dry_run needs none), so of two at once, from the page and from
+    `job-pipeline prefs from-survey`, the second starts from what the first wrote."""
+    if dry_run:
+        return _sync(store, prefs_path, applicant_path, force=force, dry_run=True)
+    person = nullcontext() if applicant_path is None else changing(applicant_path)
+    with changing(prefs_path), person:  # always in this order; the answers' own lock comes last
+        return _sync(store, prefs_path, applicant_path, force=force, dry_run=False)
+
+
+def _sync(
+    store: Onboarding,
+    prefs_path: Path,
+    applicant_path: Path | None,
+    *,
+    force: bool,
+    dry_run: bool,
+) -> Result:
     answers = store.answers()
     # Earlier versions recorded every value in the files, the person's own included, outside
     # "wrote": those records say nothing about who wrote a value, so they are left out.
@@ -363,7 +381,7 @@ def sync(
                 record[name] = kept
             continue
         own = _surveys_keys(kept, file_changes)
-        write_keys(path, values, check, at_end=name == "applicant", remove=gone)
+        write_held(path, values, check, at_end=name == "applicant", remove=gone)
         result.written.append(path)
         record[name] = {key: value for key, value in now(path).items() if key in own}
     if result.written or record != ours:
