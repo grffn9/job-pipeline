@@ -1457,6 +1457,18 @@ def list_companies(site, *companies: dict) -> None:
     )
 
 
+def saved_companies(site) -> list[dict]:
+    return call(site, "GET", "/api/onboarding")[2]["answers"].get("companies") or []
+
+
+def save_companies(site, value: list[dict], base: list[dict] | None = None):
+    """Save the survey's companies answer as the Profile page does, with the list it showed:
+    base, or the one saved now."""
+    base = saved_companies(site) if base is None else base
+    body = {"step": "companies", "value": value, "base": base}
+    return post(site, "/api/onboarding/answer", body)
+
+
 def companies_of(site) -> dict:
     status, _, data = call(site, "GET", "/api/companies")
     assert status == 200, data
@@ -1601,7 +1613,7 @@ def test_a_company_whose_kind_is_on_its_way_is_not_asked_about_again(site):
     def answer_again_then_classify(name, backend=None):
         calls.append(name)
         typed = company(name, custom=True)
-        post(site, "/api/onboarding/answer", {"step": "companies", "value": [typed]})
+        assert save_companies(site, [typed])[0] == 200
         return "large"
 
     site.app.classify_company = answer_again_then_classify
@@ -1621,12 +1633,52 @@ def test_the_surveys_companies_answer_gives_a_kind_to_typed_in_companies_only(si
     drafted = company("Acme", type="large")
     typed = company("Globex", custom=True)
     already = company("Initech", custom=True, type="small")
-    post(site, "/api/onboarding/answer",
-         {"step": "companies", "value": [drafted, typed, already, company("Zeta")]})  # fmt: skip
+    save_companies(site, [drafted, typed, already, company("Zeta")])
     assert site.kinds.calls == ["Globex"]
     got = companies_of(site)
     assert (got["Acme"]["type"], got["Globex"]["type"]) == ("large", "startup")
     assert (got["Initech"]["type"], got["Zeta"]["type"]) == ("small", "")
+
+
+def test_a_save_from_a_page_opened_before_companies_tab_changes_undoes_none_of_them(site):
+    list_companies(site, company("Acme"), company("Globex"), company("Zeta"))
+    opened = saved_companies(site)  # by the Profile page, and by a second tab
+    post(site, "/api/companies/remove", {"name": "Acme"})
+    post(site, "/api/companies/add", {"name": "Initech"})
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
+    left = {"Globex": True, "Initech": True, "Zeta": False}
+    status, _, view = save_companies(site, opened, base=opened)  # saved without a change
+    assert status == 200
+    assert {c["name"]: c["selected"] for c in view["answers"]["companies"]} == left
+    assert companies_of(site)["Initech"]["type"] == "startup"  # the kind the AI gave it stays
+    # The second tab's own changes are made, and still undo nothing.
+    changed = [c | {"selected": c["name"] != "Globex"} for c in opened]
+    changed.append(company("Hooli", custom=True))
+    assert save_companies(site, changed, base=opened)[0] == 200
+    now = {c["name"]: c["selected"] for c in saved_companies(site)}
+    assert now == left | {"Globex": False, "Hooli": True}
+
+
+def test_a_kind_given_in_the_background_neither_refuses_nor_is_lost_to_an_open_page(site):
+    held = []
+    site.app.background = held.append
+    list_companies(site)
+    typed = [*saved_companies(site), company("Globex", custom=True)]
+    opened = save_companies(site, typed)[2]["answers"]["companies"]
+    (classify,) = held
+    classify()
+    unticked = [c | {"selected": c["name"] != "Acme"} for c in opened]
+    assert save_companies(site, unticked, base=opened)[0] == 200
+    got = companies_of(site)
+    assert got["Globex"]["type"] == "startup" and got["Acme"]["selected"] is False
+
+
+def test_a_companies_save_that_names_no_list_it_was_made_from_is_refused(site):
+    list_companies(site)
+    body = {"step": "companies", "value": [company("Acme")]}
+    status, _, data = post(site, "/api/onboarding/answer", body)
+    assert status == 409 and "reload the page" in data["error"]
+    assert list(companies_of(site)) == ["Acme", "Zeta"]
 
 
 @pytest.mark.parametrize(
@@ -1785,9 +1837,10 @@ def test_a_company_rescanning_shows_as_scanning(site):
         ("/api/companies/remove", {"name": "typo inc"}),
         ("/api/companies/select", {"name": "typo inc", "selected": False}),
         ("/api/companies/toggle", {"name": "typo inc"}),
-        ("/api/onboarding/answer", {"step": "companies", "value": [company("Acme")]}),
+        ("/api/onboarding/answer", {"step": "companies", "value": [company("Acme")],
+                                    "base": [company("Acme"), company("Typo Inc")]}),
     ],
-)
+)  # fmt: skip
 def test_removing_or_unticking_a_company_drops_its_queued_scan(site, path, body):
     list_companies(site, company("Acme"), company("Typo Inc"))
     site.rescan.release.clear()
@@ -2834,7 +2887,7 @@ def test_causes_saved_during_a_rerating_are_rated_against_by_the_same_run(site):
 
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
-    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    save_companies(site, companies)
     status, _, run = post(site, "/api/scan", {})
     assert status == 202 and run["state"] in ("queued", "running")  # queued until it starts
     assert site.ws.scan_run.wait_idle(10)
@@ -2850,7 +2903,7 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
 
 def test_scan_refuses_companies_not_kept_in_setup_and_queues_nothing(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False}]
-    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    save_companies(site, companies)
     status, _, body = post(site, "/api/scan", {"companies": ["Fidelity", "Vanguard", "Nope"]})
     assert status == 409 and "Vanguard, Nope" in body["error"] and "Fidelity" not in body["error"]
     assert site.launch.calls == [] and call(site, "GET", "/api/scan")[2]["state"] == "idle"
@@ -2858,7 +2911,7 @@ def test_scan_refuses_companies_not_kept_in_setup_and_queues_nothing(site):
 
 def test_scan_accepts_a_subset_of_the_setup_picks_case_insensitively(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
-    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    save_companies(site, companies)
     status, _, run = post(site, "/api/scan", {"companies": ["vanguard"]})
     assert status == 202 and run["companies"] == ["Vanguard"]
     assert site.ws.scan_run.wait_idle(10)
@@ -6035,7 +6088,7 @@ def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     assert call(site, "GET", "/api/onboarding/pull")[2] == {"state": "idle", "companies": []}
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False},
                  {"name": "Globex", "selected": True, "custom": True}]  # fmt: skip
-    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    save_companies(site, companies)
     status, _, data = post(site, "/api/onboarding/pull", {})
     assert status == 202 and [c["name"] for c in data["companies"]] == ["Fidelity", "Globex"]
     assert site.ws.pull.wait_idle(10)
@@ -9224,6 +9277,41 @@ def test_unticking_a_company_hides_its_jobs_from_jobs_and_ticking_it_brings_them
     assert set(zeta) <= set(row_ids(page)) and len(row_ids(page)) == 6
 
 
+def test_saving_companies_on_the_profile_undoes_nothing_done_on_the_companies_tab(site, browser):
+    set_up_profile(site)
+    list_companies(site, company("Acme"), company("Globex"), company("Zeta"))
+    page, second = open_page(browser, site), open_page(browser, site)
+    for tab in (page, second):
+        tab.wait_for_selector("#grid tbody tr[data-id]")
+
+    def edit(tab) -> None:
+        tab.click("#account-button")
+        tab.click("#menu-profile")
+        tab.click("#edit-companies")
+        tab.wait_for_selector(".summary-editor .company-list")
+
+    def save(tab) -> None:
+        with tab.expect_response(lambda r: r.url.endswith("/api/onboarding/answer")) as saved:
+            tab.click("#survey-next")
+        assert saved.value.status == 200
+        tab.wait_for_selector(".summary-editor", state="detached")
+
+    edit(second)  # it shows all three, ticked, from before the changes below
+    page.click("#tab-btn-companies")
+    page.uncheck("#company-list tr[data-company='zeta'] input[type=checkbox]")
+    page.wait_for_selector("#company-list tr[data-company='zeta'].dim")
+    post(site, "/api/companies/remove", {"name": "Acme"})
+    post(site, "/api/companies/add", {"name": "Initech"})
+    left = {"Globex": True, "Zeta": False, "Initech": True}
+    edit(page)
+    assert "Acme" not in page.inner_text(".summary-editor .company-list")  # as it is now
+    save(page)
+    assert {c["name"]: c["selected"] for c in saved_companies(site)} == left
+    second.fill("#survey-company", "Hooli")
+    save(second)
+    assert {c["name"]: c["selected"] for c in saved_companies(site)} == left | {"Hooli": True}
+
+
 def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
     page = companies_page(site, browser)
     note = "Met their recruiter at the fair; ask about the FDE team."
@@ -10105,7 +10193,13 @@ def test_new_routes_are_isolated_per_account_and_reject_unauthenticated_requests
             email,
             "POST",
             "/api/onboarding/answer",
-            {"step": "companies", "value": [company("Acme"), company("Zeta")]},
+            {
+                "step": "companies",
+                "value": [company("Acme"), company("Zeta")],
+                "base": as_user(accounts_site, email, "GET", "/api/onboarding")[2]["answers"].get(
+                    "companies", []
+                ),
+            },
         )
     fetch_a.calls.clear()
     fetch_b.calls.clear()
