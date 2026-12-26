@@ -4,33 +4,20 @@ on:
     branches: [claude/324-apparmor-profile]
 jobs:
   try:
-    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest, ubuntu-22.04]}}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: |
           set +e
-          uname -r; apparmor_parser --version | head -1; docker version --format '{{.Server.Version}}'; docker compose version
-          sysctl kernel.apparmor_restrict_unprivileged_userns
           sudo apparmor_parser -r -W deploy/apparmor-job-pipeline || exit 1
-          printf 'FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y bubblewrap util-linux\nRUN useradd -m u\nUSER u\n' | docker build -q -t t - 
-          B="bwrap --ro-bind / / --dev /dev --unshare-pid --unshare-user --cap-drop ALL --proc /proc --"
-          run() { echo "== $*"; docker run --rm --cap-drop ALL --security-opt no-new-privileges:true --security-opt seccomp=deploy/seccomp.json "${O[@]}" t sh -c "$1"; echo "exit $?"; }
-          O=(); run "$B true"
-          O=(--security-opt systempaths=unconfined); run "$B true"
-          O=(--security-opt apparmor=job-pipeline); run "$B true"
-          O=(--security-opt apparmor=job-pipeline --security-opt systempaths=unconfined)
-          run "$B unshare --user --map-root-user true"
-          run "bwrap --unshare-all --unshare-user --die-with-parent --new-session --cap-drop ALL --clearenv --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --proc /proc --dev /dev --tmpfs /tmp --bind /home/u /home/u -- /bin/true"
-          run "cat /proc/interrupts /proc/keys /proc/timer_list | head -2; ls /proc/acpi /sys/firmware"
-          run "$B sh -c 'cat /proc/interrupts | head -2'"
-          run "unshare -Urm mount -t tmpfs x /mnt"
-          run "unshare -Urm mount -t proc x /mnt"
-          run "unshare -Urm mount --bind /proc /mnt"
-          sudo dmesg | grep -i 'apparmor="DENIED"' | tail -40
-          for v in "" job-pipeline; do
-          printf 'services:\n  app:\n    image: t\n    cap_drop: [ALL]\n    security_opt:\n      - no-new-privileges:true\n      - seccomp=deploy/seccomp.json\n      - apparmor=${V:-docker-default}\n      - ${V:+systempaths=unconfined}\n' > c.yml
-          echo "== compose V=$v"; V=$v docker compose -f c.yml run --rm app sh -c "cat /proc/self/attr/current; $B true"; echo "exit $?"
-          done
+          printf 'FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y bubblewrap util-linux strace\nRUN useradd -m u\nUSER u\n' | docker build -q -t t - 
+          B="bwrap --ro-bind / / --dev /dev --unshare-pid --unshare-user --cap-drop ALL --proc /proc -- true"
+          for p in unconfined job-pipeline; do echo "OUT == $p"
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges:true --security-opt seccomp=deploy/seccomp.json --security-opt apparmor=$p --security-opt systempaths=unconfined t sh -c "bwrap --version; strace -f -e trace=mount,umount2,pivot_root,chroot,chdir,fchdir,move_mount,open_tree,unshare $B" 2>&1 | sed 's/^/OUT /'; done
+          sudo dmesg | grep 'DENIED' | sed 's/^/OUT /'
+          for v in "" job-pipeline; do for e in '${V:+systempaths=unconfined}' '${V:-no-}${V:+x}'; do
+          printf "services:\n  app:\n    image: t\n    security_opt:\n      - no-new-privileges:true\n      - apparmor=\${V:-docker-default}\n      - $e\n" > c.yml
+          echo "OUT compose V=$v $e"; V=$v docker compose -f c.yml run --rm app cat /proc/self/attr/current 2>&1 | sed 's/^/OUT /'
+          done; done
           exit 0
