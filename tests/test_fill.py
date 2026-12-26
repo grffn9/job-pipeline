@@ -1,6 +1,7 @@
 """`apply --fill`'s decisions, without a browser: what goes into which field, what is left for
 the person, and what stops the fill. The browser half is in test_fill_browser.py."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -646,6 +647,168 @@ def test_the_hand_over_ends_when_the_browser_goes_away():
 
     Gone.pages = [Dead()]
     fill._wait_for_close(Gone.pages[0], Gone())  # returns instead of raising
+
+
+GONE = "Target page, context or browser has been closed"
+
+
+class FormPage:
+    """A tab showing a form with first_name and email, which raises as Playwright does once it is
+    closed. The person closes it (or, with navigates, it goes to another page) at the first call
+    of kind at: "goto", "count" (the wait for the form), "guard" or "fill"."""
+
+    def __init__(self, at=None, *, navigates=False, told=True):
+        self.at, self.navigates, self.told = at, navigates, told
+        self.closed = False
+        self.guarded = False
+        self.typed = {}
+
+    def call(self, kind):
+        if kind == self.at:
+            self.at = None
+            if self.navigates:
+                raise RuntimeError("Execution context was destroyed")
+            self.closed = True
+        if self.closed:
+            raise RuntimeError(f"Page.{kind}: {GONE}")
+
+    def is_closed(self):
+        return self.closed and self.told
+
+    def goto(self, url, **kw):
+        self.call("goto")
+
+    def wait_for_load_state(self, state, **kw):
+        self.call("load")
+
+    def wait_for_timeout(self, ms):
+        self.call("wait")
+
+    def evaluate(self, script, on=None):
+        if script == fill._GUARD:
+            self.call("guard")
+            self.guarded = on
+            return None
+        self.call("look")
+        return {"title": "Apply", "text": "", "frames": [], "passwords": 0, "codes": 0}
+
+    def locator(self, selector):
+        return FormField(self, selector)
+
+
+class FormField:
+    """What FormPage.locator finds: a plain text box for each of its fields' ids."""
+
+    def __init__(self, page, selector):
+        self.page, self.selector = page, selector
+        self.first = self
+
+    def count(self):
+        self.page.call("count")
+        return int("id=" in self.selector and "type=file" not in self.selector)
+
+    def evaluate(self, script):
+        return "INPUT"
+
+    def fill(self, value, **kw):
+        self.page.call("fill")
+        assert self.page.guarded  # nothing is typed while the page could submit
+        self.page.typed[self.selector] = value
+
+
+class FormBrowser:
+    """A browser context whose new tabs are pages, in order; "closed" in their place is the
+    person having closed the browser by then."""
+
+    def __init__(self, pages):
+        self.coming, self.opened = list(pages), []
+
+    @property
+    def pages(self):
+        return [p for p in self.opened if not p.closed]
+
+    def new_page(self):
+        page = self.coming.pop(0)
+        if page == "closed":
+            for p in self.opened:
+                p.closed = True
+            raise RuntimeError(f"BrowserContext.new_page: {GONE}")
+        self.opened.append(page)
+        return page
+
+    def close(self):
+        pass
+
+
+FORM_PLAN = fill.Plan(
+    [
+        Step("first_name", "First name", "text", "Ada"),
+        Step("email", "Email", "text", "ada@example.com"),
+    ],
+    [("Why Acme?", "yours to answer")],
+)
+
+
+@pytest.fixture
+def fill_pages(monkeypatch, tmp_path):
+    """Run fill.run over pages, one form each, with Playwright and the browser faked: its
+    results, what it said under each form's heading, and the tabs open at each hand-over."""
+    from contextlib import nullcontext
+    from types import ModuleType
+
+    package, sync_api = ModuleType("playwright"), ModuleType("playwright.sync_api")
+    package.sync_api = sync_api
+    sync_api.sync_playwright = nullcontext
+    monkeypatch.setitem(sys.modules, "playwright", package)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+
+    def go(*pages):
+        browser = FormBrowser(pages)
+        monkeypatch.setattr(fill, "_launch", lambda *a, **kw: browser)
+        said, handed = [], []
+        results = fill.run(
+            [fill.Tab(f"https://x/{i}", FORM_PLAN, heading=f"#{i}") for i in range(len(pages))],
+            profile_dir=tmp_path,
+            say=said.append,
+            hand_over=lambda opened, context: handed.append(context.pages),
+        )
+        reports = "\n".join(said).split("#")[1:]
+        return results, reports, handed
+
+    return go
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["marked-closed", "error-first"])
+@pytest.mark.parametrize("at", ["goto", "count", "guard", "fill"])
+def test_closing_one_tab_leaves_the_others_filled_and_handed_over(fill_pages, at, told):
+    good, closed, also_good = FormPage(), FormPage(at, told=told), FormPage()
+    results, reports, handed = fill_pages(good, closed, also_good)
+    assert [r.stopped for r in results] == [None, "the tab was closed", None]
+    assert [r.closed for r in results] == [False, True, False]
+    assert [len(r.filled) for r in results] == [2, 0, 2]
+    assert handed == [[good, also_good]]  # once, with both filled forms still open
+    assert not good.guarded and not also_good.guarded  # the person can submit them
+    assert "The tab was closed, so this form isn't filled." in reports[1]
+    assert "in the browser" not in reports[1] and "Left for you" not in reports[1]
+    assert "Filled 2 of 2 fields" in reports[0] and "Filled 2 of 2 fields" in reports[2]
+
+
+def test_closing_the_browser_ends_the_fill_with_a_result_for_every_form(fill_pages):
+    results, reports, handed = fill_pages(FormPage(), FormPage("count"), "closed", "closed")
+    assert [r.closed for r in results] == [False, True, True, True]
+    assert all("The browser closed before this form opened" in r for r in reports[2:])
+    assert handed == [[]]  # no tab left to wait for
+
+
+@pytest.mark.parametrize("at", ["count", "guard"])
+def test_a_page_that_navigates_away_stops_only_its_own_tab(fill_pages, at):
+    moved = FormPage(at, navigates=True)
+    results, reports, handed = fill_pages(FormPage(), moved, FormPage())
+    assert results[0].stopped is results[2].stopped is None
+    assert not any(r.closed for r in results)
+    assert len(handed) == 1 and moved in handed[0]
+    if at == "guard":  # submitting couldn't be blocked, so nothing was typed
+        assert "navigated away" in results[1].stopped and moved.typed == {}
 
 
 MOVER = Applicant("Ada", "Lovelace", "ada@example.com", relocate=True)
