@@ -42,7 +42,8 @@ def validate_stage(stage: object) -> str:
 
 
 def parse_datetime(value: object) -> str:
-    """Parse a date or date/time into a sortable ISO-8601 string, or raise InterviewError."""
+    """Parse a date or date/time into an ISO-8601 string, keeping any UTC offset, or raise
+    InterviewError."""
     if isinstance(value, datetime):
         return value.isoformat(timespec="seconds")
     if isinstance(value, date):
