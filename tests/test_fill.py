@@ -375,6 +375,110 @@ def test_portfolio_and_website_questions_use_either_link():
     }
 
 
+LINKED = Applicant(
+    "Ada",
+    "Lovelace",
+    "ada@example.com",
+    links={
+        "linkedin": "https://linkedin.com/in/ada",
+        "github": "https://github.com/ada",
+        "twitter": "https://x.com/ada",
+        "website": "https://ada.example",
+    },
+)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Current employer website",
+        "Reference's LinkedIn profile",
+        "Link to GitHub project you admire",
+        # near variants
+        "Company website",
+        "Website of your current company",
+        "Personal or company website",
+        "LinkedIn company page",
+        "LinkedIn (linkedin.com/company/...)",
+        "Business website URL",
+        "Work website",
+        "School website",
+        "Reference 1 - LinkedIn URL",
+        "LinkedIn URL of your manager",
+        "Your manager\u2019s LinkedIn",
+        "Referrer LinkedIn",
+        "Their LinkedIn profile",
+        "Where can we find your employer's website?",
+        "Favorite blog",
+        "Example website",
+        "A website you like",
+        "Link to a blog post",
+        "Portfolio password",
+        "Portfolio company",
+        "How did you find our website?",
+        "Did you find us on LinkedIn?",
+        "Website: your current employer's",
+        "LinkedIn profile. Please give a reference's.",
+    ],
+)
+@pytest.mark.parametrize("kind", ["short", "url", "long", "other"])
+def test_a_link_question_that_may_be_about_someone_else_is_left(label, kind):
+    p = fill.plan("greenhouse", [Field(label, kind, True, "q")], LINKED, RESUME, None)
+    assert p.steps == []
+    assert p.left == [(label, "may not ask for your own link: yours to answer")]
+
+
+@pytest.mark.parametrize(
+    ("label", "link"),
+    [
+        ("LinkedIn profile", "linkedin"),
+        ("Your website", "website"),
+        ("LinkedIn", "linkedin"),
+        ("LinkedIn URL", "linkedin"),
+        ("LinkedIn Profile URL *", "linkedin"),
+        ("LinkedIn Profile (required)", "linkedin"),
+        ("LinkedIn URL (if applicable)", "linkedin"),
+        ("LinkedIn (https://www.linkedin.com/in/your-name)", "linkedin"),
+        ("LinkedIn URL (e.g. linkedin.com/in/jane-doe)", "linkedin"),
+        ("Linked In Profile Link", "linkedin"),
+        ("LinkedIn-Profil", "linkedin"),
+        ("LinkedIn/GitHub/Portfolio", "linkedin"),
+        ("Candidate's LinkedIn", "linkedin"),
+        ("What is your LinkedIn URL?", "linkedin"),
+        ("What\u2019s your LinkedIn?", "linkedin"),
+        ("Please provide your LinkedIn profile", "linkedin"),
+        ("Where can we find you on LinkedIn?", "linkedin"),
+        ("LinkedIn Profile: please make sure it is public", "linkedin"),
+        ("GitHub", "github"),
+        ("Github profile/username", "github"),
+        ("GitHub or other link", "github"),
+        ("GitHub, GitLab or Bitbucket", "github"),
+        ("Link to your GitHub repositories", "github"),
+        ("Do you have a GitHub?", "github"),
+        ("GitHub (optional)", "github"),
+        ("Twitter/X", "twitter"),
+        ("X (Twitter) handle", "twitter"),
+        ("Website", "website"),
+        ("Other Website", "website"),
+        ("Portfolio / personal website", "website"),
+        ("Personal website or blog", "website"),
+        ("Portfolio URL", "website"),
+        ("Portfolio (PDF or link)", "website"),
+        ("Portfolio/Work Samples", "website"),
+        ("Design portfolio (Behance, Dribbble, etc.)", "website"),
+        ("Website, Blog, or Portfolio", "website"),
+        ("Portfolio link, if you have one", "website"),
+        ("Online portfolio of your work", "website"),
+        ("Where can we see your portfolio?", "website"),
+        ("Personal site", "website"),
+        ("Homepage", "website"),
+    ],
+)
+def test_ordinary_requests_for_the_applicants_link_are_filled(label, link):
+    p = fill.plan("greenhouse", [Field(label, "short", True, "q")], LINKED, RESUME, None)
+    assert p.steps == [Step("q", label, "text", LINKED.links[link])]
+
+
 def test_an_unread_form_gets_each_boards_standard_fields():
     assert keys(fill.plan("greenhouse", None, ADA, RESUME, LETTER)) == {
         "first_name": "Ada",
