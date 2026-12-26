@@ -77,6 +77,7 @@ ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its emai
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
 CREDENTIAL_FILE = "ai-keys.enc"  # provider keys and connection settings, encrypted
 LEGACY_CREDENTIAL_FILE = "ai-key.enc"  # one Anthropic key, as accounts kept it before
+UNREADABLE = ".unreadable"  # ai-keys.unreadable.enc (then -2, ...): one set aside, not deleted
 CAP_FILE = "ai-cap.json"  # the monthly caps the account set on its own keys, beside the key file
 LEGACY_PREFERRED_FILE = "ai-preferred.json"
 PREFERRED = "_preferred"  # null leaves no selection, an absent field keeps automatic selection
@@ -580,6 +581,7 @@ class Credential:
         self._legacy = Path(folder) / LEGACY_CREDENTIAL_FILE  # one Anthropic key, from before
         self._legacy_preferred = Path(folder) / LEGACY_PREFERRED_FILE
         self._lock = Lock()
+        self._notice = ""
         self._fernet = None
         if secret and secret.strip():
             try:
@@ -651,7 +653,9 @@ class Credential:
             return {}
         except (InvalidToken, ValueError, UnicodeDecodeError):
             raise CredentialError(
-                "can't read your saved AI keys (the server's secret changed): connect them again"
+                "can't read your saved AI keys (the server's secret changed): connect them again. "
+                "The old ones are kept, not deleted, in case the server's owner puts the old "
+                "secret back"
             ) from None
 
     def _read_or_empty(self) -> dict:
@@ -663,8 +667,38 @@ class Credential:
     def _read_local_or_empty(self) -> dict:
         try:
             return self._read_local()
-        except CredentialError:  # unreadable under this secret: they are lost anyway
+        except CredentialError:
             return {}
+
+    def _kept(self) -> list[Path]:
+        """The key files set aside because this server's secret couldn't read them."""
+        return [
+            p
+            for path in (self.path, self._legacy)
+            for p in path.parent.glob(f"{path.stem}{UNREADABLE}*{path.suffix}")
+        ]
+
+    def _set_aside(self) -> None:
+        """Rename a key file that can't be read, so a new one can be saved and the secret it was
+        encrypted with can still read the old one. Never over one set aside before."""
+        for path in (self.path, self._legacy):
+            if not path.is_file():
+                continue
+            n, kept = 1, path.with_name(f"{path.stem}{UNREADABLE}{path.suffix}")
+            while kept.exists():
+                n += 1
+                kept = path.with_name(f"{path.stem}{UNREADABLE}-{n}{path.suffix}")
+            retrying(lambda path=path, kept=kept: os.replace(path, kept))
+        self._notice = (
+            "The AI keys you saved before can't be read (the server's secret changed), so connect "
+            "the others again too. The old ones are kept, not deleted, in case the server's owner "
+            "puts the old secret back"
+        )
+
+    def take_notice(self) -> str:
+        """What to tell the person once about their last save, or ""."""
+        notice, self._notice = self._notice, ""
+        return notice
 
     def keys(self) -> dict[str, str]:
         """The saved keys, {provider id: key}. CredentialError when they can't be decrypted."""
@@ -744,11 +778,18 @@ class Credential:
     def _store(
         self, provider_id: str, key: str, meta: dict | None = None, *, replacing: str | None = None
     ) -> None:
-        """Save a provider's credential. A refresh only replaces the token it started with."""
+        """Save a provider's credential. A refresh only replaces the token it started with. Keys
+        this server's secret can't read are set aside, never written over."""
         with self._lock:
-            data = self._read_local_or_empty()
+            try:
+                data, unreadable = self._read_local(), False
+            except CredentialError:
+                data, unreadable = {}, True
             if replacing is not None and data.get(provider_id) != replacing:
                 return
+            if unreadable:
+                self._need_fernet("keep your own AI key")
+                self._set_aside()
             self._migrate_preferred(data)
             metas = {k: v for k, v in (data.get(META) or {}).items() if k != provider_id}
             if meta:
@@ -756,15 +797,25 @@ class Credential:
             self._write(data | {provider_id: key, META: metas})
 
     def remove(self, provider_id: str | None = None) -> None:
-        """Delete one provider's key, or sign its plan out, or with None all of them."""
+        """Delete one provider's key, or sign its plan out, or with None all of them, those set
+        aside too. CredentialError, with the key file left as it is, for one provider's key when
+        the file can't be read."""
         with self._lock:
             if provider_id is None:
                 if self.claude is not None:
                     self.claude.sign_out()
                 self._write({})
+                for path in self._kept():
+                    path.unlink(missing_ok=True)
                 return
             wanted = provider(provider_id)
-            data = self._read_local_or_empty()
+            try:
+                data = self._read_local()
+            except CredentialError:
+                if wanted.id != CLAUDE or self.claude is None:
+                    raise
+                self.claude.sign_out()  # not in the key file
+                return
             self._migrate_preferred(data)
             if self._active_provider(data) == wanted.id:
                 data[PREFERRED] = None
@@ -899,10 +950,35 @@ class Credential:
             )
         return self.github
 
+    def _write_device(self, pending: dict) -> None:
+        """Keep a GitHub sign-in under way, encrypted; the caller holds the lock."""
+        fernet = self._need_fernet("keep your own AI key")
+        self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+
+    def _read_device(self) -> dict | None:
+        """The GitHub sign-in under way, or None."""
+        fernet = self._need_fernet("keep your own AI key")
+        try:
+            return json.loads(fernet.decrypt(self.device_path.read_bytes()))
+        except (OSError, InvalidToken, ValueError):
+            return None
+
+    def _update_device(self, polled: dict, pending: dict | None) -> None:
+        """Replace the sign-in that was polled with pending, or drop it with None, unless the
+        person started another one while GitHub answered: that one's code stays."""
+        with self._lock:
+            current = self._read_device()
+            if current is None or current.get("device_code") != polled["device_code"]:
+                return
+            if pending is None:
+                self.device_path.unlink(missing_ok=True)
+            else:
+                self._write_device(pending)
+
     def start_device(self, provider_id: str) -> dict:
         """Begin signing in to GitHub: the code to type and where, and how often to poll."""
         wanted = provider(provider_id)
-        fernet = self._need_fernet("keep your own AI key")
+        self._need_fernet("keep your own AI key")
         if wanted.signin != "device":
             raise CredentialError(f"{wanted.label} doesn't sign in with a device code")
         app = self._github()
@@ -919,7 +995,8 @@ class Credential:
                 "expires_at_ms": got["expiresAt"],
                 "interval": int(got["interval"]),
             }
-            self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+            with self._lock:
+                self._write_device(pending)
             return {
                 "user_code": got["userCode"],
                 "verification_uri": str(got["verificationUri"]),
@@ -936,7 +1013,8 @@ class Credential:
             "expires_in": int(got.get("expires_in") or 900),
             "interval": interval,
         }
-        self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+        with self._lock:
+            self._write_device(pending)
         return {
             "user_code": got["user_code"],
             "verification_uri": str(
@@ -949,14 +1027,13 @@ class Credential:
         """Ask GitHub once whether the person finished: {"state": "pending", "interval"} or
         {"state": "connected", "checked"} (the token saved). CredentialError when they refused,
         it expired, or no sign-in is under way; GitHubUnreachable when it can be asked again."""
-        fernet = self._need_fernet("keep your own AI key")
         again = "that GitHub sign-in has expired or was already used: sign in again"
-        try:
-            pending = json.loads(fernet.decrypt(self.device_path.read_bytes()))
-        except (OSError, InvalidToken, ValueError):
-            raise CredentialError(again) from None
+        with self._lock:
+            pending = self._read_device()
+        if pending is None:
+            raise CredentialError(again)
         if time.time() - float(pending.get("at", 0)) > float(pending.get("expires_in", 900)):
-            self.device_path.unlink(missing_ok=True)
+            self._update_device(pending, None)
             raise CredentialError(again)
         app = self._github()
         if model_backends.available():
@@ -976,17 +1053,14 @@ class Credential:
             except model_backends.ModelBackendsError as e:
                 if e.kind in ("unreachable", "timeout"):
                     raise GitHubUnreachable(str(e)) from None
-                self.device_path.unlink(missing_ok=True)
+                self._update_device(pending, None)
                 raise CredentialError(str(e)) from None
             if res.get("state") == "pending":
                 new_interval = int(res.get("interval") or pending.get("interval") or 5)
                 if new_interval != pending.get("interval"):
-                    pending["interval"] = new_interval
-                    self._write_private(
-                        self.device_path, fernet.encrypt(json.dumps(pending).encode())
-                    )
+                    self._update_device(pending, pending | {"interval": new_interval})
                 return {"state": "pending", "interval": new_interval}
-            self.device_path.unlink(missing_ok=True)
+            self._update_device(pending, None)
             tok = res["token"]
             meta = (
                 {"refresh_token": tok["refreshToken"], "expires_at": float(tok["expiresAt"]) / 1000}
@@ -1002,9 +1076,9 @@ class Credential:
         if error in ("authorization_pending", "slow_down"):
             if error == "slow_down":
                 pending["interval"] = int(got.get("interval") or pending["interval"] + 5)
-                self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+                self._update_device(pending, pending)
             return {"state": "pending", "interval": pending["interval"]}
-        self.device_path.unlink(missing_ok=True)
+        self._update_device(pending, None)
         token = got.get("access_token")
         if error or not isinstance(token, str):
             raise CredentialError(

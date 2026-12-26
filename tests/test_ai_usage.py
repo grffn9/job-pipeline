@@ -88,6 +88,20 @@ def test_a_limit_that_has_already_reset_keeps_a_pause_still_running(ledger):
     assert book.paused("a")["until"] == until
 
 
+def test_a_shorter_limit_hit_later_does_not_replace_a_longer_pause(ledger):
+    book, clock = ledger
+    until = book.pause("a", 7 * DAY, "weekly limit")
+    clock.now += 60
+    book.pause("a", 5, "too many requests")
+    assert book.paused("a")["until"] == until and book.paused("a")["reason"] == "weekly limit"
+    clock.now += 60  # the short one has ended, the long one hasn't
+    assert book.paused("a")["until"] == until
+    longer = book.pause("a", 8 * DAY, "longer")
+    assert book.paused("a")["until"] == longer
+    clock.now = longer
+    assert book.paused("a") is None
+
+
 def test_a_limit_with_no_reset_time_pauses_for_the_default(ledger):
     book, clock = ledger
     assert book.pause("a", None, "limit") == clock() + ai_usage.DEFAULT_PAUSE

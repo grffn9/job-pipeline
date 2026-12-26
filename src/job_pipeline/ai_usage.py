@@ -157,15 +157,15 @@ class Ledger:
         return freed
 
     def paused(self, key: str) -> dict | None:
-        """The pause on an account (or "account/model") still running, or None."""
+        """The pause on an account (or "account/model") still running, or None. Of several, the
+        one that ends last: a shorter limit hit later doesn't lift a longer one."""
         now = self.clock()
-        latest = None
-        for e in self.entries():
-            if e.get("kind") == "pause" and e.get("key") == key:
-                latest = e
-        if latest and float(latest.get("until") or 0) > now:
-            return latest
-        return None
+        running = [
+            e
+            for e in self.entries()
+            if e.get("kind") == "pause" and e.get("key") == key and float(e.get("until") or 0) > now
+        ]
+        return max(running, key=lambda e: float(e["until"]), default=None)
 
     def runs_started(self, account: str, what: str, since: float) -> list[dict]:
         """The start entries of account's runs of what ("apply" or "scan") since an epoch."""
@@ -258,8 +258,8 @@ class Ledger:
 
     def pause(self, key: str, seconds: float | None, reason: str) -> float:
         """Pause an account (or "account/model") for seconds, or an hour if the provider gave
-        no reset time (None). A limit that has already reset (0 or less) pauses nothing and
-        leaves any pause still running. Returns when it ends."""
+        no reset time (None). A limit that has already reset (0 or less) pauses nothing, and
+        none shortens a pause still running. Returns when this one ends."""
         if seconds is not None and seconds <= 0:
             return self.clock()
         until = self.clock() + min(DEFAULT_PAUSE if seconds is None else seconds, MAX_PAUSE)

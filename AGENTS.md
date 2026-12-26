@@ -195,7 +195,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   touches; Copilot signs in by GitHub's device flow, `Credential.start_device` / `poll_device`,
   through the owner's `GITHUB_APP_CLIENT_ID`; plans run through their CLIs, `Credential.logins`,
   `Router.load(own_logins=)`, and the packet agent is picked by `llm.OWN_AGENT_VAR`), encrypted
-  with `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`, each checked with its provider on save by
+  with `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`; a key file the secret can't read is set aside,
+  `_set_aside`, never written over or deleted by a change to one provider; each checked with its provider on save by
   `accounts.check_key`; OpenRouter also connects by OAuth PKCE, `Credential.start_oauth` /
   `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in
   `app.js` `showAiKey`, which comes first while the account has no AI); its runs then get

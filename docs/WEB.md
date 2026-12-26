@@ -364,6 +364,12 @@ Anthropic key), never sent back to the page, and deleted from disk when the acco
 them. The Apply agent gets only the key it signs in with, in its environment, never as a file in
 its packet folder.
 
+If the server's `JOB_PIPELINE_SECRET_KEY` changed, the keys saved under the old one can't be read,
+and the panel says so. They aren't deleted: saving a key first sets the old file aside in the
+account's folder (`ai-keys.unreadable.enc`, still encrypted), and disconnecting one provider
+changes nothing in it. Removing the account deletes it with the rest, and Download my data never
+includes it. [Putting the old secret back](DEPLOY.md#what-the-image-contains) covers reading it again.
+
 Saving a key first checks it with its provider by a request that bills no tokens (listing its
 models, or reading an OpenRouter key's limits): a key the provider refuses (such as a revoked or
 mistyped key) isn't saved, and the panel says why, as it does for a key pasted under the wrong
