@@ -107,6 +107,13 @@ def _setup_user(
     return folder, job_id
 
 
+def _approve(folder: Path, job_id: int, *, working=None, **payload) -> tuple[HTTPStatus, dict]:
+    """Approve a job's packet as its preview shows it now, or the digest given."""
+    if "digest" not in payload:
+        payload["digest"] = packet_api.preview_packet(folder, {"job_id": job_id})[1]["digest"]
+    return packet_api.approve_packet(folder, {"job_id": job_id, **payload}, working=working)
+
+
 def _assert_no_paths(body: dict, *folders: Path) -> None:
     text = json.dumps(body)
     for folder in folders:
@@ -169,9 +176,8 @@ def test_generate_preview_approve_and_download_packet(tmp_path):
     _assert_no_paths(blocked, folder, tmp_path)
 
     # 4. Approve packet
-    status, approved = packet_api.approve_packet(
-        folder,
-        {"job_id": job_id, "approved_by": "alice@example.com", "note": "Ready to send"},
+    status, approved = _approve(
+        folder, job_id, approved_by="alice@example.com", note="Ready to send"
     )
     assert status == HTTPStatus.OK
     assert approved["approved"] is True
@@ -205,9 +211,7 @@ def test_revision_clears_approval_and_blocks_download_until_reapproved(tmp_path)
         ai=FakeAI(GENERATED_REPLY),
         ai_configured=lambda: True,
     )
-    status, _ = packet_api.approve_packet(
-        folder, {"job_id": job_id, "approved_by": "alice@example.com"}
-    )
+    status, _ = _approve(folder, job_id, approved_by="alice@example.com")
     assert status == HTTPStatus.OK
 
     # Revise resume with user notes
@@ -230,7 +234,7 @@ def test_revision_clears_approval_and_blocks_download_until_reapproved(tmp_path)
     assert blocked["code"] == packet_api.APPROVAL_REQUIRED
 
     # Re-approve and revise answers -> also clears approval
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
     status, rev_ans = packet_api.revise_packet(
         folder,
         {"job_id": job_id, "piece": "answers", "notes": "Make it shorter"},
@@ -245,9 +249,66 @@ def test_revision_clears_approval_and_blocks_download_until_reapproved(tmp_path)
     )
 
     # Re-approve and download succeeds
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
     status, archive = packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)
     assert status == HTTPStatus.OK
+
+
+def _built(tmp_path) -> tuple[Path, int, Path, dict]:
+    """A generated packet with every kind of piece: its folder, job, packet folder and preview."""
+    folder, job_id = _setup_user(tmp_path, "alice")
+    status, shown = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why Acme?"]},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    return folder, job_id, folder / "applications" / shown["packet"], shown
+
+
+@pytest.mark.parametrize(
+    "change", ["Jane_Doe_Resume.docx", "Jane_Doe_Cover_Letter.docx", "answers.md", "added", "gone"]
+)
+def test_approving_a_packet_that_changed_since_its_preview_is_refused(tmp_path, change):
+    folder, job_id, packet_dir, shown = _built(tmp_path)
+    if change == "added":
+        (packet_dir / "Extra.docx").write_bytes(b"nobody read this")
+    elif change == "gone":
+        (packet_dir / "answers.md").unlink()
+    else:
+        (packet_dir / change).write_bytes(b"nobody read this")
+
+    status, body = _approve(folder, job_id, digest=shown["digest"])
+    assert status == HTTPStatus.CONFLICT and body["code"] == packet_api.PACKET_CHANGED
+    _assert_no_paths(body, folder, tmp_path)
+    assert not (packet_dir / ".lock").exists()
+    now = packet_api.preview_packet(folder, {"job_id": job_id})[1]
+    assert now["approved"] is False and now["digest"] != shown["digest"]
+    assert packet_api.download_archive(folder, {"job_id": job_id})[0] == HTTPStatus.FORBIDDEN
+
+    assert _approve(folder, job_id, digest=now["digest"])[0] == HTTPStatus.OK  # once it is read
+
+
+def test_each_answer_that_shows_a_packet_gives_the_digest_that_approves_it(tmp_path):
+    folder, job_id, _, shown = _built(tmp_path)
+    assert shown["digest"] == packet_api.preview_packet(folder, {"job_id": job_id})[1]["digest"]
+    _, revised = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "resume", "notes": "Shorter"},
+        ai=FakeAI(REVISED_RESUME_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert _approve(folder, job_id, digest=shown["digest"])[0] == HTTPStatus.CONFLICT
+    assert _approve(folder, job_id, digest=revised["digest"])[0] == HTTPStatus.OK
+
+
+@pytest.mark.parametrize("payload", [{}, {"digest": ""}, {"digest": None}, {"digest": 7}])
+def test_approving_without_saying_what_was_shown_is_refused(tmp_path, payload):
+    folder, job_id, _, _ = _built(tmp_path)
+    status, _ = packet_api.approve_packet(folder, {"job_id": job_id, **payload})
+    assert status == HTTPStatus.BAD_REQUEST
+    assert packet_api.preview_packet(folder, {"job_id": job_id})[1]["approved"] is False
 
 
 def test_unconfigured_ai_returns_setup_prompt_without_calling_ai(tmp_path):
@@ -299,11 +360,11 @@ def test_isolation_between_two_users(tmp_path):
         ai_configured=lambda: True,
     )
     assert status == HTTPStatus.OK
-    assert packet_api.approve_packet(alice, {"job_id": a_job})[0] == HTTPStatus.OK
+    assert _approve(alice, a_job)[0] == HTTPStatus.OK
 
     # Bob has no packet yet for his job, and cannot see Alice's job/packet
     assert packet_api.preview_packet(bob, {"job_id": b_job})[0] == HTTPStatus.CONFLICT
-    assert packet_api.approve_packet(bob, {"job_id": b_job})[0] == HTTPStatus.CONFLICT
+    assert _approve(bob, b_job, digest="0" * 64)[0] == HTTPStatus.CONFLICT
     assert (
         packet_api.download_archive(bob, {"job_id": b_job}, exporters=exporters)[0]
         == HTTPStatus.CONFLICT
@@ -373,7 +434,7 @@ def test_errors_strip_server_paths_and_validate_inputs(tmp_path):
     packet_api.generate_packet(
         folder, {"job_id": job_id}, ai=FakeAI(GENERATED_REPLY), ai_configured=lambda: True
     )
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
     status, body = packet_api.download_archive(
         folder, {"job_id": job_id}, exporters={"Missing": unavailable}
     )
@@ -426,7 +487,7 @@ def test_revise_never_approved_packet_then_approve_and_export(tmp_path):
     assert "Senior ML Engineer" in resume_doc["text"]
 
     # Now approve and export via export_archive
-    assert packet_api.approve_packet(folder, {"job_id": job_id})[0] == HTTPStatus.OK
+    assert _approve(folder, job_id)[0] == HTTPStatus.OK
     status, body, archive_path = packet_api.export_archive(
         folder, {"job_id": job_id}, exporters=exporters
     )
@@ -475,7 +536,7 @@ def test_get_boolean_query_flags_and_regeneration_cleanup(tmp_path):
     )
 
     # Approve, then verify include_pdfs="false" omits PDFs from zip
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
     status, arch = packet_api.download_archive(
         folder, {"job_id": str(job_id), "include_pdfs": "false"}, exporters=exporters
     )
@@ -512,7 +573,7 @@ def test_approval_is_cleared_before_any_partial_write_failure(tmp_path, monkeypa
         ai=FakeAI(GENERATED_REPLY),
         ai_configured=lambda: True,
     )
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
 
     # Simulate failure after the first file write during regeneration
     real_write = packet_api._write_docx
@@ -776,7 +837,7 @@ def _revise_answers(tmp_path: Path, before: bytes, *replies: dict):
     )
     path = next((folder / "applications").iterdir()) / "answers.md"
     path.write_bytes(before)
-    packet_api.approve_packet(folder, {"job_id": job_id})
+    _approve(folder, job_id)
     ai = FakeAI(json.dumps({"answers": list(replies)}))
     status, body = packet_api.revise_packet(
         folder,

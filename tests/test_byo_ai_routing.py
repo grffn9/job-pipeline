@@ -244,7 +244,7 @@ def test_packet_generation_for_a_user_with_no_ai_is_the_setup_error(web, provide
         ("/api/review/tailor", {"upload_id": "a" * 32}),
         ("/api/review/revise", {"piece": "resume", "notes": "Shorter"}),
         ("/api/review/questions", {"questions": ["Why now?"]}),
-        ("/api/review/approve", {}),
+        ("/api/review/approve", {"digest": "0" * 64}),
     ],
 )
 def test_packet_writes_wait_while_a_run_is_queued_for_the_job(
