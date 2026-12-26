@@ -3,6 +3,7 @@ from dataclasses import replace
 import pytest
 
 from job_pipeline.comp import Pay, choose, from_ashby, from_greenhouse, from_lever, parse_pay
+from job_pipeline.http import html_to_text
 
 
 @pytest.mark.parametrize(
@@ -588,6 +589,48 @@ def test_parse_pay_interval_written_after_both_ends(text, expected):
 def test_parse_pay_interval_of_an_earlier_amount_does_not_leak():
     text = "Interns: $40/hr; Full-time salary: $120,000 - $150,000"
     assert ranges(text) == [(40, 40, "USD", "hour"), (120_000, 150_000, "USD", "year")]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Salary: $90,000 plus monthly stipend", (90_000, 90_000, "USD", "year")),
+        ("Salary: $90,000, monthly wellness stipend", (90_000, 90_000, "USD", "year")),
+        ("Salary: $90,000, paid monthly", (90_000, 90_000, "USD", "year")),
+        (
+            "Pay range: $150,000 - $200,000. Paid monthly.",
+            (150_000, 200_000, "USD", "year"),
+        ),
+        ("Hourly rate: $50 to $60. Annual bonus eligible.", (50, 60, "USD", "hour")),
+        ("Hourly rate: $50 to $60, annual bonus eligible", (50, 60, "USD", "hour")),
+        # Nor does an earlier sentence set the interval of a salary
+        ("We pay monthly. Salary: $90,000 plus annual bonus", (90_000, 90_000, "USD", "year")),
+    ],
+)
+def test_parse_pay_ignores_an_interval_that_describes_something_else(text, expected):
+    assert ranges(text) == [expected]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Pay: $25 - $30 USD (base pay) per hour", (25, 30, "USD", "hour")),
+        ("Pay: $25+ per hour", (25, 25, "USD", "hour")),
+        ("Pay: $25 and up, hourly", (25, 25, "USD", "hour")),
+        ("Pay: $25 to $30, paid hourly", (25, 30, "USD", "hour")),
+        ("Pay: $25 to $30 based on skill, per hour", (25, 30, "USD", "hour")),
+        ("This is an hourly role. Pay: $25 to $30", (25, 30, "USD", "hour")),
+        ("Monthly review. Salary: $90,000 gross per year", (90_000, 90_000, "USD", "year")),
+        ("Monthly salary: $8,000 to $10,000", (8_000, 10_000, "USD", "month")),
+    ],
+)
+def test_parse_pay_reads_an_interval_near_the_amount(text, expected):
+    assert ranges(text) == [expected]
+
+
+def test_parse_pay_reads_a_range_from_the_table_cell_after_its_label():
+    html = "<table><tr><td>Salary</td><td>$100,000 - $150,000</td></tr></table>"
+    assert ranges(html_to_text(html)) == [(100_000, 150_000, "USD", "year")]
 
 
 @pytest.mark.parametrize(
