@@ -472,6 +472,7 @@ def test_run_note_for_a_survey_packet_says_what_an_experiences_skills_are(kind):
     }
     note = apply.run_note(kind, style_only=True, **given)
     assert "An experience in resume/setup-answers.json may also have `skills`" in note
+    assert "`company`, `start` and `end`" in note and "`present`" in note
     assert "`skills`" not in apply.run_note(kind, **given)  # a resume folder has no such file
 
 

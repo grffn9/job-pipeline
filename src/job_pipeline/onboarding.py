@@ -62,8 +62,12 @@ CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experienc
 # With no resume upload, the answers that give a resume its header and education lines too.
 HEADER_KEYS = ("personal", "education")
 DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
-# Experiences: each a title, a description, and links and files that show it.
+# Experiences: each a title, a description, and links and files that show it, with the company
+# and dates when given ("start" and "end", each EXPERIENCE_DATE; a current one's end is PRESENT).
 EXPERIENCE_LIMIT = 25  # experiences in one answer
+EXPERIENCE_DATE = re.compile(r"((?:19|20)\d\d)(?:-(0[1-9]|1[0-2]))?")  # 2024-06, or just 2024
+PRESENT = "present"
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 LINKS_PER_EXPERIENCE = 10
 FILES_PER_EXPERIENCE = 10
 ATTACHMENT_LIMIT = 50  # files attached across an account's experiences, kept on disk at once
@@ -456,9 +460,11 @@ STEPS: list[dict] = [
         "question": "Tell us about your experiences",
         "help": "Work history, apprenticeships, exhibitions, freelance projects, trade licenses, "
         "or volunteering: anything you'd put on a resume or portfolio. Give each a title, "
-        "describe what you did and what came of it, and link or attach anything that shows it, "
-        "such as a portfolio, license, repo, or paper. Start with one and add as many as you like.",
+        "say where and when it was, describe what you did and what came of it, and link or "
+        "attach anything that shows it, such as a portfolio, license, repo, or paper. Start with "
+        "one and add as many as you like.",
         "title_placeholder": "e.g. Journeyman Electrician, Mural Artist, or Software Engineer",
+        "company_placeholder": "e.g. Acme Robotics, City Arts Council, or Self-employed",
         "description_placeholder": "What you did, tools/licenses/mediums used, and what came of it",
         "accept": list(ATTACHMENTS),
         "max_bytes": UPLOAD_LIMIT,
@@ -810,6 +816,42 @@ def _attached(item, where: str) -> dict:
     return {"name": shown, "file": stored, "size": item.get("size")}
 
 
+def _place_and_dates(item: dict, where: str) -> dict[str, str]:
+    """An experience's "company", "start" and "end", only those given."""
+    out = {"company": _line(item.get("company") or "", f"{where}'s company", FIELD_LIMIT)}
+    for key in ("start", "end"):
+        text = _line(item.get(key) or "", f"{where}'s {key} date")
+        current = key == "end" and text == PRESENT
+        if text and not current and not EXPERIENCE_DATE.fullmatch(text):
+            raise SurveyError(
+                f"{where}'s {key} date needs a year like 2024, and a month only with its year"
+            )
+        out[key] = text
+    start, end = out["start"], out["end"]
+    if start and end and end != PRESENT:
+        known = min(len(start), len(end))  # a bare year is compared by its year alone
+        if end[:known] < start[:known]:
+            raise SurveyError(f"{where} ends before it starts")
+    return {k: v for k, v in out.items() if v}
+
+
+def experience_dates(item: Mapping[str, object]) -> str:
+    """When an experience was, as "Jun 2024 to Present"; "" with no dates. A date in another
+    form (typed into applicant.yaml by hand) is shown as written."""
+
+    def shown(value: object) -> str:
+        text = str(value).strip() if isinstance(value, str | int) else ""
+        if text.lower() == PRESENT:
+            return "Present"
+        found = EXPERIENCE_DATE.fullmatch(text)
+        return f"{MONTHS[int(found[2]) - 1]} {found[1]}" if found and found[2] else text
+
+    start, end = shown(item.get("start")), shown(item.get("end"))
+    if start and end:
+        return start if start == end else f"{start} to {end}"
+    return f"From {start}" if start else f"Until {end}" if end else ""
+
+
 def _experiences(spec: dict, value) -> list[dict]:
     if not isinstance(value, list):
         raise SurveyError(f"{spec['label']}: send a list of experiences")
@@ -822,9 +864,8 @@ def _experiences(spec: dict, value) -> list[dict]:
         where = f"Experience {n}"
         if not isinstance(item, dict):
             raise SurveyError(f"{where}: give it a title and a description")
-        if unknown := [
-            k for k in item if k not in ("title", "description", "links", "files", "skills")
-        ]:
+        known = ("title", "company", "start", "end", "description", "links", "files", "skills")
+        if unknown := [k for k in item if k not in known]:
             raise SurveyError(f"{where}: unknown field {', '.join(map(str, unknown))}")
         title = _line(item.get("title") or "", f"{where}'s title", FIELD_LIMIT)
         if not title:
@@ -853,7 +894,7 @@ def _experiences(spec: dict, value) -> list[dict]:
             raise SurveyError(f"{where}: at most {FILES_PER_EXPERIENCE} files")
         attached = {f["file"]: f for f in (_attached(f, where) for f in files)}
         entry = {"title": title, "description": about, "links": list(kept.values()),
-                 "files": list(attached.values())}  # fmt: skip
+                 "files": list(attached.values())} | _place_and_dates(item, where)  # fmt: skip
         raw_skills = item.get("skills")
         if raw_skills is not None:
             if isinstance(raw_skills, str):
@@ -1604,8 +1645,9 @@ class Onboarding:
                 files.append({"name": f.get("name") or stored, "file": stored})
             entry = {"title": item.get("title", ""), "description": item.get("description", ""),
                      "links": item.get("links") or [], "files": files}  # fmt: skip
-            if item.get("skills"):
-                entry["skills"] = item["skills"]
+            for key in ("company", "start", "end", "skills"):
+                if item.get(key):
+                    entry[key] = item[key]
             out.append(entry)
         return out
 
@@ -1617,8 +1659,9 @@ class Onboarding:
         their attachment-<hex>.<ext> names, and the answers the prompts can use as
         setup-answers.json (with no resume upload, the personal and education answers too; its
         "experiences" each {"title", "description", "links", "files":
-        [{"name", "file"}]}, file named relative to dest, and "skills" when it lists any, which
-        apply.run_note explains to the agent). The names written: {"resume",
+        [{"name", "file"}]}, file named relative to dest, and "company", "start", "end" and
+        "skills" when it has them, which apply.run_note explains to the agent). The names
+        written: {"resume",
         "letter"}. OnboardingError, nothing written, with neither a resume upload nor saved
         experiences to write a resume from."""
         with self._lock:

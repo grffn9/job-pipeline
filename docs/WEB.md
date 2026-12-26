@@ -467,8 +467,9 @@ order:
    ask for (the number is saved with your answers). If no AI answers,
    you can still add companies yourself.
 7. **Experiences**: jobs, internships, projects, research and anything else you'd put on a
-   resume, one card each: a title, what you did, and optional links (web links only) and files
-   that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
+   resume, one card each: a title, what you did, and optionally the company or organization, start
+   and end dates (month and year, or just the year; tick **Present** for one you still do), links
+   (web links only) and files that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
    per experience). It starts with one card; **Add another experience** adds more (up to 25).
    A file is uploaded when you pick it and kept beside your other uploads; one you remove is
    deleted when you save. Your tailored resumes and cover letters are to be written from these.

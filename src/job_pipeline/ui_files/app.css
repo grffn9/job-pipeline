@@ -2518,6 +2518,29 @@ button.link:hover:not(:disabled) {
   margin-top: 0;
 }
 
+.experience-dates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 14px 20px;
+}
+
+.experience-date {
+  display: flex;
+  gap: 6px;
+}
+
+.experience-date input {
+  width: 72px;
+}
+
+.experience-present {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+}
+
 .experience-list {
   list-style: none;
   margin: 0;

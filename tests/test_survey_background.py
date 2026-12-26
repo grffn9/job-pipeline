@@ -40,6 +40,13 @@ def test_the_background_is_the_experiences_education_skills_and_extra_notes():
         assert part not in text
 
 
+def test_an_experience_says_where_and_when_it_was():
+    job = {"title": "Studio potter", "description": "Fired 200 pieces.",
+           "company": "Clay House", "start": "2024-06", "end": "present"}  # fmt: skip
+    text = survey_background.from_answers({"experiences": [job]})
+    assert "Studio potter\nClay House, Jun 2024 to Present\nFired 200 pieces." in text
+
+
 def test_every_long_experience_keeps_a_share_of_the_limit():
     experiences = [{"title": f"Role {n}", "description": f"{n} " * 2000} for n in range(25)]
     experiences.append({"title": "Short one", "description": "Kept whole."})

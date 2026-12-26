@@ -1206,6 +1206,70 @@ def test_an_experience_is_saved_with_its_title_description_and_links():
          "links": ["https://github.com/ada/grasp"], "files": []}]}  # fmt: skip
 
 
+FILLED = ["set:exp-0-title=ML intern", "set:exp-0-description=Built it."]
+DATED = {"title": "ML intern", "description": "Built it.", "links": [], "files": [],
+         "company": "Acme Robotics", "start": "2024-06", "end": "2025-01"}  # fmt: skip
+
+
+def test_an_experience_is_saved_with_its_company_and_dates():
+    shown = experiences([
+        *FILLED, "set:exp-0-company= Acme Robotics ",
+        "set:exp-0-start-month=06", "set:exp-0-start-year=2024",
+        "set:exp-0-end-month=01", "set:exp-0-end-year=2025", "submit",
+    ])  # fmt: skip
+    assert sent_answer(shown)["value"] == [DATED]
+
+
+def test_an_experience_still_going_on_ends_at_present():
+    shown = experiences([
+        *FILLED, "set:exp-0-start-year=2024", "set:exp-0-end-year=2025",
+        "check:exp-0-present", "submit",
+    ])  # fmt: skip
+    (sent,) = sent_answer(shown)["value"]
+    assert (sent["start"], sent["end"]) == ("2024", "present")
+    ticks = ["set:exp-0-end-year=2025", "check:exp-0-present"]
+    assert experiences(ticks)["inputs"]["exp-0-end-year"] == ""  # no end date beside Present
+    unticked = experiences([*ticks, "check:exp-0-present"])
+    assert unticked["inputs"]["exp-0-end-year"] == "2025"  # what was typed comes back
+
+
+def test_a_saved_company_and_dates_are_shown_again_and_kept():
+    current = DATED | {"start": "2024", "end": "present"}
+    assert sent_answer(experiences(["submit"], [DATED, current]))["value"] == [DATED, current]
+    shown = experiences(["check:exp-0-present", "submit"], [current])  # no longer there
+    assert "end" not in sent_answer(shown)["value"][0]
+    shown = experiences([], [DATED])
+    assert shown["inputs"]["exp-0-company"] == "Acme Robotics"
+    assert shown["inputs"]["exp-0-start-year"] == "2024"
+
+
+def test_a_month_without_its_year_is_sent_for_the_server_to_refuse():
+    shown = experiences([*FILLED, "set:exp-0-start-month=06", "submit"])
+    assert sent_answer(shown)["value"][0]["start"] == "-06"  # never dropped unsaid
+
+
+def test_a_card_with_only_a_company_is_not_left_out_as_empty():
+    shown = experiences(["set:exp-0-company=Acme", "submit"])
+    assert not [p for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]
+
+
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        ({}, "Acme Robotics · Jun 2024 to Jan 2025"),
+        ({"end": "present"}, "Acme Robotics · Jun 2024 to Present"),
+        ({"company": None, "end": None}, "From Jun 2024"),
+        ({"company": None, "start": None}, "Until Jan 2025"),
+        ({"end": "2024-06"}, "Acme Robotics · Jun 2024"),
+        ({"start": None, "end": None}, "Acme Robotics"),
+    ],
+)
+def test_the_summary_shows_an_experiences_company_and_dates(given, said):
+    job = {k: v for k, v in (DATED | given).items() if v is not None}
+    shown = summary_of(ALL_ANSWERED | {"experiences": [job]})["summaryParts"]["Experiences"]
+    assert said in shown
+
+
 def test_an_experience_needs_a_title_and_a_description_before_next():
     shown = experiences(["set:exp-0-title=ML intern", "submit"])
     assert not [p for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]

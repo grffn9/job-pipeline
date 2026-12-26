@@ -480,7 +480,11 @@ def run_note(
         points.append(
             "An experience in resume/setup-answers.json may also have `skills`: the skills, "
             "tools or mediums the applicant says they used in it. They are facts about that "
-            "experience, like its description."
+            "experience, like its description. It may also have `company`, `start` and `end`: the "
+            "company or organization it was at and its dates, each YYYY-MM or just YYYY, with an "
+            "`end` of `present` for one still going on. Use them for its organization and dates, "
+            "in the document's own date style, ahead of what an uploaded resume says. One it "
+            "doesn't have is unknown: never assume a missing `end` means present."
         )
     if kind == "questions":
         points += [
