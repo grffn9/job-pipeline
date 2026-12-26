@@ -238,7 +238,8 @@ already has jobs (removed ones count), packets or interview prep; the originals 
 
 **Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
 the profile is set up), gives the signed-in account a zip of its own data:
-`jobs.xlsx` (its jobs, as `export` writes them), `removed-jobs.xlsx` (the jobs it removed, when
+`jobs.xlsx` (its jobs, as `export` writes them, with any text too long for a cell in its Full text
+sheet), `removed-jobs.xlsx` (the jobs it removed, when
 there are any), `survey/` (its answers, uploads and company
 notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS` (or their sign-in

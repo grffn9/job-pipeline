@@ -254,6 +254,59 @@ def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
     assert ws.cell(3, link).hyperlink is None
 
 
+def full_text(sheet) -> dict:
+    """The Full text sheet's texts put back together, by (ID, position, company, column)."""
+    head, *rows = sheet.iter_rows(values_only=True)
+    assert head == ("ID", "Position", "Company", "Column", "Part", "Text")
+    parts: dict = {}
+    for *key, part, text in rows:
+        parts.setdefault(tuple(key), []).append((part, text))
+    for got in parts.values():
+        assert [p for p, _ in got] == [f"{n} of {len(got)}" for n in range(1, len(got) + 1)]
+    return {key: "".join(text for _, text in got) for key, got in parts.items()}
+
+
+def test_xlsx_export_keeps_text_too_long_for_a_cell_in_a_sheet_of_its_own(tmp_path):
+    from openpyxl import load_workbook
+
+    from job_pipeline.xlsx_io import CELL_LIMIT, export
+
+    fits = "x" * CELL_LIMIT
+    notes = "=" * 40_000 + "\nthe very end"  # its second part starts like a formula
+    emoji = "🎉" * 20_000  # under the limit in characters, over it as Excel counts them
+    rows = [
+        {"id": 1, "title": "ML Engineer", "company": "Acme", "notes": notes, "reason": emoji},
+        {"id": 2, "title": "Data Engineer", "company": "Beta", "notes": fits},
+    ]
+    export(rows, tmp_path / "out.xlsx")
+    wb = load_workbook(tmp_path / "out.xlsx")
+    assert wb.sheetnames == ["Job Log", "Full text"]
+    heads = [c.value for c in wb.active[1]]
+    note, reason = heads.index("Notes") + 1, heads.index("Reason") + 1
+    for col in (note, reason):  # the cut cell says so, and where the rest is
+        value = wb.active.cell(2, col).value
+        assert value.endswith("(cut here: all of it is in the Full text sheet)")
+        assert len(value.encode("utf-16-le")) // 2 <= CELL_LIMIT
+    assert wb.active.cell(3, note).value == fits
+    assert full_text(wb["Full text"]) == {
+        (1, "ML Engineer", "Acme", "Notes"): notes,
+        (1, "ML Engineer", "Acme", "Reason"): emoji,
+    }
+    cells = [row[5] for row in wb["Full text"].iter_rows(min_row=2)]
+    assert all(c.data_type == "s" for c in cells)
+    assert all(len(c.value.encode("utf-16-le")) // 2 <= CELL_LIMIT for c in cells)
+
+
+def test_xlsx_export_has_one_sheet_when_every_text_fits(tmp_path):
+    from openpyxl import load_workbook
+
+    from job_pipeline.xlsx_io import CELL_LIMIT, export
+
+    rows = [{"id": 1, "title": "ML Engineer", "company": "Acme", "notes": "x" * CELL_LIMIT}]
+    export(rows, tmp_path / "out.xlsx")
+    assert load_workbook(tmp_path / "out.xlsx").sheetnames == ["Job Log"]
+
+
 def test_export_to_a_bad_path_is_a_clear_error(tmp_path):
     from job_pipeline.xlsx_io import export
 

@@ -584,7 +584,26 @@ def _write_csv(rows: list[dict], path: Path, prefs: Prefs) -> None:
             w.writerow([_csv_safe(_cell(rec, field, summary)) for _, field in EXPORT_COLUMNS])
 
 
+CELL_LIMIT = 32_767  # the most text an Excel cell holds, in UTF-16 units (an emoji is two)
+FULL_TEXT = "Full text"  # the sheet that holds what no cell can
+_CUT = f"… (cut here: all of it is in the {FULL_TEXT} sheet)"
+
+
+def _pieces(text: str, size: int = CELL_LIMIT) -> list[str]:
+    """text split into parts of at most size UTF-16 units; joined, they are text again."""
+    out, start, units = [], 0, 0
+    for i, char in enumerate(text):
+        n = 2 if char > "\uffff" else 1
+        if units + n > size:
+            out.append(text[start:i])
+            start, units = i, 0
+        units += n
+    return [*out, text[start:]]
+
+
 def _write_xlsx(rows: list[dict], path: Path, prefs: Prefs) -> None:
+    """The Job Log sheet, and when a text is too long for a cell, a Full text sheet with all of
+    it, in parts, each beside its job's ID, position and company."""
     heads = [h for h, _ in EXPORT_COLUMNS]
     wb = Workbook()
     ws = wb.active
@@ -593,9 +612,10 @@ def _write_xlsx(rows: list[dict], path: Path, prefs: Prefs) -> None:
     for c in ws[1]:
         c.font = Font(bold=True)
     ws.freeze_panes = "A2"
+    long: list[tuple[int, str, list[str]]] = []  # (row, column header, the text in parts)
     for r, rec in enumerate(rows, start=2):
         summary = rank.summary(rec, prefs)
-        for c, (_, field) in enumerate(EXPORT_COLUMNS, start=1):
+        for c, (head, field) in enumerate(EXPORT_COLUMNS, start=1):
             value = _cell(rec, field, summary)
             cell = ws.cell(r, c)
             if field in DATE_FIELDS and isinstance(value, str):
@@ -607,9 +627,25 @@ def _write_xlsx(rows: list[dict], path: Path, prefs: Prefs) -> None:
                     pass
             if isinstance(value, str):
                 value = ILLEGAL_CHARACTERS_RE.sub("", value)  # Excel rejects control chars
+                if len(value) > CELL_LIMIT // 2 and len(parts := _pieces(value)) > 1:
+                    long.append((r, head, parts))
+                    value = _pieces(value, CELL_LIMIT - len(_CUT))[0] + _CUT
             cell.value = value
             if isinstance(value, str) and value.startswith("="):
                 cell.data_type = "s"  # scraped text, never a formula
             if field == "url" and _URL.match(str(value)):
                 cell.hyperlink = value  # web links only: no file:// or UNC paths
+    if long:
+        full = wb.create_sheet(FULL_TEXT)
+        full.append([*heads[:3], "Column", "Part", "Text"])  # ID, Position, Company
+        for c in full[1]:
+            c.font = Font(bold=True)
+        full.freeze_panes = "A2"
+        for r, head, parts in long:
+            job = [ws.cell(r, c).value for c in range(1, 4)]
+            for n, part in enumerate(parts, start=1):
+                full.append([*job, head, f"{n} of {len(parts)}", part])
+                for cell in full[full.max_row]:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"  # never a formula, as above
     wb.save(path)
