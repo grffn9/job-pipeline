@@ -369,6 +369,18 @@ def started(rec: dict) -> bool:
     )
 
 
+def untouched(rec: dict) -> bool:
+    """Whether the job holds nothing of the person's, so removing its company deletes it: it is
+    new and not started, with no contact (network) or submitted date, and no field they
+    corrected (edited, which only their own edits fill). These aren't part of started, which
+    scans, link checks and mission ratings use too. rec is a row as started takes it."""
+    return (
+        rec.get("status") == "new"
+        and not started(rec)
+        and not any(rec.get(k) for k in ("network", "submitted", "edited"))
+    )
+
+
 def _variant(v: dict) -> dict:
     """A folded-in posting: title, url, location, plus its own extra locations, countries and
     workplace when known (so each posting's places are judged on its own fields)."""
@@ -998,22 +1010,16 @@ class JobDB:
         return False
 
     def remove_company(self, company: str) -> tuple[int, int]:
-        """Delete a company's jobs that are still untouched, with their saved interview prep.
-        Jobs you have started on (built, applied, given a stage, an interview or notes...) stay,
-        as the record of your applications. So do jobs with a contact (network) or a submitted
-        date, which only you enter, and the ones you removed (uncounted), so adding the company
-        again doesn't bring them back. The company matches ignoring case and spacing. Returns
-        (deleted, kept)."""
+        """Delete a company's jobs that are still untouched (see untouched), with their saved
+        interview prep. Jobs you have started on (built, applied, given a stage, an interview or
+        notes...) stay, as the record of your applications. So do jobs with a contact, a
+        submitted date or a field you corrected, and the ones you removed (uncounted), so adding
+        the company again doesn't bring them back. The company matches ignoring case and
+        spacing. Returns (deleted, kept)."""
         key = norm(company)
         with self.write():
             rows = self._rows("SELECT * FROM jobs WHERE company_key = ? AND removed = ''", (key,))
-            # network and submitted are checked here, not in started, which scans, link checks
-            # and mission ratings use too.
-            gone = [
-                r["id"]
-                for r in rows
-                if r["status"] == "new" and not (started(r) or r["network"] or r["submitted"])
-            ]
+            gone = [r["id"] for r in rows if untouched(r)]
             self.conn.executemany("DELETE FROM jobs WHERE id = ?", [(i,) for i in gone])
         try:  # only once the jobs are really gone
             prep_file.forget(self._prep, gone)
