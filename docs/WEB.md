@@ -243,7 +243,8 @@ the profile is set up), gives the signed-in account a zip of its own data:
 sheet), `removed-jobs.xlsx` (the jobs it removed, when
 there are any), `survey/` (its answers, uploads and company
 notes) and
-`packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS` (or their sign-in
+`packets/` (every packet's files; links to other folders and hidden files are left out, and a
+file's date or name that a zip can't hold is changed to one it can). When someone is taken out of `ALLOWED_EMAILS` (or their sign-in
 is turned off on the Account page), delete their folder with `job-pipeline remove-account EMAIL`:
 it asks you to type the email again, refuses an email still in `ALLOWED_EMAILS` or one that can
 still sign in to the page (and removes a turned-off sign-in with the folder), and never removes `OWNER_EMAIL`'s account (locally,
