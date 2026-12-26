@@ -391,7 +391,9 @@ The page opens on its sign-in screen. Who signs people in is `AUTH_PROVIDER` in 
 - `app` (the default on your own computer, `APP_ENV=development`): accounts of the page's own,
   with an email and a password. The screen has **Sign in**, **Create an account** and **Use a
   reset code**; a browser stays signed in for 30 days, or until **Sign out** in the profile
-  picture's menu, and signing in again opens the same account and its jobs. The owner
+  picture's menu, and signing in again opens the same account and its jobs. If **Sign out**
+  doesn't work (the server restarted since the page was opened, say), the page stays open and
+  says so: reload it and sign out again. The owner
   (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) creates their own account first: locally with no
   code, hosted with the one-time link the server prints at start. Anyone else needs an invite
   code from the owner to create an account. `SIGN_UP=open` is no longer supported.
