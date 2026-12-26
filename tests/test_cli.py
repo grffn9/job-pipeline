@@ -482,6 +482,34 @@ def test_import_xlsx_command(tmp_path, capsys):
     assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 2  # gone now
 
 
+def test_import_xlsx_says_what_it_left_out_and_how_to_restore_it(tmp_path, capsys):
+    wb = Workbook()
+    wb.active.append(HEADER)
+    wb.active.append(["ML Enginer", "Acme", "https://acme.example/1"])
+    wb.active.append(["Data Scientist", "Acme", "https://acme.example/2"])
+    xlsx, db = tmp_path / "log.xlsx", ["--db", str(tmp_path / "jobs.db")]
+    wb.save(xlsx)
+    assert cli.main(["import-xlsx", str(xlsx), *db]) == 0
+    assert "left out" not in capsys.readouterr().out
+    with JobDB(tmp_path / "jobs.db") as jobs:
+        jobs.update(1, title="ML Engineer")
+        jobs.remove(2, "2026-11-20")
+
+    assert cli.main(["import-xlsx", str(xlsx), *db]) == 0
+    out = capsys.readouterr().out
+    assert "2 rows read, 0 added, 0 existing jobs updated" in out
+    assert "1 left out because you removed those jobs (`job-pipeline restore 2` puts" in out
+    assert "'ML Enginer' at Acme was taken to be #1 'ML Engineer' at Acme" in out
+    assert cli.main(["restore", "2", *db]) == 0
+    with JobDB(tmp_path / "jobs.db") as jobs:
+        assert {r["title"] for r in jobs.list()} == {"ML Engineer", "Data Scientist"}
+
+    assert "`job-pipeline update 1 --unmark title` and import again" in out
+    assert cli.main(["update", "1", "--unmark", "title", *db]) == 0
+    assert cli.main(["import-xlsx", str(xlsx), *db]) == 0
+    assert "1 added" in capsys.readouterr().out
+
+
 def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
     survey = project / "profile" / "onboarding"
     store = onboarding.Onboarding(survey)

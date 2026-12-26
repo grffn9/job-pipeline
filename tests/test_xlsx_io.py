@@ -1118,3 +1118,113 @@ def test_export_shows_the_stability_signal_as_a_word_and_blank_for_no_signal(tmp
     with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
         got = {r["Company"]: r["Job security"] for r in csv.DictReader(f)}
     assert got == {"Acme": "Stable", "Beta": "Temporary", "Cora": ""}
+
+
+# --- importing again after a job was removed or corrected ---
+
+BOARD = "https://jobs.example.com/"  # a page several jobs share
+
+
+def _again(tmp_path, rows, change, second=None):
+    """Import rows, change the database, import again (second, when the workbook changed too):
+    the second result and every job, the removed ones last."""
+    with JobDB(tmp_path / "jobs.db") as db:
+        first = import_xlsx(make_workbook(tmp_path / "log.xlsx", rows), db)
+        assert first.added == len(rows)
+        change(db)
+        result = import_xlsx(make_workbook(tmp_path / "log.xlsx", second or rows), db)
+        return result, [*db.list(), *db.list(removed=True)]
+
+
+def test_a_removed_job_is_not_imported_again(tmp_path):
+    result, jobs = _again(tmp_path, ROWS, lambda db: db.remove(1, "2026-11-20"))
+    assert (result.added, result.merged, result.removed) == (0, 0, [1])
+    assert len(jobs) == 3
+    assert (jobs[-1]["title"], jobs[-1]["removed"]) == (ROWS[0][0], "2026-11-20")
+
+
+def test_a_removed_job_keeps_what_the_workbook_adds_and_allows_delete(tmp_path):
+    path = make_workbook(tmp_path / "log.xlsx", [["SWE", "Acme", "https://acme.example/1"]])
+    with JobDB(tmp_path / "jobs.db") as db:
+        import_xlsx(path, db)
+        db.remove(1, "2026-11-20")
+        make_workbook(path, [["SWE", "Acme", "https://acme.example/1", None, None, None,
+                              datetime(2026, 11, 2)]])  # fmt: skip
+        result = import_xlsx(path, db, delete=True)
+        assert (result.added, result.merged, result.removed, result.deleted) == (0, 0, [1], True)
+        (job,) = db.list(removed=True)
+    assert (job["submitted"], job["status"]) == ("2026-11-02", "applied")
+
+
+def test_a_repeated_row_is_not_taken_for_the_removed_one(tmp_path):
+    rows = [
+        ["SWE", "Acme", BOARD, None, None, None, None, None, None, None],
+        ["SWE", "Acme", BOARD, None, None, None, datetime(2026, 1, 5), None, None, "2026 cycle"],
+    ]
+    result, jobs = _again(tmp_path, rows, lambda db: db.remove(1, "2026-11-20"))
+    assert (result.added, result.merged, result.removed) == (0, 0, [1])
+    assert [(j["id"], j["notes"]) for j in jobs] == [(2, "2026 cycle"), (1, None)]
+
+
+@pytest.mark.parametrize(
+    "fix",
+    [
+        {"title": "Machine Learning Engineer"},
+        {"company": "Acme Robotics"},
+        {"url": "https://acme.example/new"},
+        {"title": "Data Scientist", "url": "https://acme.example/new"},
+    ],
+)
+@pytest.mark.parametrize("link", ["https://acme.example/3", None])
+def test_a_corrected_job_is_not_imported_again(tmp_path, fix, link):
+    rows = [["ML Engineer", "Acme", link, "LinkedIn"]]
+    result, (job,) = _again(tmp_path, rows, lambda db: db.update(1, **fix))
+    assert (result.added, result.merged, result.removed) == (0, 0, [])
+    assert {k: job[k] for k in fix} == fix
+    # A link's correction is on record; an old title or company isn't, so that match is named.
+    assert len(result.corrected) == (set(fix) != {"url"})
+
+
+def test_a_corrected_then_removed_job_is_left_out(tmp_path):
+    def change(db):
+        db.update(1, title="Systems Engineer")
+        db.remove(1, "2026-11-20")
+
+    result, jobs = _again(tmp_path, ROWS, change)
+    assert (result.added, result.removed, len(jobs)) == (0, [1], 3)
+
+
+def test_jobs_sharing_a_link_both_import_unless_one_was_retitled(tmp_path):
+    first, other = ["ML Enginer", "Acme", BOARD], ["Accountant", "Acme", BOARD]
+    result, jobs = _again(tmp_path, [first], lambda db: None, [other, first])
+    assert result.added == 1
+    assert {j["title"] for j in jobs} == {"ML Enginer", "Accountant"}
+
+
+@pytest.mark.parametrize("change", ["title", "remove"])
+def test_a_new_job_sharing_a_changed_jobs_link_is_still_added(tmp_path, change):
+    first, other = ["ML Enginer", "Acme", BOARD], ["Accountant", "Acme", BOARD]
+
+    def edit(db):
+        if change == "title":
+            db.update(1, title="ML Engineer")
+        else:
+            db.remove(1, "2026-11-20")
+
+    # The new row comes first: it must not take the retitled job from the row that is its own.
+    result, jobs = _again(tmp_path, [first], edit, [other, first])
+    assert result.added == 1
+    title = "ML Engineer" if change == "title" else "ML Enginer"
+    assert {j["title"] for j in jobs} == {title, "Accountant"}
+
+
+def test_delete_keeps_the_workbook_when_a_row_was_matched_to_a_retitled_job(tmp_path):
+    # Its row may be another job under the same link, and its title is in no job.
+    path = make_workbook(tmp_path / "log.xlsx", [["Accountant", "Acme", BOARD]])
+    with JobDB(tmp_path / "jobs.db") as db:
+        import_xlsx(path, db)
+        db.update(1, title="ML Engineer")
+        with pytest.raises(DBError, match="'Accountant' at Acme was taken to be #1 'ML Engineer'"):
+            import_xlsx(path, db, delete=True)
+        assert len(db.list()) == 1
+    assert path.exists()
