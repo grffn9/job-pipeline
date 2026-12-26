@@ -250,3 +250,10 @@ def test_endpoints_name_each_handler():
     for (method, path), handler in interview_api.ENDPOINTS.items():
         assert method in ("GET", "POST")
         assert path in (handler.__doc__ or ""), (path, handler.__name__)
+
+
+@pytest.mark.parametrize("bad", ["²", pytest.param("9" * 5000, id="5000 digits"), 10**30])
+def test_a_job_id_that_is_no_whole_number_is_a_400(tmp_path, bad):
+    folder, _ = _folder(tmp_path, "alice")
+    status, body = interview_api.set_stage(folder, {"job_id": bad, "stage": "offer"})
+    assert (status, body["error"]) == (400, "job_id must be a whole number")

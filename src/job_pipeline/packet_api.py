@@ -201,10 +201,10 @@ def _id(payload: Mapping, name: str = "job_id") -> int:
     value = payload.get(name)
     if isinstance(value, bool):
         raise _BadRequest(f"{name} must be a whole number")
-    if isinstance(value, int):
+    if isinstance(value, str) and len(digits := value.strip()) <= 18 and digits.isdecimal():
+        value = int(digits)  # isdecimal, as int refuses the "²" that isdigit takes
+    if isinstance(value, int) and abs(value) < 2**63:  # the most SQLite can hold
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
     if value is None:
         raise _BadRequest(f"{name} is missing")
     raise _BadRequest(f"{name} must be a whole number")
@@ -535,10 +535,13 @@ def _page_headers(path: Path, piece: str) -> dict[str, str]:
         for root in section.values():
             if root is not None and _numbers_pages(root):
                 raise refuse("has page numbers or other text that Word fills in for each page")
-        texts = {
-            kind: "" if root is None else _header_text(apply.part_text(root))
-            for kind, root in section.items()
-        }
+        try:
+            texts = {
+                kind: "" if root is None else _header_text(apply.part_text(root))
+                for kind, root in section.items()
+            }
+        except ValueError:
+            raise refuse("can't be read") from None
         usual = texts["default"]
         found.append({k: text for k, text in texts.items() if k == "default" or text != usual})
     if any(texts != found[0] for texts in found):
@@ -861,16 +864,27 @@ def _sanitize_preview(data: dict) -> dict:
     return {**data, "documents": docs}
 
 
+def _savable(value: object) -> object:
+    """An AI reply with the characters no packet file can hold taken out of all its text."""
+    if isinstance(value, str):
+        return resume_text.UNSAVABLE.sub("", value)
+    if isinstance(value, list):
+        return [_savable(item) for item in value]
+    if isinstance(value, Mapping):
+        return {_savable(key): _savable(item) for key, item in value.items()}
+    return value
+
+
 def _call_ai(ai: AiCaller, prompt: str, *, task: str) -> object:
     try:
-        raw = ai(prompt, web=False, task=task)
+        raw = ai(resume_text.UNSAVABLE.sub("", prompt), web=False, task=task)
     except AISetupRequired:
         raise
     except Exception as e:
         raise PacketError(f"AI request failed: {e}") from e
     try:
-        return extract_json(raw)
-    except LLMError as e:
+        return _savable(extract_json(raw))
+    except (LLMError, RecursionError) as e:  # not JSON, or nested too deep to read
         raise PacketError(f"AI returned invalid JSON: {e}") from e
 
 
@@ -1584,7 +1598,13 @@ def revise_packet(
                 )
             current_text = "\n".join(lines)
         else:
-            current_text = apply.docx_text(target_path)
+            try:
+                current_text = apply.docx_text(target_path)
+            except ValueError:
+                raise _Refusal(
+                    HTTPStatus.CONFLICT,
+                    f"{target_name} can't be read, so it can't be revised: build the packet again",
+                ) from None
             headers = _page_headers(target_path, "cover letter" if piece == "letter" else piece)
 
         prompt = _build_revise_prompt(
