@@ -745,11 +745,38 @@ def test_write_keys_changes_only_the_entries_of_a_mapping_keeping_its_comments(t
     assert load_prefs(path).workplace == frozenset({"remote"})
 
 
+def test_write_keys_takes_out_a_mappings_dropped_entry_keeping_its_comments(tmp_path):
+    path = write(tmp_path, NESTED)
+    write_keys(path, {"filters": {"active_clearance": True}}, parse_prefs)
+    assert path.read_text(encoding="utf-8") == NESTED.replace("  countries: [US]\n", "")
+
+
+def test_write_keys_takes_out_removed_keys_keeping_the_comments(tmp_path):
+    path = write(tmp_path, "# top\nhome: Arden, ME\n\n# why\n" + NESTED + "# end\n")
+    write_keys(path, {"rank": ["comp"]}, parse_prefs, remove={"home", "filters", "mission"})
+    assert path.read_text(encoding="utf-8") == (
+        "# top\n\n# why\n# Drop jobs with no location in these countries.\nrank:\n  - comp\n# end\n"
+    )
+
+
+def test_write_keys_checks_the_file_without_the_removed_keys(tmp_path):
+    path = write(tmp_path, "home: Arden, ME\nrank: [comp]\n")
+    before = path.read_bytes()
+
+    def needs_a_home(merged):
+        if "home" not in merged:
+            raise PrefsError("no home")
+
+    with pytest.raises(PrefsError, match="no home"):
+        write_keys(path, {}, needs_a_home, remove=["home"])
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize(
     "text",
     [
         "filters: {countries: [US], active_clearance: true}\n",  # flow style
-        "filters:\n  countries: [US]\n  active_clearance: true\n",  # an entry dropped
+        "filters: # mine\n  {countries: [US], active_clearance: true}\n",  # and on its own line
     ],
 )
 def test_write_keys_rewrites_a_mapping_it_cant_splice_into(tmp_path, text):

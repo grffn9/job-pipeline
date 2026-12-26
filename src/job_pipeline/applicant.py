@@ -20,8 +20,8 @@ LINKS = ("linkedin", "github", "website", "portfolio", "twitter", "exhibitions")
 # Work-authorization answers, by the profile's key: "authorized" to work in the job's country,
 # and whether the person will need visa "sponsorship" now or later.
 ANSWERS = ("authorized", "sponsorship")
-_REQUIRED = ("first_name", "last_name", "email")
-_TEXT = (*_REQUIRED, "preferred_name", "phone", "location", "current_company", "experience_level")
+REQUIRED = ("first_name", "last_name", "email")
+_TEXT = (*REQUIRED, "preferred_name", "phone", "location", "current_company", "experience_level")
 _LISTS = ("skills", "certifications", "licenses")
 _KEYS = (*_TEXT, *_LISTS, "work_history", "links", "work_authorization", "relocate")
 _YES_NO = {"yes": True, "no": False}
@@ -158,7 +158,7 @@ def parse(data: object, where: str) -> Applicant:
         if k not in _KEYS:
             raise ApplicantError(f"{where}: unknown key '{k}' (one of {', '.join(_KEYS)})")
     text = {k: _text(data, k, where) for k in _TEXT}
-    for k in _REQUIRED:
+    for k in REQUIRED:
         if not text[k]:
             raise ApplicantError(f"{where}: {k} is required")
     if "@" not in text["email"].strip("@"):
