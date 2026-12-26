@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from importlib import resources
 from pathlib import Path
 from typing import BinaryIO
@@ -89,6 +89,7 @@ from .db import (
 from .interview_prep import NO_AI as INTERVIEW_NO_AI
 from .interview_prep import NoAIConfigured
 from .llm import PROVIDER_KEY_VARS, AISetupRequired, AIUnreachable, LLMError
+from .local_server import LocalServer
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
@@ -2136,7 +2137,7 @@ class _Refused(Exception):
         self.status = status
 
 
-class UIServer(ThreadingHTTPServer):
+class UIServer(LocalServer):
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int], app: App):
