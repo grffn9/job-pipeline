@@ -8,7 +8,7 @@
 
 // MODEL_BACKENDS_ENTRY (set by model_backends.py) names a local checkout's build when one is
 // used; otherwise the package installed beside job-pipeline from package.json.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const {
   BackendError,
@@ -288,6 +288,34 @@ function billing(fetch, used) {
   };
 }
 
+const KILL_WAIT_MS = 10_000; // for taskkill or ps, within the 15 s cli_exec waits past the limit
+
+/** Kill a CLI and everything it started, as agent.py's _kill_tree does: on Windows the CLI is
+ * often a .cmd shim, and killing it alone leaves the program behind it running. */
+function killTree(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return; // its pid may be another's now
+  const options = { encoding: "utf8", timeout: KILL_WAIT_MS, windowsHide: true };
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], options);
+  } else {
+    const { stdout } = spawnSync("ps", ["-A", "-o", "pid=,ppid="], options);
+    const rows = (stdout ?? "").split("\n").map((line) => line.trim().split(/\s+/).map(Number));
+    const tree = [child.pid];
+    for (const parent of tree) {
+      // grows while we walk it: breadth first
+      for (const [pid, ppid] of rows) if (ppid === parent && !tree.includes(pid)) tree.push(pid);
+    }
+    for (const pid of tree.slice(1)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // gone already
+      }
+    }
+  }
+  child.kill("SIGKILL"); // a no-op if it is dead; covers a missing taskkill or ps
+}
+
 /** Run a CLI the caller built the command for (its tool flags, folder and environment), with the
  * prompt on stdin, and report its exit code and output. */
 function cliExec(req) {
@@ -312,7 +340,10 @@ function cliExec(req) {
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill();
+      killTree(child);
+      // "close" waits for these, which a program that outlived even that would hold open
+      child.stdout.destroy();
+      child.stderr.destroy();
     }, req.timeoutMs ?? 600_000);
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));

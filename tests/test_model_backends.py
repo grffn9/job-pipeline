@@ -5,12 +5,19 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
 import threading
+import time
 
 import pytest
 from cryptography.fernet import Fernet
 
-from job_pipeline import accounts, ai_adapters, model_backends, router, ui
+from job_pipeline import accounts, agent, ai_adapters, llm, model_backends, router, ui
 from job_pipeline.llm import LLMError
 from job_pipeline.router import BackendSpec, Router
 
@@ -615,8 +622,6 @@ def test_an_openrouter_agent_environment_survives_a_failing_bridge(tmp_path, fak
 def test_cli_backends_run_through_the_bridge_with_the_accounts_own_sign_in(
     monkeypatch, fake_bridge
 ):
-    from job_pipeline import llm
-
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/usr/bin/{name}")
     seen = []
 
@@ -637,8 +642,6 @@ def test_cli_backends_run_through_the_bridge_with_the_accounts_own_sign_in(
 
 
 def test_a_cli_tool_run_through_the_bridge_keeps_its_errors(monkeypatch, fake_bridge):
-    from job_pipeline import llm
-
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/usr/bin/{name}")
     result = {"code": 1, "timedOut": False, "stdout": "", "stderr": "Please log in first"}
     fake_bridge.handlers["cli_exec"] = lambda **kw: dict(result)
@@ -660,8 +663,6 @@ def test_a_cli_tool_run_through_the_bridge_keeps_its_errors(monkeypatch, fake_br
 
 
 def test_run_cli_sends_web_tasks_and_the_gemini_cli_through_the_bridge(monkeypatch, fake_bridge):
-    from job_pipeline import llm
-
     monkeypatch.setattr(llm.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini", "/usr/bin/gemini"))
     argvs = []
@@ -675,7 +676,7 @@ def test_run_cli_sends_web_tasks_and_the_gemini_cli_through_the_bridge(monkeypat
     def no_direct(*a, **k):
         raise AssertionError("started the CLI directly")
 
-    monkeypatch.setattr(llm.subprocess, "run", no_direct)
+    monkeypatch.setattr(llm, "run_cli_process", no_direct)
     monkeypatch.setattr(
         model_backends, "run", lambda *a, **k: pytest.fail("a web task isn't a tool-free run")
     )
@@ -748,8 +749,6 @@ def test_the_bridge_call_sends_secrets_on_stdin_and_maps_its_replies(monkeypatch
 
 
 def test_the_real_bridge_runs_a_cli_with_the_prompt_on_stdin(model_backends_on):
-    import shutil
-
     node = shutil.which("node")
     code, out, err = model_backends.cli_exec(
         [node, "-e", "process.stdin.pipe(process.stdout); console.error(process.env.WHO)"],
@@ -762,6 +761,84 @@ def test_the_real_bridge_runs_a_cli_with_the_prompt_on_stdin(model_backends_on):
     assert code == 3
     with pytest.raises(TimeoutError):
         model_backends.cli_exec([node, "-e", "setTimeout(()=>{}, 20000)"], "", env={}, timeout=1)
+
+
+# ---------------------------------------------------------------- a CLI that runs past its limit
+
+# What the bridge imports in place of model-backends, which cli_exec needs nothing of.
+BRIDGE_NAMES = """BackendError ConnectError PROVIDER_CATALOG checkCallbackState checkKey
+claudeCliLogin copilotCliLogin defaultAdapters exchangeOpenRouterCode forUser openRouterClaudeEnv
+pollDeviceSignIn refreshGitHubToken runWithFallback startDeviceSignIn startOpenRouterSignIn
+validateKey""".split()
+
+# As npm's shim does: starts the program, which holds the same pipes, and waits for it.
+STUCK_SHIM = """
+import pathlib, subprocess, sys
+program = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path(__file__).with_name("program.pid").write_text(str(program.pid))
+program.wait()
+"""
+
+# Stands in for Windows' own: /T ends the program too, but only while the shim still runs.
+TASKKILL = """
+import os, pathlib, signal, sys
+here = pathlib.Path(__file__).parent
+here.joinpath("taskkill.log").write_text(" ".join(sys.argv[1:]))
+shim = int(sys.argv[sys.argv.index("/PID") + 1])
+os.kill(shim, 0)
+if "/T" in sys.argv:
+    os.kill(int(here.joinpath("program.pid").read_text()), signal.SIGKILL)
+"""
+
+
+def _running(pid: int) -> bool:
+    """Whether the process still runs (one that ended but was never reaped doesn't)."""
+    done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return done.stdout.strip()[:1] not in ("", "Z")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes Windows with POSIX scripts")
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+@pytest.mark.parametrize(
+    "bridge", [False, pytest.param(True, marks=pytest.mark.node)], ids=["direct", "bridge"]
+)
+def test_a_timed_out_cli_leaves_nothing_running(monkeypatch, tmp_path, bridge, windows):
+    """The shim's program is stopped too, soon after the limit. Windows is faked: its platform
+    name, and a taskkill of ours on PATH."""
+    for name, code in (("claude", STUCK_SHIM), ("taskkill", TASKKILL)):
+        path = tmp_path / name
+        path.write_text(f"#!{sys.executable}\n{code}", encoding="utf-8")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(agent, "WINDOWS", windows)
+    if bridge:
+        if not shutil.which("node"):
+            pytest.skip("Node isn't installed here")
+        fake = "".join(f"export const {name} = class {{}};\n" for name in BRIDGE_NAMES)
+        if windows:
+            fake += 'Object.defineProperty(process, "platform", { value: "win32" });\n'
+        entry = tmp_path / "model-backends.mjs"
+        entry.write_text(fake, encoding="utf-8")
+        monkeypatch.setattr(model_backends, "entry", entry.as_uri)
+        monkeypatch.delenv(model_backends.SWITCH_VAR, raising=False)
+        assert model_backends.available()
+
+    started = time.monotonic()
+    with pytest.raises(LLMError, match="timed out after 3s"):
+        llm.Backend("claude", timeout=3).run("p")
+    took = time.monotonic() - started
+    program = int((tmp_path / "program.pid").read_text())
+    deadline = time.monotonic() + 5
+    while (left := _running(program)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if left:
+        os.kill(program, signal.SIGKILL)
+    assert not left
+    assert took < 15  # the bridge call itself gives up at 18
+    killed = tmp_path / "taskkill.log"
+    assert killed.exists() == windows
+    if windows:
+        assert re.fullmatch(r"/T /F /PID \d+", killed.read_text())
 
 
 def _serve(handler):
