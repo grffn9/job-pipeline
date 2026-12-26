@@ -380,11 +380,24 @@ print(json.dumps(found))
 """
 
 
+@pytest.fixture
+def not_temp():
+    """A folder outside /tmp, all of which copilot's sandbox hides on Linux."""
+    base = Path(tempfile.mkdtemp(prefix=".jp-", dir=Path.home())).resolve()
+    yield base
+    shutil.rmtree(base, ignore_errors=True)
+
+
 @posix_only
-def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_copilot_runs(real, tmp_path):
+def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_copilot_runs(
+    not_temp, real, tmp_path, monkeypatch
+):
     """A new file renamed over it, as Claude Code does with ~/.claude.json and the server with its
     own files; one first written during the run too. What is beside them stays readable."""
-    home, secret, packet = real["home"], real["secret"], real["packet"]
+    home, secret, packet = not_temp / "home", not_temp / "server" / "jobs.db", real["packet"]
+    home.mkdir()
+    secret.parent.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     hidden = [home / ".claude.json", home / ".netrc", secret, secret.with_name("jobs.db-journal")]
     for path in hidden[:-1]:
         path.write_text("CANARY", encoding="utf-8")
