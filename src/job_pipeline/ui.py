@@ -3099,6 +3099,7 @@ class Handler(BaseHTTPRequestHandler):
             preferred = cred.preferred_provider()
         except accounts.CredentialError as e:
             error = redact.paths(str(e))
+        error = error or cred.take_notice()
         profile = cred.profile()
         if profile and not error:
             error = profile["error"]

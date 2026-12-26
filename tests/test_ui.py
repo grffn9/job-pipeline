@@ -5172,6 +5172,24 @@ def test_the_ai_view_lists_every_provider_how_it_connects_and_which_are_connecte
     assert OPENAI_KEY not in json.dumps(as_user(accounts_site, b, "GET", "/api/ai-key")[2])
 
 
+def test_the_ai_view_says_that_keys_a_changed_secret_cant_read_are_kept(accounts_site):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    ws = accounts_site.spaces[b]
+    folder = ws.credential.path.parent
+    ws.credential = accounts.Credential(folder, "bmV3LXNlY3JldC1tYWRlLWZvci10aGVzZS10ZXN0cyE=")
+    assert "kept, not deleted" in as_user(accounts_site, b, "GET", "/api/ai-key")[2]["error"]
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/remove",
+                              {"provider": "anthropic"})  # fmt: skip
+    assert status == 400 and "kept, not deleted" in data["error"]
+    body = {"key": OPENAI_KEY, "provider": "openai"}
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
+    assert status == 200 and "kept, not deleted" in data["error"]
+    assert [p["id"] for p in data["providers"] if p["connected"]] == ["openai"]
+    assert as_user(accounts_site, b, "GET", "/api/ai-key")[2]["error"] == ""  # said once
+    assert (folder / "ai-keys.unreadable.enc").is_file()
+
+
 def test_an_account_on_openai_alone_drafts_but_cannot_build_packets(accounts_site):
     b = "b@example.com"
     as_user(accounts_site, b, "POST", "/api/ai-key", {"key": OPENAI_KEY, "provider": "openai"})
