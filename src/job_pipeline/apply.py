@@ -702,12 +702,12 @@ def parse_answers(text: str, count: int) -> list[str]:
 
 
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
-_ANSWER_RE = re.compile(r"^## (\d+)\. ", re.M)
 
 
 def _last_answer(text: str) -> int:
-    """The number of answers.md's last question ("## 2. ..."); 0 when it has none."""
-    return max((int(n) for n in _ANSWER_RE.findall(text)), default=0)
+    """The number of answers.md's last question ("## 2. ..."); 0 when it has none. A heading
+    inside a fenced draft is part of that draft, not a question."""
+    return max((s["number"] for s in answer_sections(text.split("\n"))), default=0)
 
 
 _QUESTION_RE = re.compile(r"^## \d+\. (.+)$", re.M)

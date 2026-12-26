@@ -3454,6 +3454,20 @@ def test_more_essay_questions_are_told_which_ones_are_already_answered(env):
     assert all(f"- {q}\n" in done and q not in listed for q in asked)
 
 
+def test_a_numbered_heading_inside_a_draft_does_not_number_the_next_question(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    draft = "My year:\n## 2025. Shipped agents\nIt went well."
+    out, _ = env.build(FakeRunner([Run(), Run(answers=answers(draft, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    path = env.folder() / "answers.md"
+    before = path.read_text(encoding="utf-8")
+    out, _ = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    assert path.read_text(encoding="utf-8")[len(before) :].startswith("\n## 3. Why now?\n")
+    assert undo(env, "answers").status == "undone"
+    assert path.read_text(encoding="utf-8") == before
+
+
 def test_a_first_draft_of_the_essays_lists_no_answered_questions(env):
     env.posting = Posting(POSTING, ESSAY_FORM, "describe")
     out, runner = env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
