@@ -290,9 +290,11 @@ _RUN_BREAKS = {
 
 def _read_paragraphs(elem: ElementTree.Element, line: list[str], lines: list[list[str]]) -> None:
     """Text into the innermost paragraph, so a text box anchored in a paragraph gets its own
-    lines. Deleted text (w:delText) and field codes are not w:t, so they are skipped."""
+    lines. Deleted text (w:delText) and field codes are not w:t, so they are skipped, and text
+    moved with changes tracked is read only where it went, not where it was (w:moveFrom)."""
     for child in elem:
-        if child.tag in (_FALLBACK, f"{_W}pPr"):  # a paragraph's w:tab settings are no tabs
+        # a paragraph's w:tab settings (in its w:pPr) are no tabs
+        if child.tag in (_FALLBACK, f"{_W}pPr", f"{_W}moveFrom"):
             continue
         if child.tag == f"{_W}p":
             lines.append(inner := [])
@@ -306,18 +308,22 @@ def _read_paragraphs(elem: ElementTree.Element, line: list[str], lines: list[lis
 
 
 # Everything a damaged or unusual zip can raise while reading: a truncated or corrupt deflate
-# stream (zlib.error, EOFError), an encrypted member (RuntimeError) or an unsupported
-# compression method (NotImplementedError), besides the obvious ones.
+# stream (zlib.error, EOFError), an encrypted member (RuntimeError), an unsupported compression
+# method (NotImplementedError) or an unknown text encoding (LookupError, which a missing part's
+# KeyError is too), besides the obvious ones.
 _UNREADABLE = (
     OSError,
     zipfile.BadZipFile,
-    KeyError,
+    LookupError,
     ElementTree.ParseError,
     zlib.error,
     EOFError,
     RuntimeError,
     NotImplementedError,
 )
+# The most a document part may unpack to, as a small zip can hold gigabytes of zeros: some
+# thousands of pages of text (a part's pictures are files of their own).
+MAX_DOCX_XML = 20 * 1024 * 1024
 
 
 def plain_file(path: Path) -> bool:
@@ -379,11 +385,12 @@ def docx_text(path: Path) -> str:
     """The text of a .docx, one line per paragraph, read with the standard library alone so
     the agent's documents can be checked (for placeholders) without Word or extra packages.
     It must be an Office package ([Content_Types].xml) whose document part is a w:document:
-    any zip holding some word/document.xml is not a file Word opens."""
+    any zip holding some word/document.xml is not a file Word opens. ValueError for one that
+    can't be read, that unpacks to more than MAX_DOCX_XML or that is nested too deep."""
     try:
         with zipfile.ZipFile(path) as z:
             z.getinfo("[Content_Types].xml")
-            xml = z.read("word/document.xml")
+            xml = docx_page.unpacked(z, "word/document.xml", MAX_DOCX_XML)
         root = ElementTree.fromstring(xml)
     except _UNREADABLE as e:
         raise ValueError(f"Not a readable .docx: {path} ({e})") from e
@@ -393,9 +400,13 @@ def docx_text(path: Path) -> str:
 
 
 def part_text(root: ElementTree.Element) -> str:
-    """The text of one part of a .docx (its document, a page header), one line per paragraph."""
+    """The text of one part of a .docx (its document, a page header), one line per paragraph.
+    ValueError for one nested deeper than any real document."""
     lines: list[list[str]] = []
-    _read_paragraphs(root, [], lines)
+    try:
+        _read_paragraphs(root, [], lines)
+    except RecursionError as e:
+        raise ValueError("the document is nested too deep") from e
     return "\n".join("".join(line) for line in lines)
 
 

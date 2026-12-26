@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from test_pages import failing, unavailable, write_pdf
 
-from job_pipeline import apply, docx_page, packet_api
+from job_pipeline import apply, docx_page, packet_api, previews
 from job_pipeline.db import JobDB
 from job_pipeline.models import Job
 from job_pipeline.onboarding import ANSWERS_FILE, Onboarding
@@ -1005,8 +1005,18 @@ def test_the_ai_can_reword_a_page_header_but_never_drop_it(tmp_path, reply, kept
         ({}, ["default=gone"], "can't be read"),
         ({}, ["default=unnamed"], "can't be read"),
         ({"h1": "<w:p>"}, ["default=h1"], "can't be read"),
+        ({"h1": "<w:sdt>" * 1500 + "</w:sdt>" * 1500}, ["default=h1"], "can't be read"),
     ],
-    ids=["sections", "first page's section", "page", "split code", "no part", "no rel", "damaged"],
+    ids=[
+        "sections",
+        "first page's section",
+        "page",
+        "split code",
+        "no part",
+        "no rel",
+        "damaged",
+        "nested",
+    ],  # fmt: skip
 )
 def test_a_page_header_that_cant_be_kept_refuses_the_revision(tmp_path, headers, sections, why):
     before = []
@@ -1214,3 +1224,76 @@ def test_a_revised_answer_that_could_be_for_two_questions_replaces_neither(tmp_p
     reply = {"number": 1, "question": "Why now?", "answer": "New."}
     status, _, after, _ = _revise_answers(tmp_path / "second", before, reply)
     assert status == HTTPStatus.OK and after == before.replace(b"B", b"New.")
+
+
+HALF = "\ud83d"  # half an emoji: a lone surrogate, as a JSON escape can hold
+
+
+def test_characters_no_file_can_hold_are_taken_out_of_an_ai_reply(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    asked = {"question": "Why\uffff Acme?", "answer": f"The \N{ROCKET} team{HALF}.", "number": 1}
+    reply = {
+        "resume": f"Jane\uffff Doe\nBuilt{HALF} agents \N{ROCKET}",
+        "cover_letter": [f"Dear{HALF} Acme,", "Hello\ufffe"],
+        "answers": [asked],
+    }
+    status, body = packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=FakeAI(json.dumps(reply)), ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.OK, body
+    packet = next((folder / "applications").iterdir())
+    texts = [apply.docx_text(packet / apply.piece_file(packet, p)) for p in ("resume", "letter")]
+    assert texts == ["Jane Doe\nBuilt agents \N{ROCKET}", "Dear Acme,\nHello"]
+    (answer,) = body["answers"]["items"]
+    assert (answer["question"], answer["answer"]) == ("Why Acme?", "The \N{ROCKET} team.")
+
+
+def test_half_an_emoji_in_what_the_person_typed_never_reaches_the_ai(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    ai = FakeAI()
+    typed = {"notes": f"Keep it short{HALF}", "questions": [f"Why{HALF} us?"]}
+    status, body = packet_api.generate_packet(
+        folder, {"job_id": job_id, **typed}, ai=ai, ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.OK, body
+    prompt = ai.calls[0]["prompt"]
+    prompt.encode("utf-8")
+    assert "Keep it short\n" in prompt and "Why us?" in prompt
+
+
+def test_an_ai_reply_nested_too_deep_to_read_is_the_ais_error(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    reply = '{"resume": ' + "[" * 100_000 + "]" * 100_000 + "}"
+    status, _ = packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=FakeAI(reply), ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.BAD_GATEWAY
+
+
+@pytest.mark.parametrize(
+    "bad", ["²", pytest.param("9" * 5000, id="5000 digits"), "9" * 30, 10**30, "1.5", ""]
+)
+def test_a_job_id_that_is_no_whole_number_is_a_400(tmp_path, bad):
+    folder, _ = _setup_user(tmp_path, "alice")
+    status, body = packet_api.preview_packet(folder, {"job_id": bad})
+    assert (status, body["error"]) == (HTTPStatus.BAD_REQUEST, "job_id must be a whole number")
+
+
+def test_a_damaged_document_says_so_in_the_preview_and_isnt_revised(tmp_path):
+    folder, job_id, *_ = _built(tmp_path)
+    packet = next(p for p in (folder / "applications").iterdir() if p.is_dir())
+    resume = packet / apply.piece_file(packet, "resume")
+    resume.write_bytes(b"not a zip")
+    status, body = packet_api.preview_packet(folder, {"job_id": job_id})
+    assert status == HTTPStatus.OK
+    texts = {d["kind"]: d["text"] for d in body["documents"]}
+    assert texts["resume"] == previews.UNREADABLE and texts["letter"].startswith("Dear Acme")
+    ai = FakeAI(REVISED_RESUME_REPLY)
+    status, body = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "resume", "notes": "Shorter"},
+        ai=ai,
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.CONFLICT and "can't be read" in body["error"]
+    assert ai.calls == [] and resume.read_bytes() == b"not a zip"

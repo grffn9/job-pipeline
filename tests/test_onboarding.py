@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import file_retry, match, onboarding
+from job_pipeline import file_lock, file_retry, match, onboarding
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import RANK_KEYS, Prefs
@@ -30,6 +30,11 @@ ORDER = [
     "causes",
     "priorities",
 ]
+
+
+def files_in(folder):
+    """The files in folder, less the empty lock file a save leaves beside answers.json."""
+    return sorted(p.name for p in folder.iterdir() if p.name != ".answers.json.lock")
 
 
 # --- the survey: one question per step, in order ---
@@ -327,7 +332,7 @@ def test_a_save_windows_refuses_to_rename_over_answers_json_is_tried_again(tmp_p
     store.answer("fields", ["Healthcare"])
     assert refused and refused[0].startswith(".answers.json.")
     assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
-    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []  # no staged file left
+    assert files_in(tmp_path) == ["answers.json"]  # no staged file left
 
 
 def test_a_save_still_refused_after_the_wait_fails_and_keeps_the_old_answers(tmp_path, monkeypatch):
@@ -346,7 +351,7 @@ def test_a_save_still_refused_after_the_wait_fails_and_keeps_the_old_answers(tmp
     with pytest.raises(PermissionError):
         store.answer("fields", ["Healthcare"])
     assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Finance & Banking"]
-    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []
+    assert files_in(tmp_path) == ["answers.json"]
 
 
 def test_a_read_windows_refuses_while_the_answers_are_replaced_is_tried_again(
@@ -513,7 +518,193 @@ def test_an_upload_is_saved_under_the_steps_own_name_and_replaces_the_last(tmp_p
     view = store.save_file("resume", "cv.pdf", PDF)
     assert view["answers"]["resume"]["file"] == "resume.pdf"
     assert not (tmp_path / "resume.docx").exists()  # one template per step
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["answers.json", "resume.pdf"]
+    assert files_in(tmp_path) == ["answers.json", "resume.pdf"]
+
+
+def _full_disk(monkeypatch):
+    """Every save of answers.json fails, as on a full disk; uploads still fit."""
+    real = onboarding._write_atomic
+
+    def write(path, data):
+        if path.name == "answers.json":
+            raise OSError(28, "No space left on device")
+        real(path, data)
+
+    monkeypatch.setattr(onboarding, "_write_atomic", write)
+
+
+@pytest.mark.parametrize(
+    ("name", "data"), [("new.docx", DOCX + b"new"), ("new.pdf", PDF)], ids=["same", "other"]
+)
+@pytest.mark.parametrize("step", ["resume", "cover_letter"])
+def test_an_upload_that_cant_be_recorded_leaves_the_earlier_one(
+    tmp_path, monkeypatch, step, name, data
+):
+    store = Onboarding(tmp_path)
+    store.save_file(step, "old.docx", DOCX)
+    before = store.path.read_bytes()
+    with monkeypatch.context() as m:
+        _full_disk(m)
+        with pytest.raises(OSError, match="No space"):
+            store.save_file(step, name, data)
+    assert store.path.read_bytes() == before
+    assert store.uploaded(step) == (tmp_path / f"{step}.docx", "old.docx")
+    assert (tmp_path / f"{step}.docx").read_bytes() == DOCX
+    assert files_in(tmp_path) == ["answers.json", f"{step}.docx"]  # nor a file nobody asked for
+
+
+@pytest.mark.parametrize("step", ["resume", "cover_letter"])
+def test_a_skip_that_cant_be_recorded_keeps_the_upload(tmp_path, monkeypatch, step):
+    store = Onboarding(tmp_path)
+    store.save_file(step, "old.docx", DOCX)
+    with monkeypatch.context() as m:
+        _full_disk(m)
+        with pytest.raises(OSError, match="No space"):
+            store.skip(step)
+    assert store.uploaded(step) == (tmp_path / f"{step}.docx", "old.docx")
+    assert store.skip(step)["answers"][step] is None
+    assert files_in(tmp_path) == ["answers.json"]
+
+
+def test_an_upload_that_cant_be_recorded_leaves_a_drafted_letter(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.skip("cover_letter")
+    (tmp_path / "cover_letter.docx").write_bytes(b"the draft")
+    with monkeypatch.context() as m:
+        _full_disk(m)
+        with pytest.raises(OSError, match="No space"):
+            store.save_file("cover_letter", "mine.docx", DOCX)
+    assert store.letter_draft().read_bytes() == b"the draft"
+    assert store.save_file("cover_letter", "mine.docx", DOCX)["letter_drafted"] is False
+    assert store.uploaded("cover_letter")[0].read_bytes() == DOCX
+    assert not (tmp_path / "cover_letter.docx").exists()
+
+
+def test_an_upload_of_the_same_kind_replaces_the_last_each_time(tmp_path):
+    store = Onboarding(tmp_path)
+    for n in range(4):
+        data = DOCX + bytes([n])
+        store.save_file("resume", f"cv{n}.docx", data)
+        path, name = store.uploaded("resume")
+        assert (path.read_bytes(), name) == (data, f"cv{n}.docx")
+        assert files_in(tmp_path) == ["answers.json", path.name]
+        dest = tmp_path.parent / f"{tmp_path.name}-packet{n}"
+        assert store.copy_sources(dest)["resume"] == "template.docx"
+        assert (dest / "template.docx").read_bytes() == data
+
+
+def test_what_a_stopped_server_left_of_an_upload_goes_with_the_next(tmp_path):
+    store = Onboarding(tmp_path)
+    store.save_file("resume", "cv.docx", DOCX)
+    for name in ("resume-2.docx", "resume.pdf", "resume-2.pdf"):  # never recorded
+        (tmp_path / name).write_bytes(b"left")
+    assert store.uploaded("resume")[0].name == "resume.docx"
+    store.save_file("resume", "new.docx", DOCX)
+    assert files_in(tmp_path) == ["answers.json", "resume-2.docx"]
+
+
+def _in_use(monkeypatch, *names):
+    """These files can't be deleted, as one open in another program on Windows."""
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name in names:
+            raise PermissionError(13, "The file is in use", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(file_retry, "WAIT", 0)
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_an_upload_is_saved_though_the_last_one_cant_be_deleted_yet(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.save_file("resume", "cv.docx", DOCX)
+    with monkeypatch.context() as m:
+        _in_use(m, "resume.docx")
+        store.save_file("resume", "new.docx", DOCX + b"new")
+    assert store.uploaded("resume") == (tmp_path / "resume-2.docx", "new.docx")
+    store.save_file("resume", "newer.pdf", PDF)
+    assert files_in(tmp_path) == ["answers.json", "resume.pdf"]
+
+
+def test_a_skipped_letter_that_cant_be_deleted_never_passes_for_a_draft(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.save_file("cover_letter", "mine.docx", DOCX)
+    with monkeypatch.context() as m:
+        _in_use(m, "cover_letter.docx")
+        with pytest.raises(OSError, match="couldn't delete cover_letter.docx"):
+            store.skip("cover_letter")
+    assert store.uploaded("cover_letter")[1] == "mine.docx" and store.letter_draft() is None
+    assert store.skip("cover_letter")["letter_drafted"] is False
+
+
+def test_a_packet_gets_the_new_resume_when_it_is_replaced_during_the_copy(tmp_path, monkeypatch):
+    # A build reads the survey in its own process, while the server saves another upload.
+    survey = tmp_path / "survey"
+    Onboarding(survey).save_file("resume", "cv.docx", DOCX)
+    real, saved = Path.read_bytes, []
+
+    def replaced(self):
+        if not saved:
+            saved.append(Onboarding(survey).save_file("resume", "new.pdf", PDF))
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", replaced)
+    names = Onboarding(survey).copy_sources(tmp_path / "packet")
+    assert names["resume"] == "resume.pdf"
+    assert files_in(tmp_path / "packet") == ["resume.pdf", "setup-answers.json"]
+
+
+def test_answers_saved_by_two_processes_at_once_both_land(tmp_path, monkeypatch):
+    # Two stores share no thread lock, as the page's and `prefs from-survey`'s don't.
+    page, command = Onboarding(tmp_path), Onboarding(tmp_path)
+    page.answer("fields", ["Healthcare"])
+    other = threading.Thread(target=command.save_synced, args=({"wrote": {"prefs": {}}},))
+    real = page._write
+
+    def slow(data):  # the page has read answers.json and not written it yet
+        other.start()
+        other.join(0.3)
+        real(data)
+
+    monkeypatch.setattr(page, "_write", slow)
+    page.answer("causes", "Clean water")
+    other.join(10)
+    assert page.synced() == {"wrote": {"prefs": {}}}
+    assert set(page.answers()) == {"fields", "causes"}
+
+
+CHANGES = {
+    "answer": lambda s: s.answer("fields", ["Healthcare"]),
+    "answer_companies": lambda s: s.answer_companies([{"name": "Acme", "selected": True}]),
+    "save_file": lambda s: s.save_file("resume", "cv.docx", DOCX),
+    "skip": lambda s: s.skip("resume"),
+    "save_count": lambda s: s.save_count(10),
+    "save_suggestions": lambda s: s.save_suggestions({}, []),
+    "save_commute": lambda s: s.save_commute("Arden, ME"),
+    "save_titles": lambda s: s.save_titles({"Healthcare": ["Nurse"]}),
+    "save_title_variants": lambda s: s.save_title_variants({"Nurse": ["RN"]}),
+    "add_title_variant": lambda s: s.add_title_variant("Nurse", "RN"),
+    "remove_title_variant": lambda s: s.remove_title_variant("Nurse", "RN"),
+    "save_synced": lambda s: s.save_synced({}),
+    "update_companies": lambda s: s.update_companies(lambda c: c),
+    "drop_letter_draft": lambda s: s.drop_letter_draft(),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_every_change_waits_for_a_process_that_holds_the_answers(tmp_path, monkeypatch, change):
+    store = Onboarding(tmp_path)
+    store.save_commute("Arden, ME", error="no draft")
+    before = store.path.read_bytes()
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    with file_lock.locked(store.path):
+        with pytest.raises(TimeoutError):
+            CHANGES[change](store)
+        assert store.view()["commute"]["home"] == "Arden, ME"  # a read waits for nobody
+        store.clean_saved()  # nothing to clean: needs no lock
+    assert store.path.read_bytes() == before
+    assert files_in(tmp_path) == ["answers.json"]
 
 
 # --- the templates as a packet's resume sources ---
@@ -745,8 +936,7 @@ def test_the_next_save_removes_the_old_resume_staging_folder_and_nothing_else(tm
     store.answer("fields", ["Space Tech"])
     assert not staging.exists()
     assert (tmp_path / "survey" / "resume.docx").read_bytes() == DOCX
-    left = sorted(p.name for p in (tmp_path / "survey").iterdir())
-    assert left == ["answers.json", "resume.docx"]
+    assert files_in(tmp_path / "survey") == ["answers.json", "resume.docx"]
 
 
 @pytest.mark.parametrize("extra", ["notes.txt", "sub/"])

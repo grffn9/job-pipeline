@@ -242,6 +242,19 @@ def test_text_that_cant_be_saved_leaves_the_file_as_it_was(packet, tool):
     assert (packet / "letter.md").read_bytes() == b"Dear team,\r\n"
 
 
+def test_an_argument_with_half_an_emoji_is_refused(unboxed, packet):
+    tools = plans_agent.Tools(packet)
+    tools.do(action("write", "s.py", "print('ran')"))
+    with pytest.raises(plans_agent.Refused, match="can't be passed on"):
+        tools.do(action("python", "s.py", args=["a \ud83d"]))
+    assert tools.do(action("python", "s.py", args=["a \N{ROCKET}"])).strip() == "ran"
+
+
+def test_half_an_emoji_in_a_reply_doesnt_stop_the_run(service, unboxed, packet):
+    service.answers = [turn(action("read", "a\ud83d.md")), turn(reply="ok")]
+    assert run(packet).out == "ok"
+
+
 def test_a_link_a_script_leaves_is_deleted(unboxed, packet, tmp_path):
     try:
         os.symlink(tmp_path / "secret.txt", packet / "probe")

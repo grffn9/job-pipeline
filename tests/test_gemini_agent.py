@@ -225,6 +225,7 @@ def test_the_server_answers_on_after_a_call_it_cant_do(tmp_path):
         ("write_file", {"path": "a.md", "content": "half \ud83d"}),
         ("edit_file", {"path": "a.md", "old": "kept", "new": "half \ud83d"}),
         ("read_file", {"path": "a.md", "part": "9" * 5000}),
+        ("run_python", {"path": "a.md", "args": ["half \ud83d"]}),
         ("read_file", {"path": "a.md"}),
     ]
     lines = [
@@ -234,7 +235,7 @@ def test_the_server_answers_on_after_a_call_it_cant_do(tmp_path):
     replies = io.BytesIO()
     packet_tools.serve(tmp_path, io.BytesIO("\n".join(lines).encode("ascii")), replies)
     results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
-    assert [r["isError"] for r in results] == [True, True, True, False]
+    assert [r["isError"] for r in results] == [True, True, True, True, False]
     assert results[-1]["content"][0]["text"] == "kept"
 
 

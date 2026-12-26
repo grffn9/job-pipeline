@@ -19,11 +19,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 
 from . import http, model_backends, redact  # noqa: F401  (verifies TLS with the OS trust store)
-from .llm import Backend, LLMError, claude_plan_env
+from .llm import DEFAULT_MODELS, Backend, LLMError, claude_plan_env
 
 # Set by router.Router.run around each call: the account whose own AI the call runs on (its
 # `forUser` UserAi; None for the server's own AI).
@@ -35,6 +36,8 @@ TIMEOUT = 600  # seconds for one call; a web-search task can take minutes
 MAX_TOKENS = 32000  # streamed, so a long company list and its thinking fit
 MAX_CONTINUATIONS = 5  # resumes of a server-side web search that paused its turn
 WEB_SEARCHES = 10  # web searches the Claude API may run for one prompt
+# Where an account's own Anthropic key goes, whatever ANTHROPIC_BASE_URL the server's calls use.
+ANTHROPIC_URL = "https://api.anthropic.com"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 DECISION_TIMEOUT = 15  # seconds a decision model gets before the top score runs instead
 
@@ -115,6 +118,17 @@ def api_key(env: str, given: str = "") -> str:
     if not key:
         raise MissingError(f"{env or 'an API key'} is not set")
     return key
+
+
+def _own_claude_api_env(spec) -> dict[str, str] | None:
+    """The bridge's environment for a call on an account's own Anthropic key (spec.key): none of
+    the ANTHROPIC_ settings there, such as a gateway's address and headers, which are the
+    server's or its packet agent's, and Anthropic's own address. None for any other call: this
+    process's environment."""
+    if spec.adapter != "anthropic" or not spec.key.strip():
+        return None
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ANTHROPIC_")}
+    return env | {"ANTHROPIC_BASE_URL": ANTHROPIC_URL}
 
 
 def keys_in_use(spec) -> list[str | None]:
@@ -207,7 +221,7 @@ def _mb_run(
             user=RUN_USER.get(),
             timeout=TIMEOUT,
             # the CLI inherits the bridge's environment
-            env=claude_plan_env(spec.login) if spec.cli == "claude" else None,
+            env=claude_plan_env(spec.login) if spec.cli == "claude" else _own_claude_api_env(spec),
         )
     except model_backends.ModelBackendsError as e:
         # its searches are billed only if the provider got as far as reporting usage
@@ -232,6 +246,7 @@ def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
             effort=spec.effort or "",
             what=spec.label or spec.model,
             timeout=TIMEOUT,
+            env=_own_claude_api_env(spec),
             **extra,
         )
     except model_backends.ModelBackendsError as e:
@@ -246,6 +261,11 @@ def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
 
 # ---------------------------------------------------------------- CLI
 
+# What a CLI backend that names no model runs on through model-backends, which refuses one with
+# none. Claude Code's "default" is the default of the account it is signed in to, as with no
+# --model, except that it passes over a model saved in its settings or ANTHROPIC_MODEL.
+MB_DEFAULT_MODELS = {**DEFAULT_MODELS, "claude": "default"}
+
 
 @_keyless
 def run_cli(spec, prompt: str, web: bool) -> str:
@@ -254,7 +274,8 @@ def run_cli(spec, prompt: str, web: bool) -> str:
     adapters don't offer (they run tool-free), and the Gemini CLI run through the bridge's
     CLI runner (llm.Backend.run)."""
     if not web and spec.cli in ("claude", "copilot") and model_backends.available():
-        return _mb_run(spec, prompt, web=False)
+        named = spec if spec.model else replace(spec, model=MB_DEFAULT_MODELS[spec.cli])
+        return _mb_run(named, prompt, web=False)
     backend = Backend(spec.cli, spec.model or None, env=spec.login)
     try:
         return backend.run(prompt, web=web)
@@ -326,7 +347,12 @@ def _claude_text(spec, prompt: str, web: bool, key: str, used: dict) -> str:
     """run_anthropic's call through the SDK, adding each turn's usage to used as it ends."""
     import anthropic  # only here: the SDK is thousands of modules, slow to load the first time
 
-    client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT)
+    if spec.key.strip():  # an account's own: see _own_claude_api_env
+        client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT, base_url=ANTHROPIC_URL)
+        # ANTHROPIC_CUSTOM_HEADERS, which the SDK always reads and has no option to leave out
+        client._custom_headers = {}
+    else:
+        client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT)
     messages: list[dict] = [{"role": "user", "content": prompt}]
     request: dict = {"model": spec.model, "max_tokens": spec.max_tokens or MAX_TOKENS}
     if web:

@@ -3500,6 +3500,22 @@ def test_the_review_sends_each_documents_page_layout_to_draw(site):
     assert answers["page"] is None  # not a Word document
 
 
+@pytest.mark.parametrize("damage", ["nested", "huge"])
+def test_a_damaged_document_says_so_and_the_other_pieces_still_open(site, damage):
+    from test_apply import make_docx
+
+    folder = packet(site)
+    deep = "<w:sdt><w:sdtContent>" * 700 + "<w:p/>" + "</w:sdtContent></w:sdt>" * 700
+    body = deep if damage == "nested" else "<w:p/>" + " " * apply.MAX_DOCX_XML
+    make_docx(folder / "4_Acme_AI_Resume.docx", body)
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    assert status == 200
+    resume, letter, answers = data["pieces"]
+    assert (resume["text"], resume["page"]) == (ui.UNREADABLE, None)
+    assert letter["text"] == "Dear Acme,\nI want to [why]." and letter["page"]
+    assert "Agents." in answers["text"]
+
+
 def test_the_review_finds_documents_named_after_the_applicant(site):
     from test_apply_build import write_docx
 
@@ -4631,9 +4647,9 @@ def test_the_accounts_data_downloads_as_one_zip(site):
         "jobs.xlsx",
         "packets/4_Acme_AI/4_Acme_AI Resume.docx",
         "survey/answers.json",
-        "survey/resume.docx",
+        "survey/resume-2.docx",  # it replaced the resume.docx the survey was answered with
     ]
-    assert files["survey/resume.docx"] == DOCX
+    assert files["survey/resume-2.docx"] == DOCX
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
@@ -5141,6 +5157,8 @@ def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(account
     assert as_user(accounts_site, b, "GET", "/api/jobs")[2]["ai"] is True
     a = as_user(accounts_site, "a@example.com", "GET", "/api/ai-key")[2]
     assert a["saved"] is False  # another account's key is its own
+    # each view says whose it is, so a page never keeps one account's typed key for another
+    assert (view["account"], data["account"], a["account"]) == (b, b, "a@example.com")
 
 
 def test_removing_an_accounts_ai_key_deletes_it_and_its_ai(accounts_site):

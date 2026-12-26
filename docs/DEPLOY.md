@@ -51,7 +51,10 @@ to Claude Code, run `claude setup-token` and put the token it prints in `.env` a
 fails with "isn't signed in". With it, Claude Code also becomes one of the models the AI steps
 may use. Other Claude Code settings you give the server, such as a gateway's `ANTHROPIC_BASE_URL`
 and `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, Bedrock or Vertex, or a model
-name, reach your own Apply agent but never one that builds packets on an account's own AI.
+name, reach your own Apply agent but never one that builds packets on an account's own AI. The AI
+steps' Claude API calls on the server's `ANTHROPIC_API_KEY` use that `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS` too. Calls on an account's own Anthropic key use neither: they go
+straight to Anthropic, so no gateway of yours receives that key.
 
 The agent's shell runs in Claude Code's OS sandbox (`JOB_PIPELINE_AGENT_SANDBOX=on`, the
 compose default): bubblewrap, which the image includes, gives each command its own process

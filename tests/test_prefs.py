@@ -1,10 +1,12 @@
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
 
-from job_pipeline import file_retry
+from job_pipeline import file_lock, file_retry
+from job_pipeline import prefs as prefs_file
 from job_pipeline.prefs import (
     COMPANY_TYPES,
     Prefs,
@@ -434,7 +436,8 @@ rank: [location, comp]
 
 
 def files_in(folder):
-    return sorted(p.name for p in folder.iterdir())
+    """The files in folder, less the empty lock file a write leaves beside the prefs."""
+    return sorted(p.name for p in folder.iterdir() if p.name != ".prefs.yaml.lock")
 
 
 def test_dump_commute_creates_a_new_file(tmp_path):
@@ -932,3 +935,47 @@ def test_the_survey_company_types_are_the_kinds_prefs_knows():
     from job_pipeline import onboarding
 
     assert tuple(v for v, _ in onboarding.COMPANY_TYPES) == COMPANY_TYPES
+
+
+def test_two_writes_at_once_both_land(tmp_path, monkeypatch):
+    # The page and `job-pipeline prefs` in a process of its own, whose lock another thread's
+    # stands in for: each opens the lock file itself.
+    path = write(tmp_path, YAML)
+    real, second = prefs_file._write_atomic, []
+    rank = {"rank": ["comp", "fde"]}
+
+    def slow(path, text):
+        if not second:  # the first has read the file and not written it yet
+            second.append(threading.Thread(target=write_keys, args=(path, rank, parse_prefs)))
+            second[0].start()
+            second[0].join(0.3)
+        real(path, text)
+
+    monkeypatch.setattr(prefs_file, "_write_atomic", slow)
+    write_keys(path, {"home": "Ashford, ME"}, parse_prefs)
+    second[0].join(10)
+    prefs = load_prefs(path)
+    assert (prefs.home, prefs.rank) == ("Ashford, ME", ("comp", "fde"))
+
+
+def test_a_write_gives_up_on_a_lock_that_stays_taken(tmp_path, monkeypatch):
+    path = write(tmp_path, YAML)
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    with file_lock.locked(path):
+        with pytest.raises(PrefsError, match="Can't write.*still changing prefs.yaml"):
+            write_keys(path, {"home": "Ashford, ME"}, parse_prefs)
+        with pytest.raises(PrefsError, match="Can't write.*still changing prefs.yaml"):
+            dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert path.read_text(encoding="utf-8") == YAML
+
+
+def test_a_folder_that_takes_no_lock_file_still_gives_the_write_error(tmp_path, monkeypatch):
+    path = write(tmp_path, YAML)
+
+    def refused(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(file_lock.os, "open", refused)  # tempfile's too: a read-only folder
+    with pytest.raises(PrefsError, match="Can't write.*Permission denied"):
+        write_keys(path, {"home": "Ashford, ME"}, parse_prefs)
+    assert path.read_text(encoding="utf-8") == YAML

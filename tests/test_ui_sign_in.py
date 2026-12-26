@@ -912,3 +912,11 @@ def test_requests_at_once_after_an_invite_share_one_new_workspace(tmp_path):
     for t in asking:
         t.join()
     assert len(built) == 2 and set(got) == {built[1]} and old is built[0]
+
+
+def test_half_an_emoji_in_a_sign_up_is_a_400(site):
+    good = {"email": OWNER, "name": "Owner", "password": PASSWORD, "code": "x"}
+    for field in ("email", "name", "password"):
+        sent = good | {field: "\ud83d" + good[field]}
+        status, _, data = call(site, "POST", "/api/auth/signup", sent)
+        assert status == 400 and data["error"], field

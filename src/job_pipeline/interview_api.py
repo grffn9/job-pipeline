@@ -126,10 +126,10 @@ def _id(payload: Mapping, name: str) -> int:
     value = payload.get(name)
     if isinstance(value, bool):
         raise _BadRequest(f"{name} must be a whole number")
-    if isinstance(value, int):
+    if isinstance(value, str) and len(digits := value.strip()) <= 18 and digits.isdecimal():
+        value = int(digits)  # isdecimal, as int refuses the "²" that isdigit takes
+    if isinstance(value, int) and abs(value) < 2**63:  # the most SQLite can hold
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
     if value is None:
         raise _BadRequest(f"{name} is missing")
     raise _BadRequest(f"{name} must be a whole number")

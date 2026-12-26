@@ -7,7 +7,8 @@
 // PDFs box: {shown, checked, disabled}.
 // An action is "apply" (press the first row's Apply button), "apply-selected" (tick every row
 // and press Apply to selected), "apply-go" (press Build in the Apply dialog), {click: class, id} (press that row's button of that class),
-// {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
+// {typeKey: provider, text} (type in that AI card's key or code field without sending it),
+// {typeCap: provider, text} (the same in its cap box), {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
 // selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
 // press: "Escape"?} (open that cell's dropdown, pick value, or press Escape), or {multi: column
@@ -154,6 +155,7 @@ class Node {
     for (const k of kids) {
       const kid = k instanceof Node ? k : textNode(k);
       kid.parent?.children.splice(kid.parent.children.indexOf(kid), 1);
+      if (kid.parent && focused && kid.contains(focused)) focused = null; // as a browser does
       kid.parent = this;
       this.children.push(kid);
       if (kid.tag === "iframe") frameLoads.push(kid.attrs.src);
@@ -384,7 +386,7 @@ async function main() {
     if (held.includes(path)) {
       const n = calls.filter((c) => c.path === path).length; // this request's number, from 1
       const answer = Array.isArray(views[path]) ? views[path][n - 1] : views[path];
-      const { status = 200, body = answer } = statuses[path] || {};
+      const { status = answer?.failsWith || 200, body = answer } = statuses[path] || {};
       const ok = status < 300;
       return new Promise((resolve) =>
         holding.push({ path, n, resolve: () => resolve({ ok, status, statusText: ok ? "OK" : "Error", json: async () => body || {} }) }),
@@ -621,6 +623,15 @@ async function main() {
       [...card.walk()].find((n) => n.tag === "input").value = action.text;
       [...card.walk()].find((n) => n.tag === "form").fire("submit");
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action.typeKey) {
+      // type in a provider card's first field (its key, or Claude's code) and stay there
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.typeKey);
+      const input = [...card.walk()].find((n) => n.tag === "input");
+      input.value = action.text;
+      input.focus();
+    } else if (action.typeCap) {
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.typeCap);
+      [...card.walk()].find((n) => n.tag === "input" && n.className === "ai-cap-input").value = action.text;
     } else if (action.aiCap) {
       // the cap form on a provider's card: type an amount or (amount: null) tick No cap, and save
       const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiCap);
@@ -1042,6 +1053,14 @@ async function main() {
             id: n.dataset.provider,
             buttons: [...n.walk()].filter((k) => k.tag === "button").map((k) => k.textContent),
           })),
+        // what each card's first field holds ("" when it is empty), and the card whose field has the focus
+        typed: Object.fromEntries(
+          node("ai-providers").children.map((card) => [
+            card.dataset.provider,
+            [...card.walk()].find((n) => n.tag === "input" && n.attrs["aria-label"])?.value ?? "",
+          ]),
+        ),
+        focused: node("ai-providers").contains(focused) ? focused.closest("li").dataset.provider : null,
         // each capped provider's amount box and status line
         caps: Object.fromEntries(
           [...node("ai-providers").walk()]

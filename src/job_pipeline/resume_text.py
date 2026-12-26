@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import io
 import re
-import zipfile
 from pathlib import Path, PurePosixPath
 
 from . import apply, onboarding
 
 MAX_PDF_PAGES = 30
-MAX_DOCX_XML = 20 * 1024 * 1024
-CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Half an emoji (a lone surrogate) can't be saved as UTF-8, and no XML, a .docx's included, may
+# hold it or these two.
+_UNSAVABLE = r"\ud800-\udfff\ufffe\uffff"
+UNSAVABLE = re.compile(f"[{_UNSAVABLE}]")
+CONTROL_CHARS = re.compile(rf"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f{_UNSAVABLE}]")
 
 
 class Unreadable(ValueError):
@@ -40,9 +42,6 @@ def from_bytes(ext: str, data: bytes, shown: str) -> str:
         elif ext == ".docx":
             if not data.startswith(b"PK\x03\x04"):
                 raise ValueError("not a zip")
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                if z.getinfo("word/document.xml").file_size > MAX_DOCX_XML:
-                    raise ValueError("too large")
             text = apply.docx_text(io.BytesIO(data))  # type: ignore[arg-type]
         else:
             if not data.startswith(b"%PDF"):

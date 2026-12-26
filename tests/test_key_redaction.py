@@ -95,7 +95,7 @@ def quoting(monkeypatch):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     state.url = f"http://127.0.0.1:{server.server_address[1]}"
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", state.url)  # where the Claude SDKs call
+    monkeypatch.setattr(ai_adapters, "ANTHROPIC_URL", state.url)
     monkeypatch.setattr(ai_adapters, "GEMINI_URL", state.url)
     yield state
     server.shutdown()

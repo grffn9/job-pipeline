@@ -345,6 +345,7 @@ def web_run(
     key_name: str = "",
     what: str = "",
     timeout: float = 600.0,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """One call with the provider's own web search ("anthropic": the Messages API's search tool;
     "gemini": Google Search grounding), which `model-backends`' tool-free adapters don't offer,
@@ -352,6 +353,7 @@ def web_run(
     return call(
         "web_run",
         timeout=timeout + 15.0,
+        env=env,
         provider=provider,
         key=key,
         model=model,

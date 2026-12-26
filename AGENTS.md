@@ -96,7 +96,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
   `file_lock.locked` holds a file's lock across processes (`.<name>.lock` beside it), from the
   read to the write, for sources.yaml and companies.md (`boards.Finder`, the start-up merge
-  and a scan's tick, `companies.set_checked`) and for companies.json (`CompanyBook._changing`, since a scan process writes it too), and
+  and a scan's tick, `companies.set_checked`), for companies.json (`CompanyBook._changing`, since a scan process writes it too),
+  for answers.json (`Onboarding._changing`) and the prefs and applicant files (`prefs.changing`, all
+  of `from_survey.sync`), since `prefs from-survey` runs beside the page, and
   around each append to the AI usage ledger and its pruning (`ai_usage.Ledger._append`).
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
@@ -208,7 +210,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
   result's `total_cost_usd`, the browser agent's runs too, checked before each job and by `ui.Runs`' `over_cap`); its apply
   agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), with none
-  of the server's own Claude Code settings but the harmless ones in `agent.OWN_CLAUDE_ENV`, and
+  of the server's own Claude Code settings but the harmless ones in `agent.OWN_CLAUDE_ENV`, its
+  Anthropic key goes only to `ai_adapters.ANTHROPIC_URL`, never a server's `ANTHROPIC_BASE_URL`
+  (`tests/test_key_addresses.py`), and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
   the person connected in their AI profile in the portal, with nothing saved or connected here (the
@@ -226,7 +230,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   folder's `account.json`. Every ui request works only on `Handler._ws()`, the signed-in account's
   `ui.Workspace` (built in `cli._ui_workspace`); never reach another account's files.
 - Setup survey (the ui's Profile tab): `onboarding.py` defines the questions as data (`STEPS`),
-  checks and saves each answer to `onboarding/answers.json` plus uploads and the files
+  checks and saves each answer to `onboarding/answers.json` plus uploads (a new one beside the old,
+  `resume-2.<ext>` when the kind is the same, and the old deleted only once the answer is saved) and the files
   attached to experiences (`save_attachment`, deleted once a save drops them) (and the AI drafts:
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`), the scan's job titles and level (`target_for_answers`, a
@@ -336,7 +341,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   survey part is `survey_background.py` (education, skills, experiences; never companies or
   priorities): use it for any AI prompt that needs who the person is, and its `cut` to shorten
   any of that text, so a figure never reaches the AI in half.
-- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Without an `upload_id` its prompts get `_read_background`: `survey_background`, the uploaded resume's and `resume/` text, then contact details, each under its own limit. Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Every prompt holds the posting (`_posting_text`: the request's, else `apply.saved_posting`, else `Workspace.read_posting`), and with none the route answers 409 `posting_missing` and asks nothing (tests that build through the ui stub `posting.read`). Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. A preview's `digest` is of the bytes it read (`Previews.preview`); approve takes it and refuses (409 `packet_changed`) when the files differ, so the page always sends the digest of the preview it shows. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
+- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Without an `upload_id` its prompts get `_read_background`: `survey_background`, the uploaded resume's and `resume/` text, then contact details, each under its own limit. `_call_ai` takes half emoji and other characters no .docx or UTF-8 file can hold (`resume_text.UNSAVABLE`) out of the prompt and of every text in the reply. Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged. Every prompt holds the posting (`_posting_text`: the request's, else `apply.saved_posting`, else `Workspace.read_posting`), and with none the route answers 409 `posting_missing` and asks nothing (tests that build through the ui stub `posting.read`). Its writes refuse (409) while a run is on the packet: `_need_free` before the AI call, then `_writing`, which holds the packet's `.lock` for the write alone and refuses if a piece changed meanwhile; what they replace goes through `apply.replacing`, for undo. A new writing route does the same. A preview's `digest` is of the bytes it read (`Previews.preview`); approve takes it and refuses (409 `packet_changed`) when the files differ, so the page always sends the digest of the preview it shows. Added answers go into answers.md's own bytes (`_with_answers`, over `previews.answer_sections`); `previews.parse_answers` is cleaned for display, never written back.
 - `README.md` is the overview; the reference guides are in `docs/` (one page per topic).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 

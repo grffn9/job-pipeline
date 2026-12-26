@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 from job_pipeline import docx_page, pages, redact
 
 KEEP_DAYS = 30  # a preview not rendered or shown for this long is dropped at the next render
+UNREADABLE = "(This file can't be shown here: download it to read it.)"
 _RENDERING = threading.Lock()  # one render at a time, across every account's Previews
 _PUBLISHING = threading.Lock()  # Windows can reject simultaneous replacement of one target
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -548,9 +549,9 @@ class Previews:
                     layout = docx_page.read(copy)
                     text = _plain_text(docx_page.text(layout), multiline=True)
             except ValueError:
-                pass  # not a readable .docx: shown without its text
+                text = UNREADABLE  # not a readable .docx
             except OSError:
-                read[doc.name] = None
+                text, read[doc.name] = UNREADABLE, None
             documents.append(
                 {
                     "name": doc.name,
