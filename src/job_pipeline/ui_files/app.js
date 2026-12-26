@@ -3290,9 +3290,12 @@ function renderReviewBusy() {
   const words = a ? runWords(a) : r.done || "";
   busy.hidden = !words;
   busy.textContent = words;
-  $("#review-revise").disabled = Boolean(a) || !state.agent;
+  const kept = r.data.kept || ""; // why the AI may not change a job you've applied to
+  $("#review-kept").textContent = kept;
+  $("#review-kept").hidden = !kept;
+  $("#review-revise").disabled = Boolean(a) || !state.agent || Boolean(kept);
   $("#review-revise").title = state.agent ? "" : applyBlocked({ status: "ready" });
-  $("#review-request").disabled = Boolean(a);
+  $("#review-request").disabled = Boolean(a) || Boolean(kept);
   $("#review-undo").disabled = Boolean(a);
   $("#review-remove").disabled = Boolean(a);
   $("#review-add-submit").disabled = Boolean(a) || !state.agent;

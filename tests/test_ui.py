@@ -3977,6 +3977,23 @@ def test_only_a_piece_the_packet_has_can_be_revised(site):
                 {"id": site.ids.ready, "piece": "resume", "request": "x"})[0] == 403  # fmt: skip
 
 
+@pytest.mark.parametrize("status", ["applied", "interviewing", "offer", "rejected"])
+def test_an_applied_jobs_documents_are_not_revised_but_a_change_is_undone(site, status):
+    folder = revised(site)
+    with site.ws.open_db() as db, db.write():
+        db.set_fields(site.ids.ready, status=status)
+    before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+    body = {"id": site.ids.ready, "piece": "resume", "request": "Shorter"}
+    code, _, data = post(site, "/api/review/revise", body)
+    why = f"#{site.ids.ready} is marked {status}, so its documents stay as they are"
+    assert (code, data["error"]) == (409, why)
+    assert site.launch.calls == []
+    assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["kept"] == why
+    assert post(site, "/api/review/undo", {"id": site.ids.ready, "piece": "resume"})[0] == 200
+    assert apply.docx_text(folder / "4_Acme_AI_Resume.docx") == "Jane Doe\nBefore."
+
+
 def set_ai_rule(site, job_id, rule):
     with site.ws.open_db() as db:
         db.set_ai_rule(job_id, rule)

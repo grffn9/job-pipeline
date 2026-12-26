@@ -38,6 +38,7 @@ uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the age
 uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 uv run job-pipeline revise 12 answers --add --request "Why now?"   # draft more essay questions after the answers
+                                               # (--request alone is refused once the job is marked applied; --undo isn't)
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --account you@example.com   # prefs + applicant from the survey

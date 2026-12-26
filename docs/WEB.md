@@ -175,8 +175,9 @@ The review's own packet builder (build or tailor the packet, revise a piece, ans
 keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
 does; approving covers only the version the review shows, so a packet that changed since is not
 approved and the review shows the new version to read first. For a job you
-have marked applied, or moved further on, the builder changes none of the packet's documents and
-says so.
+have marked applied, or moved further on, the builder and **Revise with AI** change none of the
+packet's documents and say so, also when you mark it while the AI is still working on a change.
+**Undo last change** still works, to take back an earlier one.
 It writes for the job's posting: the one saved in the packet, else the one it reads again from the
 job's link, and when neither can be read it says so and writes nothing.
 Its **Revise
