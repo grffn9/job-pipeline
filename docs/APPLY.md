@@ -327,11 +327,15 @@ What it fills:
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
   states. One that asks "authorized to work without the need for sponsorship?" or "can you work
   without sponsorship?" is answered yes only when you are authorized and won't need
-  sponsorship, and left when either answer is missing; other questions that ask both at once
-  are left, and so is one that asks whether you need a work permit or authorization. The
-  answers are for the job's country: check them on each form.
+  sponsorship, and left when either answer is missing. Only plain questions it recognizes whole
+  are answered. Any other is left for you: one that asks both at once, whether you need a work
+  permit, what kind of authorization you hold (temporary, tied to an employer, expiring), or
+  whether you need sponsorship today when your profile says you will need it, and one put as a
+  statement or in the negative ("I do not require sponsorship"). The answers are for the job's
+  country: check them on each form.
 - A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
-  about relocation assistance or where you live now are left for you.
+  about relocation assistance or where you live now, or with conditions ("at your own expense"),
+  are left for you.
 
 What it never does:
 
