@@ -170,7 +170,15 @@ told not to repeat, with each new one's length against its limit (`job-pipeline 
 --add --request "..."`), and **Undo last change** takes them back off. Neither works while a run is working on the packet.
 The review's own packet builder (build or tailor the packet, revise a piece, answer your questions)
 keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
-does; a job you have marked applied, or moved further on, keeps the packet it has.
+does; approving covers only the version the review shows, so a packet that changed since is not
+approved and the review shows the new version to read first; a job you have marked applied, or moved further on, keeps the packet it has.
+It writes for the job's posting: the one saved in the packet, else the one it reads again from the
+job's link, and when neither can be read it says so and writes nothing.
+Its **Revise
+packet** rebuilds a resume or cover letter from its text, so the document's formatting is replaced
+(the page says so first), while **Revise with AI** edits the document itself. The text of the
+page header is kept, and changed only when your notes ask for it; a header it can't keep (page
+numbers, or one that changes between sections) is refused and the document stays as it is.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay
@@ -563,7 +571,9 @@ any answer after that, or commute tiers drafted later, updates them):
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email,
   `location` from your basics' city and state (no ZIP; nothing when the basics give no home), the
   links you gave, the work-authorization questions you answered yes or no, and `relocate` when
-  you said whether you'd move (not when you picked "Not sure").
+  you said whether you'd move (not when you picked "Not sure"). Clearing one of these answers
+  later takes the value the survey wrote back out, so it is yours to answer on each form again; a
+  value you wrote or changed in the file yourself stays.
 
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values (old → new)

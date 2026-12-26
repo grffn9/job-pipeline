@@ -5,7 +5,8 @@ import json
 import pytest
 import yaml
 
-from job_pipeline import applicant, from_survey
+from job_pipeline import applicant, fill, from_survey
+from job_pipeline.forms import Field
 from job_pipeline.onboarding import Onboarding
 from job_pipeline.prefs import load_prefs
 
@@ -313,6 +314,155 @@ def test_an_unsure_relocation_answer_leaves_relocate_out(files):
     sync(files)
     assert applicant.load(person).relocate is None
     assert "relocate" not in person.read_text(encoding="utf-8")
+
+
+# --- answers cleared after a sync wrote them ---
+
+
+def answer_all(files):
+    """The optional applicant answers all given, and written by a sync."""
+    store, _, person = files
+    store.answer("authorization", {"authorized": True, "sponsorship": False})
+    store.answer("location", {"relocate": True})
+    store.answer("links", LINKS | {"github": "https://github.com/ada"})
+    assert person in sync(files).written
+
+
+def clear_all(files):
+    store, _, _ = files
+    store.answer("authorization", {"authorized": None, "sponsorship": None})
+    store.answer("location", {"relocate": None})
+    store.answer("links", dict.fromkeys(LINKS, ""))
+
+
+def test_clearing_answers_takes_out_the_values_the_survey_wrote(files):
+    store, _, person = files
+    answer_all(files)
+    clear_all(files)
+    result = sync(files)
+    assert result.written == [person] and result.conflicts == []
+    assert changes(result, person) == {
+        "links.linkedin": ("https://www.linkedin.com/in/ada", None),
+        "links.github": ("https://github.com/ada", None),
+        "links.website": ("https://ada.dev", None),
+        "work_authorization.authorized": (True, None),
+        "work_authorization.sponsorship": (False, None),
+        "relocate": (True, None),
+    }
+    data = yaml.safe_load(person.read_text(encoding="utf-8"))
+    assert not {"links", "work_authorization", "relocate"} & set(data)
+    a = applicant.load(person)
+    assert (a.links, a.authorized, a.sponsorship, a.relocate) == ({}, None, None, None)
+    assert a.full_name == "Ada Lovelace" and a.location == "Boston, MA"
+    assert "relocate" not in store.synced()["wrote"]["applicant"]
+    assert sync(files).changes == []
+
+
+def test_clearing_some_answers_keeps_the_others_and_the_files_comments(files):
+    store, _, person = files
+    answer_all(files)
+    text = person.read_text(encoding="utf-8")
+    text = text.replace("links:\n", "# where I am online\nlinks:\n  # my own note\n")
+    text = text.replace("  website:", "  twitter: https://x.com/ada  # typed in\n  website:")
+    text = text.replace("relocate:", "# moving\nrelocate:")
+    person.write_text("# mine\nphone: '555'\n" + text, encoding="utf-8")
+    store.answer("authorization", {"authorized": True, "sponsorship": None})
+    store.answer("location", {"relocate": None})
+    store.answer("links", LINKS)  # no GitHub
+    assert sync(files).written == [person]
+    after = person.read_text(encoding="utf-8")
+    gone = ("  github:", "  sponsorship:", "relocate:")
+    kept = [line for line in text.splitlines() if not line.startswith(gone)]
+    assert after.splitlines() == ["# mine", "phone: '555'", *kept]
+
+
+def test_clearing_an_answer_keeps_a_value_changed_or_typed_in_by_hand(files):
+    store, _, person = files
+    store.answer("links", LINKS)
+    store.answer("location", {"relocate": True})
+    sync(files)
+    text = person.read_text(encoding="utf-8")
+    text = text.replace("relocate: true", "relocate: false  # not now")
+    text = text.replace("https://ada.dev", "https://ada.example")
+    text = text.replace("links:\n", "links:\n  github: https://github.com/ada\n")
+    person.write_text(text, encoding="utf-8")
+    clear_all(files)
+    for force in (False, True):  # "Use my answers instead" has no answer to use here
+        sync(files, force=force)
+        a = applicant.load(person)
+        assert a.relocate is False and a.authorized is None
+        assert a.links == {"github": "https://github.com/ada", "website": "https://ada.example"}
+    assert "relocate: false  # not now" in person.read_text(encoding="utf-8")
+
+
+def test_a_hand_written_value_an_answer_only_matched_stays_once_it_is_cleared(files):
+    store, _, person = files
+    person.write_text(HAND_PERSON + "relocate: yes\n", encoding="utf-8")
+    store.answer("location", {"relocate": True})
+    assert person in sync(files).written  # fills in the rest
+    store.answer("location", {"relocate": None})
+    sync(files)
+    assert applicant.load(person).relocate is True
+
+
+def test_a_value_changed_by_hand_and_back_is_the_persons(files):
+    store, _, person = files
+    store.answer("location", {"relocate": True})
+    sync(files)
+    text = person.read_text(encoding="utf-8")
+    person.write_text(text.replace("relocate: true", "relocate: false"), encoding="utf-8")
+    store.answer("location", {"relocate": None})
+    assert sync(files).changes == []  # nothing to write, but the value is no longer the survey's
+    person.write_text(text, encoding="utf-8")
+    assert sync(files).changes == []
+    assert applicant.load(person).relocate is True
+
+
+def test_a_cleared_answer_given_again_is_written_and_cleared_again(files):
+    store, _, person = files
+    answer_all(files)
+    clear_all(files)
+    sync(files)
+    answer_all(files)
+    assert applicant.load(person).relocate is True
+    clear_all(files)
+    assert sync(files).written == [person]
+    assert applicant.load(person).relocate is None
+
+
+def test_a_dry_run_lists_a_cleared_value_and_leaves_it(files):
+    store, _, person = files
+    answer_all(files)
+    clear_all(files)
+    before, record = person.read_bytes(), store.synced()
+    result = sync(files, dry_run=True)
+    assert changes(result, person)["relocate"] == (True, None) and result.written == []
+    assert person.read_bytes() == before and store.synced() == record
+
+
+def test_a_form_leaves_a_cleared_answer_to_the_person(files, tmp_path):
+    _, _, person = files
+    questions = {
+        "authorized": "Are you legally authorized to work in the United States?",
+        "sponsorship": "Do you require visa sponsorship?",
+        "relocate": "Are you willing to relocate?",
+    }
+    fields = [Field(label, "choice", True, key) for key, label in questions.items()]
+    fields.append(Field("GitHub", "short", True, "github"))
+
+    def planned():
+        resume = tmp_path / "resume.docx"
+        p = fill.plan("greenhouse", fields, applicant.load(person), resume, None)
+        return {s.key: s.value for s in p.steps if s.key in {f.key for f in fields}}, p.left
+
+    answer_all(files)
+    assert planned()[0] == {"authorized": "Yes", "sponsorship": "No", "relocate": "Yes",
+                            "github": "https://github.com/ada"}  # fmt: skip
+    clear_all(files)
+    sync(files)
+    steps, left = planned()
+    assert steps == {}
+    assert [label for label, _ in left] == [*questions.values(), "GitHub"]
 
 
 def test_a_hand_written_workplace_filter_is_held_unless_forced_keeping_other_filters(files):

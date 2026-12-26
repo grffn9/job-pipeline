@@ -91,6 +91,10 @@ OWN_PROVIDER_VAR = "JOB_PIPELINE_OWN_PROVIDER"
 # Where Claude Code reaches Claude through OpenRouter: an account connected to OpenRouter alone
 # signs its apply agent in there, with that key as ANTHROPIC_AUTH_TOKEN.
 OPENROUTER_ANTHROPIC_URL = "https://openrouter.ai/api"
+CLAUDE_FOLDER_VAR = "CLAUDE_CONFIG_DIR"  # Claude Code's folder, which holds a plan's sign-in
+# Claude Code's own settings: among them every key, token, address, provider and model name that
+# would win over the sign-in in its folder.
+CLAUDE_VAR_PREFIXES = ("ANTHROPIC_", "CLAUDE_")
 
 
 def own_keys(environ=None) -> dict[str, str] | None:
@@ -102,13 +106,20 @@ def own_keys(environ=None) -> dict[str, str] | None:
 
 
 def own_logins(environ=None) -> dict[str, dict[str, str]] | None:
-    """The plans this run on an account's own AI signed in to, {cli: {}}: the run's own
-    environment already points each CLI at the account's login. None off its own AI."""
+    """The plans this run on an account's own AI signed in to, by CLI: Claude's with its
+    CLAUDE_CONFIG_DIR, which marks a call as on that plan (claude_plan_env), and left out with no
+    folder, since claude would then use the server's own sign-in; Copilot's empty, as the run's
+    environment already holds its token. None off its own AI."""
     env = os.environ if environ is None else environ
     if own_keys(env) is None:
         return None
-    names = (env.get(OWN_LOGINS_VAR) or "").split(",")
-    return {n.strip(): {} for n in names if n.strip() in ("claude", "copilot")}
+    names = {n.strip() for n in (env.get(OWN_LOGINS_VAR) or "").split(",")}
+    logins: dict[str, dict[str, str]] = {}
+    if "claude" in names and (folder := (env.get(CLAUDE_FOLDER_VAR) or "").strip()):
+        logins["claude"] = {CLAUDE_FOLDER_VAR: folder}
+    if "copilot" in names:
+        logins["copilot"] = {}
+    return logins
 
 
 def own_provider(environ=None) -> str | None:
@@ -267,6 +278,23 @@ def cli_env(keep: tuple[str, ...] = (), environ=None) -> dict[str, str]:
         for k, v in service_tokens.without(env).items()
         if k.upper() not in drop and (v.strip() or k.upper() not in BLANK_SIGN_INS)
     }
+
+
+def claude_plan_env(login: Mapping[str, str] | None, environ=None) -> dict[str, str] | None:
+    """The environment for a claude call on an account's own Claude plan (login, which names its
+    folder: accounts.Credential.logins, own_logins): cli_env with that folder as Claude Code's
+    only setting. The run may hold others, such as the OpenRouter key and address its packet
+    agent signs in with, which claude would use and bill instead of the plan. None when login
+    names no folder: the server's own claude."""
+    folder = ((login or {}).get(CLAUDE_FOLDER_VAR) or "").strip()
+    if not folder:
+        return None
+    env = {
+        k: v
+        for k, v in cli_env(environ=environ).items()
+        if not k.upper().startswith(CLAUDE_VAR_PREFIXES)
+    }
+    return env | {CLAUDE_FOLDER_VAR: folder}
 
 
 BACKENDS = ("copilot", "gemini", "claude")
@@ -450,7 +478,9 @@ class Backend:
             raise LLMError(f"{self.name} backend doesn't browse")
         cmd = self._cmd(web)
         files = AGY_FILES if AGY_AGENT in cmd else GEMINI_FILES if GEMINI_POLICY in cmd else None
-        env = cli_env(keep=("GEMINI_API_KEY",) if self.name == "gemini" else ())
+        env = claude_plan_env(self.env) if self.name == "claude" else None
+        if env is None:
+            env = cli_env(keep=("GEMINI_API_KEY",) if self.name == "gemini" else ())
         for name, value in (self.env or {}).items():
             env = {k: v for k, v in env.items() if k.upper() != name.upper()}
             if value:
@@ -627,6 +657,11 @@ def _pick(chunk: list[Job], answer) -> Job | None:
     return chunk[n] if n is not None and 0 <= n < len(chunk) else None
 
 
+# The classifier's counterpart of match.MEMBER_OF_STAFF_RE.
+_MEMBER_OF_STAFF = (
+    "'Member of Technical Staff' (MTS) is a title used at every level, not a staff-level one: "
+    "judge it by its other words and the description, and as unlabelled when they don't say"
+)
 _AI_SCREEN = (
     "You screen job postings for an early-career candidate (new grad, 0-3 years).\n"
     f"Target roles: {TARGET_ROLES}\n\n"
@@ -636,7 +671,8 @@ _AI_SCREEN = (
     "applied, not sales/account roles, not generic SWE with no AI/ML focus, not data "
     "analyst, not hardware unless ML-focused.\n"
     "- level: 'entry' (new grad / 0-2 yrs / I / Associate), 'mid' (II / 2-4 yrs, or "
-    "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'.\n"
+    "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'. "
+    f"{_MEMBER_OF_STAFF}.\n"
     f"- category: one of {list(CATEGORIES)}.\n\n"
     'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
     '"category": "FDE"}]\n\n'
@@ -671,7 +707,8 @@ def _target_screen(target: match.Target) -> str:
         "close to one (the same work under another name), not one that only shares a word.\n"
         "- level: 'intern' (internship / co-op), 'entry' (new grad / 0-2 yrs / I / "
         "Associate), 'mid' (II / 2-5 yrs, or unlabelled), 'senior' (5+ yrs, senior/staff/"
-        "principal), 'lead' (lead, people manager, director or above).\n"
+        "principal), 'lead' (lead, people manager, director or above). "
+        f"{_MEMBER_OF_STAFF}.\n"
         + category
         + 'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
         f'"category": "{first}"}}]\n\n'
@@ -957,7 +994,8 @@ _AI_SEARCH = (
     "applied AI, ML engineer, LLM, generative AI, AI automation. "
 )
 _AI_LEVELS = (
-    "Include entry and mid level; skip internships and senior/staff/principal/lead/manager roles."
+    "Include entry and mid level; skip internships and senior/staff/principal/lead/manager roles. "
+    f"{_MEMBER_OF_STAFF}."
 )
 
 
@@ -977,7 +1015,7 @@ def scan_site(
                 f"Look for roles matching: {_roles(target)}, and roles very close to them.\n"
                 "Search the site for those job titles. "
             )
-        levels = f"Only include postings that suit {_level_wanted(target)}."
+        levels = f"Only include postings that suit {_level_wanted(target)}. {_MEMBER_OF_STAFF}."
     prompt = (
         f"Find open job postings at {company} on its official careers site: {careers_url}\n"
         f"{hint}\n"

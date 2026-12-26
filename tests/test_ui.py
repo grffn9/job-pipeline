@@ -10749,8 +10749,11 @@ def test_interview_prep_reads_the_posting_and_the_accounts_own_profile(interview
 # --- packet approval gates the archive download ---
 
 
-def approve(site, job_id=None):
-    return post(site, "/api/review/approve", {"job_id": job_id or site.ids.ready})
+def approve(site, job_id=None, **extra):
+    """Approve the packet as its preview shows it now."""
+    job_id = job_id or site.ids.ready
+    shown = call(site, "GET", f"/api/review/preview?job_id={job_id}")[2]
+    return post(site, "/api/review/approve", {"job_id": job_id, "digest": shown["digest"], **extra})
 
 
 def test_an_unapproved_packet_archive_is_refused_then_downloads_once_approved(site):
@@ -10794,9 +10797,7 @@ def test_a_change_to_an_approved_packet_blocks_its_download_again(site):
 
 def test_approving_records_the_signed_in_account_not_what_the_page_sent(site):
     packet(site)
-    status, _, data = post(
-        site, "/api/review/approve", {"job_id": site.ids.ready, "approved_by": "someone else"}
-    )
+    status, _, data = approve(site, approved_by="someone else")
     assert status == 200 and data["approval"]["approved_by"] != "someone else"
 
 

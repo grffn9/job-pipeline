@@ -264,11 +264,102 @@ def test_needing_a_permit_and_unclear_sponsorship_questions_are_left(label, stat
         ("This role requires work authorization. Are you authorized to work in the US?", "Yes"),
         ("Do you require sponsorship?", "No"),
         ("Will you need visa sponsorship to work in the US?", "No"),
+        ("Are you legally authorized to work in the United States?", "Yes"),
+        ("Are you currently eligible to legally work in the U.S.? *", "Yes"),
+        ("Are you authorized to work in the country where this role is based?", "Yes"),
+        ("Do you have the legal right to work in the United Kingdom?", "Yes"),
+        ("Work Authorization: Are you authorized to work in Canada? Please select one.", "Yes"),
+        ("Acme does not offer sponsorship. Are you authorized to work in the US?", "Yes"),
+        ("Will you require sponsorship?", "No"),
+        ("Will you now or in the future require visa sponsorship?", "No"),
+        ("Do you now, or will you in the future, require sponsorship to work in the US?", "No"),
+        ("Will you require sponsorship now or at any time in the future?", "No"),
+        (
+            "Will you now or in the future require sponsorship for employment visa status "
+            "(e.g., H-1B visa status)?",
+            "No",
+        ),
+        ("Do you need sponsorship (e.g. H-1B)? If yes, please tell us more.", "No"),
+        ("Do you currently require sponsorship?", "No"),
+        ("Do you require sponsorship now or will you in the future?", "No"),
+        ("Will you require sponsorship by an employer to continue working in the US?", "No"),
+        ("Will you in the future need sponsorship for an employment-based visa?", "No"),
     ],
 )
 def test_having_authorization_or_needing_sponsorship_gets_the_stated_answer(label, answer):
     p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], ADA, RESUME, None)
     assert p.steps == [Step("q", label, "choice", answer)]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Do you hold temporary work authorization (e.g. OPT or CPT)?",
+        "Is your work authorization tied to a specific employer?",
+        "Does your work authorization have an expiration date?",
+        "Are there any restrictions on your right to work in the US?",
+        "I am not authorized to work in the United States",
+        "Are you unable to relocate?",
+        "This role does not offer sponsorship. Is that OK?",
+        "I do not require visa sponsorship",
+        # near variants
+        "Are you not authorized to work in the US?",
+        "Aren't you authorized to work in the US?",
+        "Do you lack work authorization?",
+        "Are you currently authorized to work in the US on a visa?",
+        "Are you currently on a visa that requires sponsorship?",
+        "Are you authorized to work in the US as a US citizen or green card holder?",
+        "Are you authorized to work in the US for any employer?",
+        "Are you authorized to work in the US indefinitely?",
+        "Are you authorized to work in the US until your OPT ends?",
+        "Do you have unrestricted work authorization?",
+        "Do you have a work permit that expires within a year?",
+        "Are you authorized to work in the country where you live?",
+        "Are you authorized to work in the US? If you are on OPT, select No.",
+        "Are you authorized to work in the US? Will you require sponsorship?",
+        "Will you not require sponsorship?",
+        "Do you no longer require sponsorship?",
+        "Have you ever required visa sponsorship?",
+        "Does your current employer sponsor your visa?",
+        "Are you okay with us not offering sponsorship?",
+        "Will you require sponsorship within the next two years?",
+        "I am not willing to relocate",
+        "Are you not open to relocation?",
+        "Are you willing to relocate at your own expense?",
+        "Are you willing to relocate to New York within 30 days?",
+        "Have you relocated in the past year?",
+        "Would relocating be a problem for you?",
+    ],
+)
+@pytest.mark.parametrize("stated", [True, False])
+def test_questions_the_profile_does_not_plainly_answer_are_left(label, stated):
+    person = Applicant(
+        "A", "B", "a@b.co", authorized=stated, sponsorship=not stated, relocate=stated
+    )
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
+    assert p.steps == []
+    assert "yours to answer" in dict(p.left)[label]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Do you currently require sponsorship?",
+        "Can you currently work in the US without sponsorship?",
+    ],
+)
+def test_needing_sponsorship_today_is_left_when_it_may_only_be_needed_later(label):
+    person = Applicant("A", "B", "a@b.co", authorized=True, sponsorship=True)
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
+    assert p.steps == []
+    assert "yours to answer" in dict(p.left)[label]
+
+
+def test_a_sponsorship_question_about_now_or_later_is_yes_for_someone_who_will_need_it():
+    label = "Will you now or in the future require visa sponsorship?"
+    person = Applicant("A", "B", "a@b.co", authorized=True, sponsorship=True)
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
+    assert p.steps == [Step("q", label, "choice", "Yes")]
 
 
 def test_portfolio_and_website_questions_use_either_link():
@@ -464,6 +555,8 @@ STAYER = Applicant("Ada", "Lovelace", "ada@example.com", relocate=False)
         "Would you be open to relocating for this role?",
         "Are you open to relocation?",
         "Are you willing to relocate to San Francisco, CA?",
+        "Are you able to relocate for this role if needed?",
+        "Would you be willing to relocate to the Bay Area for this position?",
     ],
 )
 def test_a_willing_to_relocate_question_gets_the_stated_answer(label):

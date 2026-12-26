@@ -490,12 +490,13 @@ REVIEW = {
 }  # fmt: skip
 
 
-def packet_preview(approved):
+def packet_preview(approved, digest="first", text="Jane <b>Doe</b>"):
     return {
         "packet": "12_Acme",
+        "digest": digest,
         "approved": approved,
         "documents": [
-            {"name": "12_Acme_Resume.docx", "kind": "resume", "text": "Jane <b>Doe</b>"},
+            {"name": "12_Acme_Resume.docx", "kind": "resume", "text": text},
         ],
         "answers": {
             "present": True,
@@ -544,7 +545,7 @@ def test_approving_enables_the_archive_download():
     out["/api/review/preview?job_id=12"] = [packet_preview(False), packet_preview(True)]
     shown = run_page(out, actions=[{"click": "review", "id": 12}, "approve"])
     sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/approve"]
-    assert sent == [{"job_id": 12}]
+    assert sent == [{"job_id": 12, "digest": "first"}]  # the version shown
     assert shown["reviewApprove"]["disabled"]  # approved: nothing more to press
     assert shown["reviewZip"]["href"] == "/api/review/12/packet.zip"
 
@@ -4182,6 +4183,25 @@ def test_packet_ai_actions_show_the_setup_prompt_linking_to_the_account(route, a
     assert shown["banner"] == ""
 
 
+@pytest.mark.parametrize(
+    "route, actions, shown_in",
+    [
+        ("/api/review/generate", ["generate-packet"], "packetBuild"),
+        ("/api/review/questions", [{"question": "Why?"}, "answer-questions"], "packetBuild"),
+        ("/api/review/revise", [{"packetRevise": "Shorter"}], "packetRevise"),
+    ],
+)
+def test_a_packet_action_with_no_posting_to_read_says_so(route, actions, shown_in):
+    missing = {"error": "this job's posting couldn't be read", "code": "posting_missing"}
+    shown = run_page(
+        review_views(),
+        actions=[OPEN_REVIEW, *actions],
+        statuses={route: {"status": 409, "body": missing}},
+    )
+    assert "this job's posting couldn't be read" in shown[shown_in]["error"]
+    assert shown["aiSetups"]["packet-ai-setup"]["shown"] is False
+
+
 def test_a_packet_failure_that_is_not_setup_shows_its_error_not_the_prompt():
     shown = run_page(
         review_views(),
@@ -4758,6 +4778,18 @@ def test_the_same_jobs_review_opened_again_keeps_its_packet_notes_and_details():
 REVISE, APPROVE = "/api/review/revise", "/api/review/approve"
 
 
+def test_the_packet_revision_form_says_first_that_formatting_is_replaced():
+    form = INDEX.read_text(encoding="utf-8").partition('id="packet-revise-form"')[2]
+    form = form.partition("</form>")[0]
+    note, _, submit = form.partition('id="packet-revise-submit"')
+    tag, _, words = note.partition('id="packet-revise-note"')[2].partition(">")
+    assert "hidden" not in tag
+    words = " ".join(words.partition("</p>")[0].split())
+    assert "its formatting is replaced" in words
+    assert "Revise with AI above, which edits the document itself" in words
+    assert 'aria-describedby="packet-revise-note"' in submit
+
+
 def _packet_buttons_off(shown: dict) -> list[bool]:
     return [shown["packetRevise"]["disabled"], shown["reviewApprove"]["disabled"]]
 
@@ -4795,6 +4827,72 @@ def test_a_failed_approval_can_be_tried_again():
     )
     assert "busy" in shown["banner"]
     assert _packet_buttons_off(shown) == [False, False]
+
+
+NEW = {"digest": "second", "text": "A resume nobody has read"}
+
+
+def test_approving_a_packet_that_changed_shows_the_new_version_to_read_first():
+    page = review_views()
+    preview = "/api/review/preview?job_id=12"
+    page[preview] = [packet_preview(False), packet_preview(False, **NEW)]
+    refused = {"status": 409, "body": {"error": "it changed", "code": "packet_changed"}}
+    shown = run_page(page, statuses={APPROVE: refused}, actions=[OPEN_REVIEW, "approve"])
+    assert "it changed" in shown["banner"]
+    assert NEW["text"] in shown["packetPreview"]
+    assert shown["reviewZip"]["disabled"] and _packet_buttons_off(shown) == [False, False]
+
+
+@pytest.mark.parametrize(
+    "route, press",
+    [
+        ("/api/review/generate", ["generate-packet"]),
+        ("/api/review/questions", [{"question": "Why?"}, "answer-questions"]),
+    ],
+)
+def test_a_review_opened_again_shows_the_packet_its_request_then_built(route, press):
+    page = _two_reviews()
+    preview = "/api/review/preview?job_id=12"
+    first, new = packet_preview(False), packet_preview(False, **NEW)
+    page[route] = new | {"unanswered": ["Why?"]}
+    page[preview] = [first, first, new]
+    page["/api/review/12"] = [REVIEW, REVIEW, REVIEW | {"title": "Rebuilt"}]
+    back = [OPEN_REVIEW, *press, {"press": "review-done"}, OPEN_REVIEW, release(route, 1)]
+    shown = run_page(page, held=[route], actions=[*back, "approve"])
+    assert shown["review"]["title"].endswith("Rebuilt")
+    assert NEW["text"] in shown["packetPreview"]
+    sent = [c["body"] for c in shown["calls"] if c["path"] == APPROVE]
+    assert sent == [{"job_id": 12, "digest": "second"}]
+    # another job's review open by then is left alone
+    away = [OPEN_REVIEW, *press, {"click": "review", "id": 13}, release(route, 1)]
+    shown = run_page(page, held=[route], actions=away)
+    assert shown["review"]["title"].startswith("#13 ") and requested(shown, "/api/review/12") == 1
+
+
+def test_a_failed_build_says_why_in_its_review_opened_again():
+    route = "/api/review/generate"
+    back = [OPEN_REVIEW, "generate-packet", {"press": "review-done"}, OPEN_REVIEW]
+    shown = run_page(
+        review_views(),
+        held=[route],
+        statuses={route: {"status": 502, "body": {"error": "the AI's reply wasn't usable"}}},
+        actions=[*back, release(route, 1)],
+    )
+    assert "the AI's reply wasn't usable" in shown["packetBuild"]["error"]
+
+
+def test_approve_sends_the_version_shown_while_a_newer_one_is_still_loading():
+    page = review_views()
+    page["/api/review/preview?job_id=12"] = [packet_preview(False), packet_preview(False, **NEW)]
+    page["/api/review/generate"] = packet_preview(False, **NEW)
+    shown = run_page(
+        page,
+        held=["/api/review/12"],
+        actions=[OPEN_REVIEW, release("/api/review/12", 1), "generate-packet", "approve"],
+    )
+    assert NEW["text"] not in shown["packetPreview"]
+    sent = [c["body"] for c in shown["calls"] if c["path"] == APPROVE]
+    assert sent == [{"job_id": 12, "digest": "first"}]
 
 
 def test_a_packet_revision_still_out_blocks_only_its_own_jobs_review():

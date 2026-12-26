@@ -2065,7 +2065,7 @@ async function openReview(job) {
       answering: false, // a questions request is out
       questions: (state.questionDrafts[job.id] ||= []), // this job's own questions, until answered
     };
-    await loadPacket(r);
+    r.packet = await loadPacket(r.id);
     if (asked !== reviewsAsked) return;
     state.review = r;
     resetPacketBuild(r);
@@ -2093,10 +2093,12 @@ async function reloadReview() {
   try {
     const data = await api(`/api/review/${r.id}`);
     if (!current()) return; // closed, another opened or this one reloaded again meanwhile
-    r.data = data;
-    r.pdfs = currentPdfs(r.pdfs, data.pieces);
-    await loadPacket(r);
+    const packet = await loadPacket(r.id);
     if (!current()) return;
+    // all at once, and drawn below: Approve covers r.packet, so it is always the one shown
+    r.data = data;
+    r.packet = packet;
+    r.pdfs = currentPdfs(r.pdfs, data.pieces);
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
   } catch (e) {
@@ -2353,6 +2355,12 @@ function addPacketQuestion() {
   renderPacketBuild(r);
 }
 
+// Whether the review open now is that job's, though it may have been closed and opened again
+// since a request was sent: it then shows the packet the request replaced, so it reloads too.
+function reviewOpenFor(id) {
+  return Boolean(state.review) && state.review.id === id;
+}
+
 // Build the packet: tailor the upload, or generate from the profile.
 async function buildPacket() {
   const r = state.review;
@@ -2370,12 +2378,11 @@ async function buildPacket() {
   try {
     const body = { job_id: r.id };
     if (tailor) body.upload_id = r.upload.upload_id;
-    const data = await api(tailor ? "/api/review/tailor" : "/api/review/generate", body);
-    if (state.review !== r) return;
-    r.packet = data;
+    await api(tailor ? "/api/review/tailor" : "/api/review/generate", body);
+    if (!reviewOpenFor(r.id)) return;
     await reloadReview();
   } catch (e) {
-    if (state.review !== r) return; // another job's review is open now: its page isn't touched
+    if (!reviewOpenFor(r.id)) return; // another job's review is open now: its page isn't touched
     if (!aiSetupFailure("packet-ai-setup", e)) packetBuildError(`Couldn't build the packet: ${e.message}`);
   } finally {
     r.building = false;
@@ -2400,15 +2407,14 @@ async function answerQuestions() {
     const body = { job_id: r.id, questions };
     if ($("#packet-source").value === "upload" && r.upload && !r.uploading) body.upload_id = r.upload.upload_id;
     const data = await api("/api/review/questions", body);
-    if (state.review !== r) return;
-    r.packet = data;
+    if (!reviewOpenFor(r.id)) return;
     await reloadReview();
-    if (state.review !== r) return; // another job's review opened during the reload
+    if (!reviewOpenFor(r.id)) return; // another job's review opened during the reload
     if (data.unanswered && data.unanswered.length) {
       packetBuildError(`No answer was written for: ${data.unanswered.join("; ")}`);
     }
   } catch (e) {
-    if (state.review !== r) return;
+    if (!reviewOpenFor(r.id)) return;
     if (!aiSetupFailure("packet-ai-setup", e)) packetBuildError(`Couldn't answer the questions: ${e.message}`);
   } finally {
     r.answering = false;
@@ -2417,11 +2423,11 @@ async function answerQuestions() {
 }
 
 // The packet's plain-text preview and its approval: the archive downloads only once approved.
-async function loadPacket(r) {
+async function loadPacket(id) {
   try {
-    r.packet = await api(`/api/review/preview?job_id=${r.id}`);
+    return await api(`/api/review/preview?job_id=${id}`);
   } catch {
-    r.packet = null; // no preview to approve: the archive stays off
+    return null; // no preview to approve: the archive stays off
   }
 }
 
@@ -2476,12 +2482,11 @@ async function approvePacket() {
   if (!r || state.packetBusy.has(r.id)) return;
   setPacketBusy(r.id, true);
   try {
-    await api("/api/review/approve", { job_id: r.id });
-    const open = state.review;
-    if (!open || open.id !== r.id) return;
-    await loadPacket(open);
-    renderReview();
+    // the digest of the preview shown: the server refuses (409) if the files differ from it
+    await api("/api/review/approve", { job_id: r.id, digest: r.packet ? r.packet.digest : "" });
+    if (reviewOpenFor(r.id)) await reloadReview();
   } catch (e) {
+    if (e.status === 409 && reviewOpenFor(r.id)) await reloadReview(); // show the new version
     showError(`Couldn't approve #${r.id}'s packet: ${e.message}`);
   } finally {
     setPacketBusy(r.id, false);

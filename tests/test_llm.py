@@ -13,6 +13,7 @@ import pytest
 
 from job_pipeline import culture, llm
 from job_pipeline.comp import Pay
+from job_pipeline.match import Target
 from job_pipeline.models import Job
 
 UNCLEAR = "Candidates may need a security clearance for some customer work."
@@ -194,6 +195,18 @@ def test_scan_site_prompt_asks_for_workplace_pay_and_clearance_while_browsing():
     for key in ('"workplace"', '"pay"', '"clearance"', '"interval"', '"currency"'):
         assert key in prompt
     assert backend.web == [True]
+
+
+@pytest.mark.parametrize("target", [None, Target((), "entry"), Target(("Accountant",), "mid")])
+def test_the_ai_is_told_member_of_technical_staff_is_no_staff_level(target):
+    said = "'Member of Technical Staff' (MTS) is a title used at every level"
+    title = "Member of Technical Staff, Machine Learning"
+    screen = FakeBackend([{"id": 0, "match": True, "level": "mid", "category": "ML Engineer"}])
+    kept = llm.classify([Job("Acme", title, "https://x/1")], screen, target=target)
+    assert [j.title for j in kept] == [title]
+    site = FakeBackend([])
+    llm.scan_site("Acme", "https://careers.acme.com", site, target=target)
+    assert said in screen.prompts[0] and said in site.prompts[0]
 
 
 def test_scan_site_asks_for_and_sets_each_postings_culture_score():
@@ -1541,3 +1554,20 @@ def test_a_cli_on_an_accounts_own_login_gets_it_and_none_of_the_servers(monkeypa
     llm.Backend("claude", env=login).run("p")
     assert seen["env"]["CLAUDE_CONFIG_DIR"] == "/profiles/pat/claude-login"
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen["env"]  # "" removes it
+
+
+def test_a_claude_plans_environment_has_none_of_claudes_other_settings():
+    environ = {
+        "PATH": "/bin",
+        "claude_config_dir": "/owner/.claude",  # Windows compares names in any case
+        "ANTHROPIC_API_KEY": "a",
+        "ANTHROPIC_AUTH_TOKEN": "t",
+        "Anthropic_Base_Url": "https://elsewhere.example",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "anthropic/claude-opus",
+        "CLAUDE_CODE_OAUTH_TOKEN": "o",
+        "CLAUDE_CODE_USE_VERTEX": "1",
+        "OPENROUTER_API_KEY": "r",
+    }
+    login = {"CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+    assert llm.claude_plan_env(login, environ) == {"PATH": "/bin"} | login
+    assert llm.claude_plan_env({}, environ) is None  # the server's own claude

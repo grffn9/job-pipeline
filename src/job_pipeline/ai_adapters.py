@@ -23,7 +23,7 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 
 from . import http, model_backends, redact  # noqa: F401  (verifies TLS with the OS trust store)
-from .llm import Backend, LLMError
+from .llm import Backend, LLMError, claude_plan_env
 
 # Set by router.Router.run around each call: the account whose own AI the call runs on (its
 # `forUser` UserAi; None for the server's own AI).
@@ -206,6 +206,8 @@ def _mb_run(
             max_output_tokens=max_tokens,
             user=RUN_USER.get(),
             timeout=TIMEOUT,
+            # the CLI inherits the bridge's environment
+            env=claude_plan_env(spec.login) if spec.cli == "claude" else None,
         )
     except model_backends.ModelBackendsError as e:
         # its searches are billed only if the provider got as far as reporting usage
