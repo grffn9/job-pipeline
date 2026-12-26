@@ -150,3 +150,27 @@ def test_oauth_failure_stays_visible_on_the_account_page():
         search="?ai_connect=openai&code=code&state=state",
     )
     assert view["text"][1] == "Try again"
+
+
+def sign_out(status, reply):
+    refused = {
+        "call": ["POST", "/api/auth/signout", {}, "page-token"],
+        "status": status,
+        "reply": reply,
+    }
+    return run_account(ai_view(), [refused], [{"press": "sign-out"}])[-1]
+
+
+def test_sign_out_opens_the_sign_in_page():
+    assert sign_out(200, {"signed_out": True}) == {"assigned": ["/signin"], "error": ""}
+
+
+def test_a_refused_sign_out_stays_on_the_account_page_and_says_so():
+    # the server restarted since the page was opened: the session is kept, the token is new
+    shown = sign_out(403, {"error": "missing or wrong page token: reload the page"})
+    assert shown["assigned"] == []
+    assert shown["error"].startswith("Sign out didn't work, so you may still be signed in")
+
+
+def test_signing_out_when_signed_out_already_opens_the_sign_in_page_once():
+    assert sign_out(401, {"error": "Sign in first"}) == {"assigned": ["/signin"], "error": ""}

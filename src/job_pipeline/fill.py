@@ -200,6 +200,39 @@ _LINK_KINDS = (
     ("website", re.compile(r"web ?site|personal site|home ?page|blog")),
 )
 _OTHER_LINK = {"portfolio": "website", "website": "portfolio"}
+# What a request for the applicant's own link is made of. A link question with any other word may
+# want someone else's ("current employer website") or one particular page ("GitHub project you
+# admire"), so it is left for the person. Add a word here only when it can't make it so.
+_OWN_LINK_RE = re.compile(
+    r"\b(?:"
+    r"linkedin\.com(?:/in\b[^\s)]*)?|(?:github|twitter|x)\.com|https?|www|"
+    # the sites, and what a link is called
+    r"linked ?in|git ?hub|git ?lab|bitbucket|twitter|x|behance|dribbble|kaggle|medium|xing|"
+    r"instagram|facebook|youtube|stack ?overflow|(?:google )?scholar|social(?: media)?|networks?|"
+    r"(?:web ?)?(?:sites?|pages?)|home ?pages?|blogs?|portfolios?|profile?s?|perfil|profilo|"
+    r"profiel|ur[li]s?|(?:hyper)?links?|(?:web )?address(?:es)?|handles?|user ?names?|user id|"
+    r"accounts?|online presence|"
+    # what else the same box takes
+    r"resume|cv|repos?|repositor(?:y|ies)|projects|open[- ]source|contributions|"
+    r"(?:work|code|writing|design) samples?|samples?(?: of (?:your )?work)?|of (?:your )?work|"
+    # whose and which
+    r"(?:your|my|the)(?: own)?|(?:candidate|applicant)(?:['\u2019]?s)?|an?|any|other|additional|"
+    r"relevant|personal|professional|public|online|current|full|complete|direct|valid|"
+    r"design|designer|ux|ui|creative|art|writing|developer|"
+    # how it is asked for
+    r"what(?: is|['\u2019]s)|where (?:can|do|should) (?:we|i)|(?:can|could|do|if) you|have|find|"
+    r"see|view|(?:show|share with|give|send) us|you on|please|kindly|share|provide|enter|include|"
+    r"add|list|insert|paste|submit|here|below|to|for|and|or|etc|one|pdf|e\.?g|"
+    r"if (?:any|available|applicable|none|not applicable)|n/a|optional|required|preferred|"
+    r"recommended"
+    r")\b"
+)
+# In the guidance after a link question, whose link it asks for when not the applicant's.
+_SOMEONE_ELSE_RE = re.compile(
+    r"\b(?:employers?|references?|referees?|referrers?|managers?|supervisors?|co-?workers?|"
+    r"colleagues?|friends?|mentors?|someone|your (?:\w+ )?(?:company|business|organi[sz]ation)|"
+    r"compan(?:y|ies)(?: you|['\u2019]s)|admired?)\b"
+)
 _PHONE_RE = re.compile(r"(mobile |cell |primary )?(phone|telephone|mobile|cell)( phone)?( number)?")
 _PREFERRED_RE = re.compile(r"preferred (first )?name\b")
 # Where the person lives now (never where they'd like to work, or would move to).
@@ -214,6 +247,7 @@ _PLAIN_KINDS = ("short", "long", "other")
 LEGAL = "legal or attestation question: yours to answer"
 NOT_STATED = "not in your profile"
 YOURS = "yours to answer"
+NOT_YOUR_LINK = f"may not ask for your own link: {YOURS}"
 
 
 @dataclass(frozen=True)
@@ -250,6 +284,12 @@ def _link_kinds(question: str) -> str:
         if pattern.search(question):
             return f"{kind}|{_OTHER_LINK[kind]}" if kind in _OTHER_LINK else kind
     return ""
+
+
+def _own_link(label: str) -> bool:
+    """A link question that plainly asks for the applicant's own link."""
+    unknown = re.search(r"\w", _OWN_LINK_RE.sub(" ", forms.question(label)))
+    return not unknown and not _SOMEONE_ELSE_RE.search(" ".join(forms.sentences(label)))
 
 
 def _why_left(text: str) -> str:
@@ -340,6 +380,8 @@ def _step(f: forms.Field, person: Applicant, resume: Path, letter: Path | None) 
         option, why = _answer(f.label, person)
         return Step(f.key, f.label, "choice", option) if option else why
     if f.kind in _TEXT_KINDS and forms.is_link(q) and (kinds := _link_kinds(q)):
+        if not _own_link(f.label):
+            return NOT_YOUR_LINK
         value = _link(person, kinds)
         return Step(f.key, f.label, "text", value) if value else NOT_STATED
     if f.kind in ("short", "other") and _PHONE_RE.fullmatch(q.rstrip(" *:")):

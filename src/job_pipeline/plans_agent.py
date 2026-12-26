@@ -248,8 +248,12 @@ class Tools:
     def _save(self, path: Path, text: str) -> None:
         if path == self.packet or path.is_dir():
             raise Refused("that is a folder")
+        try:  # before the file is opened, which empties it
+            data = text.encode("utf-8")
+        except UnicodeEncodeError:  # half an emoji, from a JSON escape
+            raise Refused("the text has a character that can't be saved") from None
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8", newline="")
+        path.write_bytes(data)
 
     def do(self, action: Mapping) -> str:
         """What came of one action, for the agent; Refused when it wasn't done."""
@@ -281,7 +285,10 @@ class Tools:
     def _read(self, name: object, args: list[str]) -> str:
         text = self._file(name)
         parts = max(1, -(-len(text) // MAX_READ))
-        part = int(args[0]) if args and args[0].isascii() and args[0].isdigit() else 1
+        try:
+            part = int(args[0]) if args and args[0].isascii() and args[0].isdigit() else 1
+        except ValueError:  # more digits than int() takes, so past any last part
+            part = 0
         if not 1 <= part <= parts:
             raise Refused(f"it has {parts} part{'s' if parts > 1 else ''}")
         body = text[(part - 1) * MAX_READ : part * MAX_READ]

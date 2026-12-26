@@ -1717,13 +1717,12 @@ class Onboarding:
         content; none when it was skipped, so the prompt uses its standard layout), the cover
         letter template as cover_letter_template.<ext>, each experience's attached files under
         their attachment-<hex>.<ext> names, and the answers the prompts can use as
-        setup-answers.json (with no resume upload, the personal and education answers too; its
-        "experiences" each {"title", "description", "links", "files":
-        [{"name", "file"}]}, file named relative to dest, and "company", "start", "end" and
-        "skills" when it has them, which apply.run_note explains to the agent). The names
-        written: {"resume",
-        "letter"}. OnboardingError, nothing written, with neither a resume upload nor saved
-        experiences to write a resume from."""
+        setup-answers.json (with no resume upload, the personal and education answers too; with
+        one, only the education answer's skills, as a "skills" list; its "experiences" each
+        {"title", "description", "links", "files": [{"name", "file"}]}, file named relative to
+        dest, and "company", "start", "end" and "skills" when it has them, which apply.run_note
+        explains to the agent). The names written: {"resume", "letter"}. OnboardingError, nothing
+        written, with neither a resume upload nor saved experiences to write a resume from."""
         with self._lock:
             answers = self._read()["answers"]
             resume = self._resume(answers)
@@ -1744,6 +1743,8 @@ class Onboarding:
                 shutil.copyfile(letter, dest / names["letter"])
             keys = CONTEXT_KEYS if resume else (*CONTEXT_KEYS, *HEADER_KEYS)
             context = {key: answers[key] for key in keys if key in answers}
+            if resume and (skills := _education_skills(answers)):
+                context["skills"] = skills  # the upload gives the education lines, not these
             if "experiences" in answers:
                 context["experiences"] = self._sourced_experiences(answers, dest)
             (dest / "setup-answers.json").write_text(
@@ -1868,11 +1869,16 @@ def credentials(answers: dict) -> list[str]:
     return list(dict.fromkeys([*_split(edu.get("licenses")), *_split(edu.get("apprenticeships"))]))
 
 
+def _education_skills(answers: dict) -> list[str]:
+    """The skills typed on the education step, each once."""
+    edu = answers.get("education") if isinstance(answers.get("education"), dict) else {}
+    return list(dict.fromkeys(_split(edu.get("skills"))))
+
+
 def skills_answered(answers: dict) -> list[str]:
     """The skills typed on the education step, then those listed on each experience."""
-    edu = answers.get("education") if isinstance(answers.get("education"), dict) else {}
     exps = answers.get("experiences") if isinstance(answers.get("experiences"), list) else []
-    found = _split(edu.get("skills"))
+    found = _education_skills(answers)
     for item in exps:
         if isinstance(item, dict):
             found += [

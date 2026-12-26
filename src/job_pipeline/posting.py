@@ -290,6 +290,38 @@ _NON_CAREER_HOSTS = (
     "cookiebot.com",
     "trustarc.com",
 )
+# Those of them whose own careers pages are at careers.<host> or jobs.<host>. Not reddit.com
+# or sentry.io: a subdomain there is a community's or a customer's.
+_CAREERS_SUBDOMAIN_HOSTS = (
+    "facebook.com",
+    "twitter.com",
+    "x.com",
+    "instagram.com",
+    "youtube.com",
+    "tiktok.com",
+    "pinterest.com",
+    "discord.com",
+    "cloudflare.com",
+    "hcaptcha.com",
+    "onetrust.com",
+    "cookiebot.com",
+    "trustarc.com",
+)
+# And at <host>/careers or <host>/jobs. Not the hosts where the first folder is a member's name
+# (x.com/jobs), nor facebook.com, whose /jobs lists other employers' postings.
+_CAREERS_PATH_HOSTS = (
+    "tiktok.com",
+    "reddit.com",
+    "discord.com",
+    "cloudflare.com",
+    "hcaptcha.com",
+    "sentry.io",
+    "onetrust.com",
+    "cookiebot.com",
+    "trustarc.com",
+)
+# The careers folder comes first, or right after a language (/en-gb/careers).
+_CAREERS_FOLDER_RE = re.compile(r"/+(?:[a-z]{2}(?:-[a-z]{2,4})?/+)?(?:careers|jobs)(?:/|$)", re.I)
 _NON_CAREER_ANY_SEGMENT = frozenset(
     {
         "privacy",
@@ -327,6 +359,14 @@ _NON_CAREER_ANY_SEGMENT = frozenset(
         "sign-up",
         "logout",
     }
+)
+# A longer policy name (privacy-notice-california, terms-and-conditions): policy words all the way
+# through, so a job title that only starts with one (privacy-engineer) isn't one.
+_POLICY_NAME_RE = re.compile(
+    r"(?:privacy|terms|cookie)(?:-(?:privacy|terms|cookies?|polic(?:y|ies)|notices?|statements?|"
+    r"conditions|use|services?|sale|business|website|settings|preferences|choices|rights|requests?|"
+    r"cent(?:er|re)|consent|disclosures?|declaration|shield|gdpr|ccpa|and|of|for|the|to|your|"
+    r"applicants?|candidates?|recruitment|california|us|eu|uk|en|\d{1,4}))+"
 )
 _NON_CAREER_TAIL_SEGMENT = frozenset(
     {
@@ -423,8 +463,17 @@ _GENERIC_BRAND_WORDS = frozenset(
 )
 
 
+def _is_hosts_own_careers(host: str, path: str) -> bool:
+    """True for the careers pages of a company in _NON_CAREER_HOSTS (cloudflare.com/careers)."""
+    if any(host in (f"careers.{h}", f"jobs.{h}") for h in _CAREERS_SUBDOMAIN_HOSTS):
+        return True
+    return host.removeprefix("www.") in _CAREERS_PATH_HOSTS and bool(_CAREERS_FOLDER_RE.match(path))
+
+
 def is_non_career_url(url: str) -> bool:
-    """True when url points to a social, shortener, privacy, terms, cookie, or auth page."""
+    """True when url points to a social, shortener, privacy, terms, cookie, or auth page. A
+    posting's link on an ATS board never does, whatever its title, nor do the careers pages of a
+    social or web-service company itself."""
     try:
         parts = urlsplit(str(url or "").strip())
     except ValueError:
@@ -432,12 +481,15 @@ def is_non_career_url(url: str) -> bool:
     host = (parts.hostname or "").lower().rstrip(".")
     if not host:
         return True
+    if parse_link(url):
+        return False
     if any(host == h or host.endswith("." + h) for h in _NON_CAREER_HOSTS):
-        return True
+        if not _is_hosts_own_careers(host, parts.path):
+            return True
     raw_segs = [s.lower() for s in parts.path.split("/") if s]
     segs = [re.sub(r"\.(?:html?|php|aspx?|jsp)$", "", s) for s in raw_segs]
     for idx, seg in enumerate(segs):
-        if seg in _NON_CAREER_ANY_SEGMENT or seg.startswith(("privacy-", "terms-", "cookie-")):
+        if seg in _NON_CAREER_ANY_SEGMENT or _POLICY_NAME_RE.fullmatch(seg):
             return True
         if idx == len(segs) - 1 and seg in _NON_CAREER_TAIL_SEGMENT:
             return True
