@@ -49,7 +49,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   and `llm.company_stability_answer` judges any other, kept like the culture
   score for `stability.COMPANY_KEEP_DAYS`; an unknown is asked again),
   `addresses.py` which links and IP addresses are public: `http.py` fetches only those (each
-  redirect and what each name resolves to included), entered and edited links are refused by it,
+  redirect and what each name resolves to included; raw spaces and accents after the host are
+  percent-encoded first, as a browser does), entered and edited links are refused by it,
   and a test with its own server on localhost takes the `localhost_is_public` fixture,
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
@@ -62,6 +63,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
   `/api/jobs/unmark` / `update --unmark` removes fields from `edited` so future scans can update them again;
+  the link a job had before its first correction stays in `original_url`, which `JobDB.find` also
+  matches, so a scan knows the job even once its title and link are both corrected;
   `JobDB.remove` / `remove_jobs` marks jobs
   `removed` instead of deleting them, so `JobDB.add` leaves them out when a scan finds them again
   (`JobDB.restore_jobs`, the ui's Undo and Removed jobs list via `/api/jobs/restore` and
@@ -161,7 +164,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `onboarding.left_out`), which the row lists, less any since saved, with Add anyway
   (`openLeftOut` in `app.js`, prefilling Add job). Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
-  `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
+  `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`:
+  not `db.started`, and no `network` or `submitted`).
 - Web AI: `llm.user_backend(folder)` is the one entry point online discovery
   (`discovery.discover(ai=)`, which asks it for the board of a company no hit links,
   `llm.find_board`), Interview Prep and packet generation use: a `router.Router` built only from

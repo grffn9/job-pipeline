@@ -171,9 +171,13 @@
   };
   const answered = (step) => Object.prototype.hasOwnProperty.call(survey.answers, step.id);
 
+  // Next (or Save) as the shown question stands. Its choices are off while an answer is saving:
+  // the reply moves on, so a change made meanwhile would be shown but never saved.
   function refreshNext() {
+    if (!survey.screen) return;
+    survey.screen.body.inert = survey.busy;
     const next = $("#survey-next");
-    if (next && survey.screen) next.disabled = survey.busy || !survey.screen.valid();
+    if (next) next.disabled = survey.busy || !survey.screen.valid();
   }
 
   function showStepError(message) {
@@ -181,6 +185,12 @@
     if (!box) return;
     box.textContent = message;
     box.hidden = !message;
+  }
+
+  // An upload to step was refused: say so on that question only, as it may have been left since.
+  function showUploadError(step, message) {
+    const shown = currentStep(); // compared by id: each reply brings new step objects
+    if (shown && shown.id === step.id) showStepError(message);
   }
 
   function option(label, pressed, onclick, extra = {}) {
@@ -771,7 +781,7 @@
       try {
         applyView(await uploadFile(`${UPLOAD_PATH}${encodeURIComponent(step.id)}`, file));
       } catch (e) {
-        showStepError(`Couldn't upload ${file.name}: ${e.message}`);
+        showUploadError(step, `Couldn't upload ${file.name}: ${e.message}`);
       }
       uploading = false;
       input.value = "";
@@ -908,7 +918,7 @@
       try {
         item.files.push(await uploadFile("/api/onboarding/attachments", file));
       } catch (e) {
-        showStepError(`Couldn't attach ${file.name}: ${e.message}`);
+        showUploadError(step, `Couldn't attach ${file.name}: ${e.message}`);
       }
       uploading--;
       if (box.isConnected !== false) redraw();
@@ -2319,6 +2329,21 @@
     go(needed >= 0 ? needed : total);
   }
 
+  // The reply to a save or skip of step came, sent from screen (in the profile's editor when
+  // editing): move on from it, unless Cancel or Back left it meanwhile.
+  function moveOn(step, screen, editing) {
+    if (survey.screen === screen) {
+      if (editing) closeEditor();
+      else advance();
+    } else if (editing) {
+      render(`#edit-${step.id}`); // cancelled after it was sent: show the answer now saved
+    } else if (survey.complete) {
+      go(survey.index); // the profile page: it is set up
+    } else {
+      refreshNext(); // stay on the question gone back to
+    }
+  }
+
   // The question being answered: the one open on the profile page, else the one shown.
   function currentStep() {
     if (survey.editing) return survey.steps.find((s) => s.id === survey.editing);
@@ -2330,20 +2355,22 @@
     const step = currentStep();
     if (!step || !survey.screen || survey.busy || !survey.screen.valid()) return;
     if (survey.screen.refused && survey.screen.refused()) return;
+    const { screen, editing } = survey; // as they are now: Cancel or Back may leave it meanwhile
+    const focused = document.activeElement;
     survey.busy = true;
     refreshNext();
     showStepError("");
     try {
       // A file screen's save() answers null (its upload already saved it), so ask survey, not view.
-      const view = survey.screen.save
-        ? await survey.screen.save()
+      const view = screen.save
+        ? await screen.save()
         : await api("/api/onboarding/answer", {
             step: step.id,
-            value: survey.screen.value(),
-            ...(survey.screen.base ? { base: survey.screen.base() } : {}),
+            value: screen.value(),
+            ...(screen.base ? { base: screen.base() } : {}),
           });
       applyView(view);
-      if (survey.complete && !survey.editing && window.jobPipeline) {
+      if (survey.complete && !editing && window.jobPipeline) {
         // The last question set the profile up and the company list is saved, so the server
         // can now run the real scan. It continues in the background.
         window.jobPipeline.scanSelected().catch(() => {});
@@ -2352,12 +2379,13 @@
       // data has something to take.
       if (survey.complete) reloadJobs();
       survey.busy = false;
-      if (survey.editing) closeEditor();
-      else advance();
+      moveOn(step, screen, editing);
     } catch (e) {
       survey.busy = false;
-      showStepError(`Couldn't save this answer: ${e.message}`);
       refreshNext();
+      if (survey.screen !== screen) return; // left meanwhile: "this answer" would be another's
+      showStepError(`Couldn't save this answer: ${e.message}`);
+      if (focused && screen.body.contains(focused)) focused.focus(); // lost while it was off
     }
   }
 
@@ -2365,16 +2393,18 @@
     clearTimeout(survey.pickTimer);
     const step = currentStep();
     if (!step || survey.busy) return;
+    const { screen, editing } = survey;
     survey.busy = true;
+    refreshNext();
     try {
       applyView(await api("/api/onboarding/skip", { step: step.id }));
       if (survey.complete) reloadJobs();
       survey.busy = false;
-      if (survey.editing) closeEditor();
-      else advance();
+      moveOn(step, screen, editing);
     } catch (e) {
       survey.busy = false;
-      showStepError(`Couldn't skip this question: ${e.message}`);
+      refreshNext();
+      if (survey.screen === screen) showStepError(`Couldn't skip this question: ${e.message}`);
     }
   }
 

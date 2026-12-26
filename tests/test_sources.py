@@ -639,6 +639,15 @@ def test_amazon_reads_locations_country_workplace_and_pay(monkeypatch):
     assert amazon.SOURCE.details is None  # search.json already carries the pay text
 
 
+def test_amazon_keeps_a_clearance_in_qualifications_that_end_with_an_ampersand(monkeypatch):
+    needs = "Active Secret clearance required, and experience with P&L"
+    reply = {"jobs": [amazon_job(basic_qualifications=needs)]}
+    monkeypatch.setattr(amazon, "get_json", FakeHTTP(reply))
+    [job] = amazon.fetch({}, ["machine learning"])
+    assert needs in job.description
+    assert clearance_status(job.description) == "active"
+
+
 @pytest.mark.parametrize(
     ("kinds", "workplace"),
     [(("VIRTUAL",), "remote"), (("VIRTUAL", "ONSITE"), ""), ((), "")],

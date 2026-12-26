@@ -238,7 +238,7 @@ def test_an_invalid_url_stays_a_caller_error(site):
     site.replies = [(b"<p>page</p>", None)]
 
     with pytest.raises(InvalidURL):
-        get_text(f"{site.url}not a path")
+        get_text(f"{site.url}not\na\npath")
     assert site.requests == []
 
 

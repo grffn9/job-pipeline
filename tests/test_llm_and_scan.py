@@ -131,6 +131,56 @@ def test_html_to_text_separates_table_cells_and_keeps_a_row_on_one_line():
     assert html_to_text(f"<table>{table}</table>") == "Role City\nWelder Springfield"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We build tools for R&D",
+        "Tools for R&D.",
+        "Active Secret clearance required, and experience with P&L",
+    ],
+)
+def test_html_to_text_keeps_an_ampersand_after_the_last_tag(text):
+    assert html_to_text(text) == text
+    assert html_to_text(f"<p>About us</p>{text}") == f"About us\n{text}"
+
+
+@pytest.mark.parametrize(
+    ("html", "text"),
+    [
+        (
+            "earn <a lot of money. Secret clearance required",
+            "earn <a lot of money. Secret clearance required",
+        ),
+        (
+            "<p>earn <a lot of money. Secret clearance required</p><p>Apply</p>",
+            "earn <a lot of money. Secret clearance required\nApply",
+        ),
+        ("earn &lt;a lot of R&amp;D money", "earn <a lot of R&D money"),
+        ('<a href="/jobs>Apply</a> Secret required', '<a href="/jobs>Apply Secret required'),
+        ("under </b pressure", "under </b pressure"),
+        ("<5 years & up", "<5 years & up"),
+    ],
+)
+def test_html_to_text_keeps_the_text_after_a_stray_less_than_sign(html, text):
+    assert html_to_text(html) == text
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<b title="a <i>b</i> > c">',
+        "<b title='a < b'>",
+        '<b title = "it\'s <b">',
+        "<b title=it's>",
+        "<b\nhidden\n>",
+        "<!-- a <b > c -->",
+        "<script>if (a <b && c) d();</script>",
+    ],
+)
+def test_html_to_text_still_drops_whole_tags(tag):
+    assert html_to_text(f"Weld {tag}steel") == "Weld steel"
+
+
 def fake_registry(jobs):
     def fetch(params, queries):
         return [
@@ -1792,3 +1842,24 @@ def test_a_posting_promoted_for_clearance_needs_a_working_link_too(monkeypatch):
         ("https://x/1", link_check.MISSING),
     ]
     assert res.link_left_out() == []  # its group's job is saved from https://x/2
+
+
+def test_only_postings_with_the_same_title_in_any_script_are_merged():
+    titles = [
+        "C Developer", "C++ Developer", "C# Developer", "c++ developer", "Инженер", "Бухгалтер",
+        "Инженер", "किसान", "कोसेन", "Cafe\u0301 Manager", "Caf\u00e9 Manager",
+    ]  # fmt: skip
+    buckets = scan._buckets([Job("Acme", t, "https://x/1") for t in titles])
+    assert [[titles.index(j.title) for j in b] for b in buckets] == [
+        [0], [1, 3], [2], [4, 4], [5], [7], [8], [9, 10],
+    ]  # fmt: skip
+
+
+def test_c_cpp_and_c_sharp_jobs_at_one_company_stay_apart(monkeypatch):
+    titles = ["C Developer", "C++ Developer", "C# Developer"]
+    postings = [posting(t, "Boston, MA") for t in titles]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    target = match.Target(tuple(titles))
+    found = scan.scan_company(ACME, None, target=target).matches
+    assert sorted((j.title, j.category) for j in found) == sorted(zip(titles, titles, strict=True))
+    assert not any(j.variants or j.extra_locations for j in found)

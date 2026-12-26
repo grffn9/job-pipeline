@@ -46,12 +46,13 @@ def run_page(
     search: str = "",
     statuses: dict | None = None,
     held: list[str] | None = None,
+    clock: bool = False,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
     what localStorage holds when the page loads; confirm: answer every window.confirm OK; call:
     [function name, *args], a page function to call, its result in "called"; statuses: {path:
-    {status, body}}, answers with that status."""
+    {status, body}}, answers with that status; clock: timers fire as {"wait": ms} actions pass."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
@@ -65,10 +66,16 @@ def run_page(
         "search": search,
         "statuses": statuses or {},
         "held": held or [],
+        "clock": clock,
     }
     out, err, code = PAGES.run(setup)
     assert code == 0, err
     return json.loads(out)
+
+
+# One failed answer in a view's list: the server down for a moment, or the session ended.
+DOWN = {"failsWith": 500, "error": "The server had a problem"}
+SIGNED_OUT = {"failsWith": 401, "error": "You're signed out."}
 
 
 def job(id_: int, **extra) -> dict:
@@ -3270,6 +3277,61 @@ def test_a_failed_link_check_shows_why_in_the_dialog():
     assert shown["bannerIn"] == "links-dialog"
 
 
+def test_a_check_goes_on_after_one_failed_request():
+    out = views([job(12)])
+    running = checked(state="running", total=5, checked=2)
+    out["/api/jobs/links"] = [running, DOWN, checked(total=5)]
+    opened = [{"press": "check-links"}]
+    shown = run_page(out, clock=True, actions=[*opened, {"wait": 60_000}])
+    assert "All 5 links open their postings." in shown["text"]
+    assert "Check again" in shown["text"]
+    assert shown["banner"] == ""
+    assert len(links_calls(shown)) == 3  # and it stops once the check is done
+
+
+def test_opening_check_links_recovers_from_one_failed_request():
+    out = views([job(12)]) | {"/api/jobs/links": [DOWN, checked(total=5)]}
+    shown = run_page(out, clock=True, actions=[{"press": "check-links"}, {"wait": 60_000}])
+    assert "All 5 links open their postings." in shown["text"] and shown["banner"] == ""
+
+
+@pytest.mark.parametrize(("answer", "asked"), [("DOWN", 7), ("SIGNED_OUT", 2)])
+def test_a_check_that_keeps_failing_stops_and_can_be_started_again(answer, asked):
+    out = views([job(12)])
+    failing = {"DOWN": DOWN, "SIGNED_OUT": SIGNED_OUT}[answer]
+    out["/api/jobs/links"] = [checked(state="running", total=5, checked=2), failing]
+    shown = run_page(out, clock=True, actions=[{"press": "check-links"}, {"wait": 3_600_000}])
+    assert len(links_calls(shown)) == asked  # the first, the one that failed, any retries
+    assert f"Couldn't finish checking the links: {failing['error']}" in shown["text"]
+    assert "Check again" in shown["text"]
+
+
+@pytest.mark.parametrize("then", [checked(state="running"), {"failsWith": 500, "error": "x"}])
+def test_closing_check_links_stops_its_polls(then):
+    out = views([job(12)]) | {"/api/jobs/links": [checked(state="running"), then]}
+    actions = [{"press": "check-links"}, {"wait": 2_000}, {"press": "links-close"}]
+    shown = run_page(out, clock=True, actions=[*actions, {"wait": 60_000}])
+    assert len(links_calls(shown)) == 2
+
+
+def test_a_links_answer_from_before_a_check_started_is_ignored_and_one_loop_runs():
+    """Each {release} sends one held answer: the read asked for as the dialog was reopened comes
+    back after the check it was asked before has started."""
+    path = "/api/jobs/links"
+    running = checked(state="running", total=5, checked=2)
+    out = views([job(12)]) | {path: [checked(dead(12)), checked(dead(12)), running, running]}
+    out |= {"/api/jobs/remove": {"ok": True, "ids": [12], "jobs": []}}
+    actions = [{"press": "check-links"}, {"release": path, "n": 1},
+               {"removeLink": 12},  # reads the list again
+               {"press": "links-start"}, {"release": path, "n": 3},
+               {"release": path, "n": 2}]  # fmt: skip
+    shown = run_page(
+        out, clock=True, confirm=True, held=[path], actions=[*actions, {"wait": 5_000}]
+    )
+    assert [m for m, _ in links_calls(shown)] == ["GET", "GET", "POST", "GET"]
+    assert "Checking links… 2 of 5" in shown["text"]
+
+
 def test_the_page_has_the_check_links_button_and_dialog():
     page = INDEX.read_text(encoding="utf-8")
     assert 'id="check-links"' in page and 'id="links-dialog"' in page
@@ -3676,6 +3738,115 @@ def test_sign_in_with_github_shows_the_code_to_type_at_github():
     (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/device"]
     assert sent["body"] == {"provider": "copilot"}
     assert "WXYZ-0000" in shown["text"] and "https://github.com/login/device" in shown["links"]
+
+
+CLAUDE = {"aiButton": "claude", "text": "Sign in to Claude"}
+COPILOT = {"aiButton": "copilot", "text": "Sign in with GitHub"}
+DEVICE = {"user_code": "WXYZ-0000", "verification_uri": "https://github.com/login/device",
+          "interval": 5}  # fmt: skip
+HOUR = {"wait": 3_600_000}
+
+
+def sign_in_page(answers: list[dict], *actions: dict, **kw) -> dict:
+    """Sign in to Claude or Copilot, whose polls get answers, on a page whose clock runs."""
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": [TERMINAL, *answers],
+                                       "/api/ai-key/device": DEVICE,
+                                       "/api/ai-key/device/poll": answers}  # fmt: skip
+    return run_page(page, locked=True, clock=True, actions=list(actions), **kw)
+
+
+def polls(shown: dict, path: str, method: str) -> int:
+    return [(c["path"], c["method"]) for c in shown["calls"]].count((path, method))
+
+
+def test_a_claude_sign_in_goes_on_after_one_failed_request():
+    done = TERMINAL | {"state": "signed-in", "connected": True}
+    shown = sign_in_page([DOWN, TERMINAL, done], CLAUDE, {"wait": 6_000})
+    assert shown["toast"] == "Connected your Claude plan"
+    assert shown["aiKey"]["error"] == ""
+
+
+def test_a_claude_sign_in_the_server_says_has_ended_stops():
+    ended = TERMINAL | {"state": "failed", "error": "The Claude sign-in timed out: start it again"}
+    shown = sign_in_page([DOWN, ended], CLAUDE, HOUR)
+    assert polls(shown, "/api/ai-key/claude", "GET") == 2
+    assert shown["aiKey"]["error"] == "The Claude sign-in timed out: start it again"
+
+
+@pytest.mark.parametrize(("answer", "asked"), [(DOWN, 6), (SIGNED_OUT, 1)])
+def test_a_claude_sign_in_that_keeps_failing_stops_asking(answer, asked):
+    shown = sign_in_page([answer], CLAUDE, HOUR)
+    assert polls(shown, "/api/ai-key/claude", "GET") == asked
+    assert shown["aiKey"]["error"] == answer["error"]
+
+
+def test_a_code_typed_during_a_claude_poll_leaves_one_loop():
+    path = "/api/ai-key/claude"
+    page = no_ai_views(plan_view()) | {path: [TERMINAL] * 9, f"{path}/type": TERMINAL}
+    actions = [CLAUDE, {"release": path, "n": 1}, {"wait": 1_000},
+               {"aiKey": "claude", "text": "the-code"}, {"release": path, "n": 2},
+               {"wait": 1_000}, {"wait": 1_000}]  # fmt: skip
+    shown = run_page(page, locked=True, clock=True, held=[path], actions=actions)
+    assert polls(shown, path, "GET") == 2  # the one held, then the one after the code
+
+
+def test_a_cancelled_claude_sign_in_ignores_a_late_answer():
+    path = "/api/ai-key/claude"
+    page = no_ai_views(plan_view()) | {path: [TERMINAL, TERMINAL]}
+    actions = [CLAUDE, {"release": path, "n": 1}, {"wait": 1_000},
+               {"aiButton": "claude", "text": "Cancel"}, {"release": path, "n": 2},
+               HOUR]  # fmt: skip
+    shown = run_page(page, locked=True, clock=True, held=[path], actions=actions)
+    assert polls(shown, path, "GET") == 1
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Sign in to Claude"]
+
+
+def test_a_copilot_sign_in_keeps_its_code_after_one_failed_request():
+    connected = plan_view()
+    connected["providers"][-1]["connected"] = True
+    shown = sign_in_page([DOWN, connected | {"state": "connected"}], COPILOT, {"wait": 5_000})
+    assert "WXYZ-0000" in shown["text"] and shown["aiKey"]["error"] == ""
+    shown = sign_in_page([DOWN, connected | {"state": "connected"}], COPILOT, {"wait": 17_000})
+    assert shown["toast"] == "Connected GitHub Copilot"
+
+
+@pytest.mark.parametrize(
+    ("answer", "asked"),
+    [({"failsWith": 400, "error": "GitHub didn't sign you in"}, 1), (SIGNED_OUT, 1), (DOWN, 6)],
+)
+def test_a_copilot_sign_in_that_ended_or_keeps_failing_stops(answer, asked):
+    shown = sign_in_page([answer], COPILOT, HOUR)
+    assert polls(shown, "/api/ai-key/device/poll", "POST") == asked
+    assert shown["aiKey"]["error"] == answer["error"]
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["copilot"] == ["Sign in with GitHub", "Save key"]
+
+
+@pytest.mark.parametrize(
+    ("path", "start", "over", "busy"),
+    [("/api/scan", {"press": "scan-selected"}, "Scan complete", "Scanning 1 company…"),
+     ("/api/discover", {"discover": {"queries": "AI"}}, "Online discovery complete",
+      "Discovering…")],
+)  # fmt: skip
+def test_a_status_asked_for_before_a_run_started_is_ignored(path, start, over, busy):
+    old = {"state": "done", "companies": [], "queries": []}
+    new = {"state": "running", "companies": ["Acme"], "queries": ["AI"]}
+    page = views([job(1)]) | {"/api/discover": {"state": "idle"}}
+    page[path] = [old, old, new, new]  # as the page opens, Refresh, the run started, asked again
+    actions = [{"release": path, "n": 1}, {"press": "refresh"}, start,
+               {"release": path, "n": 3}, {"release": path, "n": 2}]  # fmt: skip
+    shown = run_page(page, held=[path], actions=actions)
+    assert not shown["toast"].startswith(over)
+    assert busy in shown["text"]
+    asked = [c["method"] for c in shown["calls"] if c["path"] == path]
+    assert asked == ["GET", "GET", "POST", "GET"]  # the old answer is asked for again
+
+
+def test_the_pages_polls_stop_once_signed_out():
+    page = views([job(1)]) | {"/api/scan": [{"state": "idle"}, SIGNED_OUT]}
+    shown = run_page(page, clock=True, actions=[HOUR])
+    assert polls(shown, "/api/scan", "GET") == 2
 
 
 # --- Interview Prep ---
@@ -4672,6 +4843,40 @@ def test_an_interviews_answer_from_before_a_change_is_not_shown(path, change):
     shown = open_interviews(page, steps, held=["/api/interviews"])
     assert "After — ML Engineer" in shown["interviews"]["cards"]["7"]
     assert requested(shown, "/api/interviews") == 3
+
+
+@pytest.mark.parametrize(
+    "path, steps",
+    [
+        ("upcoming", [{"interviewForm": "new-upcoming", "id": 7, "values": ADDED}]),
+        ("prior", [{"interviewForm": "log-prior", "id": 7, "values": LOGGED}]),
+        (
+            "upcoming/edit",
+            [
+                {"interviewClick": "edit-upcoming", "id": 7},
+                {"interviewForm": "edit-upcoming", "id": 7, "values": ADDED},
+            ],
+        ),
+    ],
+)
+def test_pressing_an_interview_forms_button_twice_saves_once(path, steps):
+    path = f"/api/interviews/{path}"
+    twice = [*steps, steps[-1]]
+    page = interview_views([interview_job()]) | {path: {"interview": {"id": 4}}}
+    shown = open_interviews(page, twice, held=[path])
+    assert requested(shown, path) == 1
+    # Once it is saved, the same form saves the next one.
+    shown = open_interviews(page, [*twice, release(path, 1), *steps], held=[path])
+    assert requested(shown, path) == 2
+    # After an error the button works again.
+    refused = {path: {"status": 500, "body": {"error": "the disk is full"}}}
+    failed = [*twice, release(path, 1)]
+    shown = open_interviews(page, failed, held=[path], statuses=refused)
+    assert shown["banner"] == "Couldn't {} the interview: the disk is full".format(
+        "log" if path.endswith("prior") else "save"
+    )
+    shown = open_interviews(page, [*failed, steps[-1]], held=[path], statuses=refused)
+    assert requested(shown, path) == 2
 
 
 def test_only_the_latest_review_asked_for_opens_and_the_typed_request_stays():
