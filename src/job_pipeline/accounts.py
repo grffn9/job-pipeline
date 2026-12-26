@@ -89,8 +89,9 @@ ANTHROPIC_VERSION = "2023-06-01"
 KEY_VAR = "ANTHROPIC_API_KEY"  # what an account's own key is, for its runs
 # The server's AI sign-ins, blanked in a run on an account's own key. Blank, not removed: a run
 # loads .env without overriding what is set, so a removed one would come back. ANTHROPIC_BASE_URL
-# isn't here: the Anthropic SDK takes a blank one as the address to call, and fails. The packet
-# agent gets none of the server's either way (agent.child_env).
+# isn't here: the Anthropic SDK takes a blank one as the address to call, and fails. Calls on an
+# account's own Anthropic key don't use it (ai_adapters.ANTHROPIC_URL), and the packet agent gets
+# none of the server's either way (agent.child_env).
 SERVER_AI_VARS = (*API_KEY_VARS, "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
                   "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS")  # fmt: skip
 # The GitHub tokens the copilot CLI signs in with, in its order: blanked in a run on an

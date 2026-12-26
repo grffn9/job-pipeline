@@ -1346,8 +1346,8 @@ def test_the_claude_api_adapter_uses_the_backends_own_key(monkeypatch):
     class Stop(Exception):
         pass
 
-    def client(api_key, timeout):
-        seen["key"] = api_key
+    def client(api_key, timeout, base_url):
+        seen.update(key=api_key, url=base_url)
         raise Stop
 
     sdk = fake_sdk()
@@ -1358,4 +1358,4 @@ def test_the_claude_api_adapter_uses_the_backends_own_key(monkeypatch):
                        key="sk-ant-own")  # fmt: skip
     with pytest.raises(Stop):
         ai_adapters.run_anthropic(spec, "p", False)
-    assert seen["key"] == "sk-ant-own"
+    assert seen == {"key": "sk-ant-own", "url": "https://api.anthropic.com"}
