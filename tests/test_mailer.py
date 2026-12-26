@@ -138,6 +138,25 @@ def test_an_address_that_could_name_someone_else_is_never_mailed(smtp, address):
     assert smtp == []
 
 
+@pytest.mark.parametrize("setting", ["SMTP_HOST", "SMTP_PASSWORD"])
+def test_encoding_failure_is_reported_as_a_mail_error(monkeypatch, setting, caplog):
+    class EncodingSMTP(FakeSMTP):
+        def __call__(self, host, port, timeout, context=None):
+            host.encode("idna")
+            return super().__call__(host, port, timeout, context)
+
+        def login(self, user, password):
+            password.encode("ascii")
+
+    monkeypatch.setattr(smtplib, "SMTP", EncodingSMTP([]))
+    value = "smtp..example.com" if setting == "SMTP_HOST" else "tést-only"
+    with pytest.raises(MailError) as raised:
+        mailer.from_env(ENV | {setting: value}).invite("pat@example.com", "c0de")
+    assert str(raised.value) == mailer.NOT_SENT
+    assert value not in caplog.text
+    assert "c0de" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "error",
     [
