@@ -45,9 +45,10 @@ The page has three tabs:
   from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
   notes, **Add company** (it is ticked and scanned, its job board found first when none is on
   file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
-  haven't acted on (still `new`, with no packet, stage, interview or notes) are deleted after a
-  backup, along with any practice questions saved for them; jobs you built, applied to, noted
-  or track in Interview Prep stay. Unticking or removing a company also drops its rescan if that
+  haven't acted on (still `new`, with no packet, stage, interview, notes, contact or submitted
+  date) are deleted after a backup, along with any practice questions saved for them; jobs you
+  built, applied to, noted, added a contact or submitted date to, or track in Interview Prep
+  stay. Unticking or removing a company also drops its rescan if that
   is still queued, the setup pull skips it if its turn hasn't come, and a scan already running
   for a removed one saves nothing. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
@@ -164,7 +165,8 @@ form's questions, one per line, with any help text on the line under its questio
 "Help text:") or the resume, and the review shows it once it's written and checked as a build would
 (`job-pipeline revise <id> letter --add`). A piece added by mistake shows **Remove this cover
 letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
-it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
+it, and notes the removal in notes.md; a piece the build wrote never offers it, and one kept from
+before the add stays in `old-revisions/` for `--undo`. When the packet
 already has essay answers and the form asks more, pick **More essay questions** and paste them:
 the AI drafts them after the answers already there, which stay as they were and whose stories it is
 told not to repeat, with each new one's length against its limit (`job-pipeline revise <id> answers
@@ -200,10 +202,11 @@ browser**: a run, queued and logged like the others, in which the agent reads th
 headless browser on the account's own browser profile (`job-pipeline read-form <id>`, a few
 minutes, nothing filled in or sent), after which the same check marks what that read found. What
 the agent was told and answered, also for a read that failed, is kept in
-`runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`, `agent.out.log` and `agent.err.log`;
-an account's own `runs/` in its profile folder). The
-server says at start whether it is on; the Docker image has the browser and docker-compose.yml
-turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting with a rule on
+`runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`; `agent.out.log`, Claude Code's JSON
+result with the answer in `result`; and `agent.err.log`; an account's own `runs/` is in its profile
+folder). The server says at start whether it is on; the Docker image has the browser and
+docker-compose.yml turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting
+with a rule on
 applicants using AI, and a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
@@ -341,6 +344,10 @@ allows:
   it) if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token with the
   Copilot Requests permission can be pasted instead.
 
+While either sign-in is open on the Profile, its page asks the server how it is going. A request
+that fails is asked again, waiting longer each time, and after five retries in a row the page says
+why and stops; an answer that the sign-in ended stops it at once.
+
 Google (Gemini CLI and Antigravity), OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok)
 don't let other apps use their plan sign-ins, so they connect with API keys.
 
@@ -370,7 +377,8 @@ account's Anthropic or OpenRouter key keeps what Claude Code reports each of its
 same ledger, under `claude-api` or `openrouter`. On an OpenAI key, Codex reports the tokens each
 run used, which are priced from the model list (cached ones at the full rate) and kept under
 `openai-api`; it won't start on a model with no price there. On a Gemini key,
-Gemini CLI's tokens are kept under `gemini-api` the same way.
+Gemini CLI's tokens are kept under `gemini-api` the same way. The browser agent's reads of a form
+(**Read it in a browser**) are kept as Claude Code's other runs are.
 
 A cap on Gemini covers everything the app does on the account's Gemini key: packets and revisions,
 and the posting checks, job title suggestions and other calls its scans and survey send there. All
@@ -382,9 +390,12 @@ is still counted as free, unless the owner sets its model's `price` in the model
 An agent run that is stopped before
 it finishes (a timeout, say) reports nothing, so its cost isn't counted. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
-that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
-per-call price and doesn't count. The caps are kept in the account's folder (`ai-cap.json`),
-apart from the keys, and stay when they are replaced or removed.
+that crosses the cap finishes the job it is on and starts no more. A form read still starts over the
+cap, and its cost counts. A cap is checked before a call starts, against what finished calls cost,
+so calls already running can pass it: eight $0.90 calls at once under a $1 cap spend $7.20, and the
+next is refused. A Claude or Copilot plan has no per-call price and doesn't count. The caps are kept
+in the account's folder (`ai-cap.json`), apart from the keys, and stay when they are replaced or
+removed.
 
 ## Signing in
 
@@ -447,9 +458,10 @@ An account with no profile yet opens on the **Profile** tab, which walks through
 below. Once it is complete, the same tab shows your answers to edit.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
-the one before. A finished profile is a page of your answers instead: Edit opens one answer in
-place with Save and Cancel, and the questions are never walked through again. The questions, in
-order:
+the one before. While an answer is saving, the question's choices are off. A finished profile is
+a page of your answers instead: Edit opens one answer in place with Save and Cancel (an answer
+already being saved stays saved after Cancel), and the questions are never walked through again.
+The questions, in order:
 
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the

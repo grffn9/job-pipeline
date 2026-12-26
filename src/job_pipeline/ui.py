@@ -180,12 +180,12 @@ def columns_for(titles: Sequence[str] = ()) -> list[dict]:
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
 # whether it was removed (a shown row never is), the classifier's old reasons, the places
 # and ways of working that the Location column sums up, the hash of the causes the mission
-# score was rated against, where the job security signal came from, and the folder a posting
-# was saved in before any build.
+# score was rated against, where the job security signal came from, the folder a posting was
+# saved in before any build, and the link the job had before it was corrected.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
     "locations", "countries", "workplace", "mission_causes", "stage",
-    "stability_from", "posting_folder", "_interviewed",
+    "stability_from", "posting_folder", "original_url", "_interviewed",
 )  # fmt: skip
 
 
@@ -3239,9 +3239,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _poll_device(self) -> dict:
         """Whether the person finished the device sign-in: {"state": "pending", "interval"},
-        or "connected" with the AI view."""
+        or "connected" with the AI view. A 503 is worth asking again; a 400 ends the sign-in."""
         try:
             done = self._credential().poll_device()
+        except accounts.GitHubUnreachable as e:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, redact.paths(str(e))) from None
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key() | done if done["state"] == "connected" else done

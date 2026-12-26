@@ -18,6 +18,8 @@ How `scan` decides, per company:
 4. **Merge duplicates.** Postings with the same title become one job with extra locations,
    kept by the posting with the best location (so its link and pay match where it ranks); a
    posting dropped after its lookup never takes the others with it.
+   Case, accents and punctuation make no difference to a title, in any script, here or in
+   matching your survey's titles, but C, C++ and C# are different words.
    Near-duplicates (the same role with a level, place or team suffix, such as
    "ML Engineer II - NYC" and "ML Engineer - Boston") become one job too: the member with the
    best location wins, then the lowest level, then the first listed, and the others are kept as

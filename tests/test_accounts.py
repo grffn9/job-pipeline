@@ -1001,6 +1001,44 @@ def test_a_refused_or_expired_github_sign_in_saves_nothing(tmp_path, monkeypatch
     assert not cred.saved()
 
 
+@pytest.mark.parametrize("trouble", [
+    urllib.error.URLError("no route"),
+    urllib.error.HTTPError(accounts.GITHUB_TOKEN_URL, 502, "Bad Gateway", {}, None),
+])  # fmt: skip
+def test_a_github_sign_in_outlives_one_poll_github_did_not_answer(tmp_path, monkeypatch, trouble):
+    github = GitHub({"access_token": GITHUB_TOKEN})
+    monkeypatch.setattr(accounts, "urlopen", github)
+    cred = copilot_credential(tmp_path)
+    cred.start_device("copilot")
+
+    def down(request, timeout=None):
+        raise trouble
+
+    monkeypatch.setattr(accounts, "urlopen", down)
+    with pytest.raises(accounts.GitHubUnreachable, match="try again"):
+        cred.poll_device()
+    monkeypatch.setattr(accounts, "urlopen", github)
+    assert cred.poll_device()["state"] == "connected"
+
+
+@pytest.mark.parametrize("kind", ["unreachable", "timeout"])
+def test_a_github_sign_in_outlives_one_failed_poll_through_model_backends(
+    tmp_path, monkeypatch, kind
+):
+    monkeypatch.setattr(accounts, "urlopen", GitHub())
+    cred = copilot_credential(tmp_path)
+    cred.start_device("copilot")
+
+    def down(*args):
+        raise accounts.model_backends.ModelBackendsError(kind, "GitHub didn't answer")
+
+    monkeypatch.setattr(accounts.model_backends, "available", lambda: True)
+    monkeypatch.setattr(accounts.model_backends, "poll_device", down)
+    with pytest.raises(accounts.GitHubUnreachable):
+        cred.poll_device()
+    assert (tmp_path / "acct" / accounts.DEVICE_FILE).exists()
+
+
 def test_without_a_github_app_copilot_takes_a_pasted_token_only(tmp_path, monkeypatch):
     cred = accounts.Credential(tmp_path / "acct", SECRET)
     assert not cred.can_sign_in("copilot")
