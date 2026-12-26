@@ -508,9 +508,12 @@ def test_a_run_on_the_accounts_own_key_gets_it_and_none_of_the_servers(tmp_path)
     assert env["ANTHROPIC_API_KEY"] == API_KEY
     assert env[accounts.OWN_KEY_VAR] == "1"
     server = ("OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
-              "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", accounts.SECRET_VAR)  # fmt: skip
+              "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "ANTHROPIC_AUTH_TOKEN",
+              "ANTHROPIC_CUSTOM_HEADERS", accounts.SECRET_VAR)  # fmt: skip
     for var in server:
         assert env[var] == ""  # blank, so the run's own .env load can't bring it back
+    # not blank: the Anthropic SDK would take that as the address to call
+    assert "ANTHROPIC_BASE_URL" not in env
 
 
 def test_a_policy_allows_an_account_with_its_own_key():

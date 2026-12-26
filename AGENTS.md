@@ -205,7 +205,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   for all of them), `llm.OWN_CAPS_VAR` and `OWN_CAP_VAR`, `Router.load(own_caps=, own_cap=)`, which its apply and
   revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
   result's `total_cost_usd`, the browser agent's runs too, checked before each job and by `ui.Runs`' `over_cap`); its apply
-  agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
+  agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), with none
+  of the server's own Claude Code settings but the harmless ones in `agent.OWN_CLAUDE_ENV`, and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
   the person connected in their AI profile in the portal, with nothing saved or connected here (the

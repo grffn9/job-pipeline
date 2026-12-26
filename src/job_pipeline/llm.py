@@ -265,7 +265,8 @@ SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invali
 
 
 # Sign-ins a CLI reads that a run on an account's own AI blanks: blank, they are left out.
-BLANK_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GITHUB_TOKEN",
+BLANK_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+                  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "COPILOT_GITHUB_TOKEN",
                   "GH_TOKEN", "GITHUB_TOKEN")  # fmt: skip
 
 
