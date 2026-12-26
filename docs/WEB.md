@@ -38,7 +38,7 @@ The page has three tabs:
   Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
   above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
   sort as your order), jobs found later show above the ones you placed, and **Back to rank
-  order** forgets it.
+  order** forgets it. If a move can't be saved, the rows go back to the last order that was.
 - **Companies**: the companies your profile picked, by name, each with how it stands (scanned, with
   the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
   jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
@@ -347,6 +347,10 @@ allows:
   it) if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token with the
   Copilot Requests permission can be pasted instead.
 
+A key or sign-in code being typed stays in its own field while another provider is connected,
+checked or disconnected, and a code that couldn't be sent stays to send again. The page drops what
+was typed if another account turns out to be signed in now.
+
 While either sign-in is open on the Profile, its page asks the server how it is going. A request
 that fails is asked again, waiting longer each time, and after five retries in a row the page says
 why and stops; an answer that the sign-in ended stops it at once.
@@ -429,7 +433,9 @@ changes your password (your other browsers are signed out then). For the owner i
 **People**: everyone's account, status and last sign-in, **Make an invite code** for an email,
 **Reset password** (a reset code for someone who forgot theirs), **Turn sign-in off** (signs them
 out at once, until turned back on) and **Remove sign-in**. Hand each code over yourself, as the
-code or as the link it comes with (or have it emailed, below); each works once, for 7 days. After
+code or as the link it comes with (or have it emailed, below); each works once, for 7 days. The
+link opens its form with the code filled in, also when pasted into a tab already on the sign-in
+screen. After
 5 failed tries in 15 minutes an email waits before it may try again, and one network gets 20
 sign-in, sign-up and reset tries in 15 minutes, whatever emails it names; either way the screen
 says how many minutes to wait. At most two passwords are checked at once, so when many people
@@ -609,7 +615,8 @@ any answer after that, or commute tiers drafted later, updates them):
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values (old → new)
 and offers **Use my answers instead**, which replaces them in your own files and re-ranks the
-Jobs table. Values the survey wrote earlier are updated freely, until you change them in the
+Jobs table. An answer open for editing stays open as it is. (Only one is open at a time: opening
+another over unsaved changes asks first.) Values the survey wrote earlier are updated freely, until you change them in the
 file. (Versions before this rule didn't record which values were yours, so after updating, a
 value already in those files is kept as yours the first time a new answer would change it.) To do the same from the command
 line:
