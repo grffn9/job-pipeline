@@ -27,7 +27,7 @@ import tempfile
 import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -419,6 +419,42 @@ def launch_command(argv: list[str]) -> str | list[str]:
     return list(argv)
 
 
+def run_cli_process(
+    command: str | list[str],
+    *,
+    input: str,
+    timeout: float,
+    cwd: str | None,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run for a CLI, except that a timeout or Ctrl+C kills everything the CLI
+    started too: on Windows subprocess.run kills only the .cmd shim, then waits for the program
+    behind it to finish. The model-backends bridge's killTree does the same there."""
+    from .agent import _kill_tree  # agent imports this module
+
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=cwd,
+        env=env,
+    )
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        if proc.poll() is None:
+            _kill_tree(proc)
+        # Closes the pipes, without waiting on a program that outlived even that.
+        with suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=1)
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, out, err)
+
+
 @dataclass
 class Backend:
     name: str  # copilot | gemini | claude
@@ -515,16 +551,8 @@ class Backend:
                 )
             except model_backends.ModelBackendsError as e:
                 raise LLMError(f"{self.name} couldn't run through model-backends: {e}") from None
-        proc = subprocess.run(
-            launch_command(cmd),
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.timeout,
-            cwd=cwd,
-            env=env,
+        proc = run_cli_process(
+            launch_command(cmd), input=prompt, timeout=self.timeout, cwd=cwd, env=env
         )
         return proc.returncode, proc.stdout, proc.stderr
 

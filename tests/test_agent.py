@@ -995,6 +995,9 @@ class Reaped:
         self.waits.append(timeout)
         return -9
 
+    def kill(self):
+        pass  # already dead, as after the group kill
+
 
 @pytest.fixture
 def posix_kills(monkeypatch):

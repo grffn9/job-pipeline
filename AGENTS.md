@@ -29,7 +29,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `match.py` regex prefilter and clearance rules, `llm.py` the AI prompts (classification/
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
-  adapters in `ai_adapters.py`, which go through the Node `model-backends` package (`package.json`, `npm ci`) by way of `model_backends.py` and its `model_backends_bridge.mjs` when Node and it are there (its `run` for tool-free calls; its `web_run` and `cli_exec` for the web-search calls and CLI runs its adapters don't offer; tests of that path fake the bridge, `fake_bridge` in `tests/conftest.py`), spend and limit pauses in the shared `ai_usage.py` ledger, which
+  adapters in `ai_adapters.py`, which go through the Node `model-backends` package (`package.json`, `npm ci`) by way of `model_backends.py` and its `model_backends_bridge.mjs` when Node and it are there (its `run` for tool-free calls; its `web_run` and `cli_exec` for the web-search calls and CLI runs its adapters don't offer; a CLI past its limit is stopped with everything it started, by the bridge's `killTree` or, without the bridge, `llm.run_cli_process`; tests of that path fake the bridge, `fake_bridge` in `tests/conftest.py`), spend and limit pauses in the shared `ai_usage.py` ledger, which
   never holds prompt text and also records each ui apply and scan run by account, which
   `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
