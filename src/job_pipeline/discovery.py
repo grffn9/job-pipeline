@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from . import boards, http, link_check, llm, location, match, onboarding, posting
+from . import boards, http, link_check, llm, location, match, onboarding, posting, qualify
 from .companies import is_job_board
 from .db import norm
 from .models import Job
@@ -590,6 +590,8 @@ def _passes_filters(
         )
         if not verdict.keep:
             return verdict.reason
+    if target is not None:
+        return qualify.unmet(job.description, target.level, target.degree)
     return ""
 
 

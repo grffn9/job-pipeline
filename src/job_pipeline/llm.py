@@ -31,7 +31,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import culture, match, model_backends, redact, service_tokens
+from . import culture, match, model_backends, qualify, redact, service_tokens
 from .comp import Pay, _plausible
 from .companies import is_job_board
 from .models import CATEGORIES, Job
@@ -715,6 +715,11 @@ def _target_screen(target: match.Target) -> str:
     )
 
 
+# Characters of a posting classify shows: its start and the sentences that state years of
+# experience, which scan.snippet_for_level puts after it.
+SNIPPET = 600
+
+
 def classify(
     jobs: list[Job],
     backend: Backend | Chain,
@@ -733,7 +738,7 @@ def classify(
         chunk = jobs[i : i + batch]
         lines = []
         for n, j in enumerate(chunk):
-            snippet = re.sub(r"\s+", " ", j.description)[:350]
+            snippet = re.sub(r"\s+", " ", j.description)[:SNIPPET]
             lines.append(f"{n} | {j.company} | {j.title} | {j.location} | {snippet}")
         prompt = (
             screen
@@ -1016,6 +1021,11 @@ def scan_site(
                 "Search the site for those job titles. "
             )
         levels = f"Only include postings that suit {_level_wanted(target)}. {_MEMBER_OF_STAFF}."
+        if has := qualify.degree_level(target.degree):  # its name here, never the typed text
+            levels += (
+                f" Skip postings whose minimum qualifications need a degree above "
+                f"{qualify.DEGREE_TEXT[has]}, unless they accept experience instead."
+            )
     prompt = (
         f"Find open job postings at {company} on its official careers site: {careers_url}\n"
         f"{hint}\n"
@@ -1034,7 +1044,8 @@ def scan_site(
         'needed or not mentioned, "unclear" if mentioned without saying which.\n'
         f"- materials: documents to submit, from: {', '.join(MATERIALS)}.\n"
         + culture.ASK
-        + "- summary: two sentences from the posting, including any clearance requirement.\n\n"
+        + "- summary: two sentences from the posting, including any clearance requirement and the "
+        "minimum degree and years of experience it requires.\n\n"
         "Reply with ONLY a JSON array (empty if none): "
         '[{"title": "", "location": "", "url": "", "deadline": "", "materials": ["Resume"], '
         '"workplace": "", "pay": null, "clearance": "none", "culture": 0, '

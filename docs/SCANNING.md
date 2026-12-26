@@ -15,6 +15,14 @@ How `scan` decides, per company:
    dropped only on positive evidence that none of its places suit you, for example every place
    is outside `filters.countries`. An unknown place always keeps it. A Workday "3 Locations" is
    looked up first and judged again once the real places are known.
+   **Minimum qualifications** are checked here too, from the posting's full text, against the
+   level and degree you gave (the setup survey's, else `experience_level` and `degree` in
+   prefs.yaml). A job is dropped when it needs a master's or doctorate above your degree, or
+   asks for more than 2 years of experience at entry level (5 at mid level). Preferred
+   qualifications never count, and a degree that experience may replace ("PhD or equivalent
+   experience") doesn't either. The report gives the reason: `needs a master's degree`,
+   `needs a doctorate` or `asks for more years of experience`. Jobs already in the database
+   and those you add yourself aren't checked.
 4. **Merge duplicates.** Postings with the same title become one job with extra locations,
    kept by the posting with the best location (so its link and pay match where it ranks); a
    posting dropped after its lookup never takes the others with it.

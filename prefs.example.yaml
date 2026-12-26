@@ -90,6 +90,10 @@ rank: [location, fde, comp, effort]
 # classified it as, or the first one whose every word is in its title. Empty: `title` ranks
 # every job the same.
 # titles: [Forward Deployed Engineer, Machine Learning Engineer, AI Engineer]
+# Your level (internship, entry, mid, senior, lead or any) and highest degree. A scan drops jobs
+# that need a higher degree, or more than 2 years of experience at entry level (5 at mid).
+# experience_level: entry
+# degree: B.S.
 # Kinds of company you want, most wanted first, for the `size` rank key: any of large,
 # midsize, growth (scale-ups), startup, small and public (government, nonprofits and
 # universities). employer_types gives each employer's kind; the setup survey fills both.

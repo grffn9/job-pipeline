@@ -48,6 +48,8 @@ class Prefs:
     fields: tuple[str, ...] = ()
     # Experience level wanted (a LEVELS value, or "" for default).
     experience_level: str = ""
+    # The person's highest degree ("B.S."): postings that need a higher one are dropped.
+    degree: str = ""
     # Skills and trade licenses / certifications listed in the profile.
     skills: tuple[str, ...] = ()
     certifications: tuple[str, ...] = ()
@@ -131,6 +133,7 @@ _TOP_KEYS = (
     "titles",
     "fields",
     "experience_level",
+    "degree",
     "skills",
     "certifications",
     "company_types",
@@ -303,6 +306,14 @@ def _experience_level(value: object) -> str:
     return level
 
 
+def _degree(value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise PrefsError(f"degree must be text like 'B.S.', not {value!r}")
+    return " ".join(value.split())
+
+
 def _company_types(value: object) -> tuple[str, ...]:
     """Kinds of company, most wanted first, each once."""
     if value is None:
@@ -440,6 +451,7 @@ def parse_prefs(data: dict | None) -> Prefs:
         titles=_titles(data.get("titles")),
         fields=_text_list(data.get("fields"), "fields"),
         experience_level=_experience_level(data.get("experience_level")),
+        degree=_degree(data.get("degree")),
         skills=_text_list(data.get("skills"), "skills"),
         certifications=_text_list(data.get("certifications"), "certifications"),
         company_types=_company_types(data.get("company_types")),

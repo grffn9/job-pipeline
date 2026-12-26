@@ -1114,6 +1114,13 @@ def _listed(variants: object) -> list[str]:
     return [v for v in variants if isinstance(v, str)] if isinstance(variants, list) else []
 
 
+def degree_answered(answers: Mapping[str, object]) -> str:
+    """The degree typed on the education step, on one line; "" for none."""
+    edu = answers.get("education")
+    degree = edu.get("degree") if isinstance(edu, dict) else None
+    return " ".join(degree.split()) if isinstance(degree, str) else ""
+
+
 def target_for_answers(
     answers: Mapping[str, object], variants: Mapping[str, object] | None = None
 ) -> Target | None:
@@ -1131,7 +1138,9 @@ def target_for_answers(
         for t in titles
         if (vs := tuple(v for v in drafted.get(t.lower(), []) if isinstance(v, str) and v))
     )
-    return Target(titles, level if level in LEVELS else "", written)
+    return Target(
+        titles, level if level in LEVELS else "", written, degree=degree_answered(answers)
+    )
 
 
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
@@ -1843,6 +1852,7 @@ def prefs_for_answers(
         fields=tuple(str(f) for f in fields if isinstance(f, str) and f.strip())
         if isinstance(fields, list) and fields
         else base.fields,
+        degree=degree_answered(answers) if "education" in answers else base.degree,
         experience_level=(
             level if isinstance(level, str) and level in LEVELS else base.experience_level
         ),
