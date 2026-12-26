@@ -130,15 +130,21 @@ def is_link(label: str) -> bool:
 _COUNTRY_RE = re.compile(r"\bu\.(?:s\.(?:a\.)?|k\.)")
 
 
-def _first_sentence(label: str) -> str:
-    """The question itself: the rest of a long label is guidance ("Write it yourself...")."""
-    return re.split(r"(?<=[?.!:])\s", label, maxsplit=1)[0]
+def _tidy(label: str) -> str:
+    """label tidied and lowercased. "U.S." loses its periods, which would end a sentence."""
+    return _COUNTRY_RE.sub(lambda m: m[0].replace(".", ""), _clean(label))
+
+
+def sentences(label: str) -> list[str]:
+    """Every sentence of a label, tidied and lowercased for matching."""
+    text = re.sub(r"\b([ei])\.([ge])\.", r"\1\2", _tidy(label))  # "e.g." ends no sentence
+    return re.split(r"(?<=[?.!:])\s", text)
 
 
 def question(label: str) -> str:
-    """A label's question, tidied and lowercased for matching: its first sentence. "U.S." loses
-    its periods, which would end the sentence before "without sponsorship"."""
-    return _first_sentence(_COUNTRY_RE.sub(lambda m: m[0].replace(".", ""), _clean(label)))
+    """A label's question, tidied and lowercased for matching: its first sentence, as the rest
+    of a long label is guidance ("Write it yourself...")."""
+    return re.split(r"(?<=[?.!:])\s", _tidy(label), maxsplit=1)[0]
 
 
 def is_essay(f: Field) -> bool:

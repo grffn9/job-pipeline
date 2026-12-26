@@ -86,45 +86,112 @@ _LEGAL_RE = re.compile(
     r"non-?compete|non-?solicit\w*|signature|e-?sign\w*|initials|export control\w*|itar|"
     r"government official|conflict of interest|confirm\w*|withh[eo]ld\w*|declar\w*)\b"
 )
-_AUTHORIZED = (
-    r"\b(?:(?:authori[sz]ed|eligible|entitled|permitted|legally able|right) to work|"
-    r"work (?:authori[sz]ation|permit))\b"
-)
-_AUTHORIZED_RE = re.compile(_AUTHORIZED)
-# Whether the person needs a permit or authorization, which the profile's "authorized" doesn't
-# say. Needing sponsorship "for a work permit" is a sponsorship question instead.
-_NEEDS_PERMIT_RE = re.compile(
-    r"\byou(?:r|rself)?\b[^.?!;]*\b(?:need(?:s|ing)?|requir(?:e|es|ing)|required to)\b"
-    rf"(?:(?!\bsponsor)[^.?!;])*?{_AUTHORIZED}|"
-    r"\b(?:is|will|would)(?: an?| any)? work (?:authori[sz]ation|permit) (?:be )?"
-    r"(?:needed|required)\b"
+# What a choice question is about, which says why one is left.
+_AUTHORIZED_RE = re.compile(
+    r"\b(?:authori[sz]\w*|(?:eligible|entitled|permitted|legally able|right) to work|work permit)\b"
 )
 _SPONSORSHIP_RE = re.compile(r"\bsponsor\w*")
-# Authorized "without the need for sponsorship": one answer that both of the profile's decide.
-# "Can you work" or "able to work" without it asks the same; anything between "work" and
-# "without" must be a place, so "work onsite without sponsorship" doesn't count.
-_WITHOUT_SPONSORSHIP_RE = re.compile(r"\b(without|with no|no need (for|of))\b[^,;]*\bsponsor")
-_ABLE_TO_WORK_RE = re.compile(
-    r"\b(?:can you|able to) (?:legally |lawfully |currently )*work "
-    r"(?:legally |lawfully )?(?:(?:in|within|for|here)\b[^,;]*)?(?:without|with no|no need)\b"
+_WITHOUT_SPONSORSHIP_RE = re.compile(r"\b(?:without|with no|no need)\b[^,;]*\bsponsor")
+_RELOCATE_RE = re.compile(r"\brelocat\w*")
+
+# The work-authorization, sponsorship and relocation questions the profile answers, each matched
+# whole. A Yes or No is a statement on an application, and one more word can turn it around or
+# ask something else ("temporary work authorization", "not authorized", "unable to relocate"), so
+# a question with anything these don't know is left for the person. Add a wording here only when
+# the profile's answer is right for it.
+_JOB = (
+    r"(?:this|the|that|our) (?:job|role|position|opportunity)"
+    r"(?:(?: for which)? you are applying(?: for| to)?)?"
 )
-# A "without sponsorship" question whose Yes means something else: asked in the negative, or
-# with a second question about what the person needs.
-_UNCLEAR_WITHOUT_RE = re.compile(
-    r"\b(?:unable|cannot|can['\u2019]t|"
-    r"not (?:\w+ )?(?:able|authori[sz]ed|eligible|entitled|permitted))\b|"
-    r"\b(?:do|will|would) you\b(?:(?!\bwith(?:out| no)\b|\bno\b)[^.?!;])*\b(?:need|require)\b"
+# The job's country, by name or description ("the country for which you are applying").
+_COUNTRY = (
+    r"(?:(?:the )?(?:u\.?s\.?(?:a\.?)?|united states(?: of america)?(?: \(usa?\))?|u\.?k\.?|"
+    r"united kingdom(?: \(uk\))?|eu|european union|netherlands|philippines|czech republic|"
+    r"united arab emirates|uae)|"
+    r"argentina|australia|austria|belgium|brazil|bulgaria|canada|chile|china|colombia|costa rica|"
+    r"croatia|cyprus|czechia|denmark|egypt|estonia|finland|france|germany|greece|hong kong|"
+    r"hungary|india|indonesia|ireland|israel|italy|japan|kenya|latvia|lithuania|luxembourg|"
+    r"malaysia|malta|mexico|new zealand|nigeria|norway|pakistan|peru|poland|portugal|romania|"
+    r"saudi arabia|serbia|singapore|slovakia|slovenia|south africa|south korea|spain|sweden|"
+    r"switzerland|taiwan|thailand|turkey|ukraine|vietnam|"
+    r"(?:this|that) (?:country|location)|"
+    r"the (?:country|location)(?:"
+    rf" of {_JOB}|"
+    r"(?: (?:in|for|to) which| where| that)? you (?:are applying|applied|(?:will|would) be working)"
+    r"(?: for| to| in)?|"
+    rf"(?: in which| where) {_JOB} is (?:located|based)))"
 )
-# Willing to move for the job: "relocate", "relocating", or open/willing to "relocation".
-_RELOCATE_RE = re.compile(
-    r"\brelocat(e|ing)\b|\b(willing|open|able|prepared|happy|interested)\b.*\brelocation\b"
+_IN = rf"(?: (?:here|there|(?:in|within) {_COUNTRY}))?"
+_LEGALLY = r"(?:(?:legally|lawfully|currently|presently|now) )*"
+_NOW = r"(?:now|currently|presently|today|at this time|at present)"
+_LATER = r"(?:(?:at any (?:time|point) )?in (?:the )?future|at any (?:time|point)|later)"
+_WHEN = rf"(?:(?:either )?{_NOW}(?:,? (?:or|and|and/or) {_LATER})?|{_LATER})"
+_WORK = rf"to {_LEGALLY}work(?: legally| lawfully)?{_IN}"
+_ARE_AUTHORIZED = (
+    rf"(?:are you {_LEGALLY}(?:authori[sz]ed|eligible|entitled|permitted|(?<=legally )able)"
+    rf" {_WORK}|"
+    rf"do you {_LEGALLY}have (?:the )?(?:legal )?(?:right|authori[sz]ation|permission) {_WORK})"
 )
-# Relocation help, or where the person lives now: left, whatever they'd move.
-_RELOCATE_OTHER_RE = re.compile(
-    r"\brelocation (assistance|package|support|benefits?|expenses?|costs?|reimburse\w*|"
-    r"bonus|stipend|help)\b|\b(need|require\w*)\b.*\brelocat|"
-    r"\b(located|live|living|reside\w*|based|currently in)\b"
+_HAVE_PERMIT = (
+    rf"do you {_LEGALLY}(?:have|hold|possess) (?:(?:an?|the|any|current|valid|required|necessary|"
+    r"legal|proper|appropriate) )*work (?:authori[sz]ation|permit)"
+    rf"(?: (?:in|for) {_COUNTRY})?"
 )
+_CAN_WORK = (
+    rf"(?:can you {_LEGALLY}work(?: legally| lawfully)?{_IN}|"
+    rf"(?:are you|will you be) {_LEGALLY}able {_WORK})"
+)
+_SPONSORSHIP = (
+    r"(?:(?:any|an?|our|current or future|company|employer|visa|work|employment|immigration|"
+    r"permit|authori[sz]ation|(?:form|type|kind) of) )*sponsorship"
+    r"(?:"
+    r" for (?:(?:an?|any|your|employment|employment-based|work|working|immigration) )*"
+    r"(?:visa(?: status)?|work permit|work authori[sz]ation|immigration status)|"
+    r" to (?:obtain|maintain|obtain or maintain) (?:your )?work authori[sz]ation|"
+    rf" (?:in order )?(?:{_WORK}|to continue (?:to work|working){_IN})|"
+    r" (?:from|by) (?:us|an employer|your employer|the company|our company)|"
+    rf" for {_JOB}|"
+    rf",? {_WHEN}|"
+    r",? or will you in the future|"
+    r" \((?:eg|for example|such as)[^()?]*\)"
+    r")*"
+)
+_END = r"(?: \((?:required|yes/no|yes or no)\))?[ *:?.]*"
+_IS_AUTHORIZED_RE = re.compile(
+    rf"(?:{_ARE_AUTHORIZED}(?: {_NOW}| for {_JOB})?|{_HAVE_PERMIT}){_END}"
+)
+_NEEDS_SPONSORSHIP_RE = re.compile(
+    rf"(?:if hired,? )?(?:do|will|would) you,?(?: {_WHEN},?)?"
+    rf"(?: or (?:do|will|would) you,?(?: {_WHEN},?)?)? (?:need|require) {_SPONSORSHIP}{_END}"
+)
+# Authorized or able to work "without the need for sponsorship": one answer that both of the
+# profile's decide.
+_WORKS_WITHOUT_RE = re.compile(
+    rf"(?:{_ARE_AUTHORIZED}|{_CAN_WORK}),? (?:without|with no)"
+    r"(?: (?:the |any )?(?:need|requirement) (?:for|of)| requiring| needing)?"
+    rf" {_SPONSORSHIP}{_END}"
+)
+# A place to move to: a few words, none of which starts a condition or a second question.
+_MOVE_TO = (
+    r" to(?: (?!(?:and|or|if|for|by|in|on|at|with|within|without|before|after|but|not|when|unless|"
+    r"until|under|from|as|be|this|next|now|asap|\w+ly)\b)[\w.,'-]+){1,6}"
+)
+_WILLING_TO_MOVE_RE = re.compile(
+    r"(?:(?:are you|(?:would|will) you be) (?:currently )?"
+    r"(?:(?:willing|able|prepared|happy|open) to relocate|open to (?:relocating|relocation)|"
+    r"interested in (?:relocating|relocation))|"
+    r"(?:can|would|will) you relocate|would you consider (?:relocating|relocation))"
+    rf"(?:{_MOVE_TO})?(?: for (?:{_JOB}|work))?(?: if (?:needed|necessary|required|hired))?{_END}"
+)
+# Asked about today only: someone who will need sponsorship later may not need it yet.
+_NOW_RE = re.compile(rf"\b{_NOW}\b")
+_LATER_RE = re.compile(r"\b(?:future|later|at any (?:time|point))\b")
+# Beside the question, what may change its answer: how to answer it ("Select No if...").
+_HOW_TO_ANSWER_RE = re.compile(
+    r"\b(?:answer|select|choose|check|mark|say|pick)\b.*\b(?:if|unless|when|even)\b|"
+    r"\b(?:if|unless|when|even)\b.*\b(?:answer|select|choose|check|mark|say|pick)\b"
+)
+_STATUS_RE = re.compile(r"\b(?:visas?|citizen\w*|opt|cpt|h-?1b|green card|resident\w*)\b")
 _LINK_KINDS = (
     ("linkedin", re.compile(r"linked ?in")),
     ("github", re.compile(r"git ?hub")),
@@ -185,38 +252,66 @@ def _link_kinds(question: str) -> str:
     return ""
 
 
-def _answer(question: str, person: Applicant) -> tuple[str, str]:
-    """A choice question's (option, why left): the work-authorization or willing-to-relocate
-    answer the profile states, or ("", why) for anything else. Authorized or able to work
-    "without the need for sponsorship" is Yes only when the person is authorized and won't
-    need sponsorship."""
-    authorized = bool(_AUTHORIZED_RE.search(question))
-    sponsorship = bool(_SPONSORSHIP_RE.search(question))
-    relocate = bool(_RELOCATE_RE.search(question))
-    if relocate and (authorized or sponsorship):
-        return "", "two questions in one (relocation and work authorization): yours to answer"
-    if authorized and _NEEDS_PERMIT_RE.search(question):
-        return "", f"whether you need a work permit or authorization: {YOURS}"
-    without = bool(_WITHOUT_SPONSORSHIP_RE.search(question))
-    if authorized and sponsorship and not without:
-        return "", "two questions in one (authorization and sponsorship): yours to answer"
-    if without:
-        if _UNCLEAR_WITHOUT_RE.search(question) or not (
-            authorized or _ABLE_TO_WORK_RE.search(question)
-        ):
-            return "", f"working without sponsorship: {YOURS}"
-        if person.authorized is None or person.sponsorship is None:
-            return "", f"work authorization: {NOT_STATED}"
-        return ("Yes" if person.authorized and not person.sponsorship else "No"), ""
-    if relocate:
-        if _RELOCATE_OTHER_RE.search(question):
-            return "", f"relocation help or where you live: {YOURS}"
+def _why_left(text: str) -> str:
+    """Why a choice question _answer() doesn't read is the person's, by what text mentions."""
+    authorized = bool(_AUTHORIZED_RE.search(text))
+    sponsorship = bool(_SPONSORSHIP_RE.search(text))
+    if _RELOCATE_RE.search(text):
+        if authorized or sponsorship:
+            return f"two questions in one (relocation and work authorization): {YOURS}"
+        return f"not simply whether you'd relocate: {YOURS}"
+    if _WITHOUT_SPONSORSHIP_RE.search(text):
+        return f"working without sponsorship: {YOURS}"
+    if authorized and sponsorship:
+        return f"two questions in one (authorization and sponsorship): {YOURS}"
+    if authorized:
+        return f"not simply whether you're authorized to work: {YOURS}"
+    if sponsorship:
+        return f"not simply whether you need sponsorship: {YOURS}"
+    return YOURS
+
+
+def _plain_question(label: str) -> str:
+    """The one sentence of label that is a question the profile answers, "" when there is none
+    or when the rest of label asks another or may change its answer."""
+    parts = forms.sentences(label)
+    shapes = (_IS_AUTHORIZED_RE, _NEEDS_SPONSORSHIP_RE, _WORKS_WITHOUT_RE, _WILLING_TO_MOVE_RE)
+    at = next((i for i, s in enumerate(parts) if any(r.fullmatch(s) for r in shapes)), None)
+    if at is None:
+        return ""
+    before, after = parts[:at], parts[at + 1 :]
+    if any("?" in s or _HOW_TO_ANSWER_RE.search(s) for s in before + after):
+        return ""
+    changes = (_AUTHORIZED_RE, _SPONSORSHIP_RE, _RELOCATE_RE, _STATUS_RE, _LEGAL_RE)
+    if any(r.search(s) for s in after for r in changes):
+        return ""
+    return parts[at]
+
+
+def _answer(label: str, person: Applicant) -> tuple[str, str]:
+    """A choice question's (option, why left): the work-authorization, sponsorship or
+    willing-to-relocate answer the profile states, for a question that asks just that, or
+    ("", why) for anything else. Authorized or able to work "without the need for sponsorship"
+    is Yes only when the person is authorized and won't need sponsorship."""
+    question = _plain_question(label)
+    if not question:
+        return "", _why_left(" ".join(forms.sentences(label)))
+    if _WILLING_TO_MOVE_RE.fullmatch(question):
         if person.relocate is None:
             return "", f"relocation: {NOT_STATED}"
         return ("Yes" if person.relocate else "No"), ""
-    stated = person.authorized if authorized else person.sponsorship if sponsorship else None
-    if not (authorized or sponsorship):
-        return "", YOURS
+    if _IS_AUTHORIZED_RE.fullmatch(question):
+        stated = person.authorized
+    else:
+        stated = person.sponsorship
+        without = bool(_WORKS_WITHOUT_RE.fullmatch(question))
+        if without and None in (person.authorized, person.sponsorship):
+            return "", f"work authorization: {NOT_STATED}"
+        now_only = _NOW_RE.search(question) and not _LATER_RE.search(question)
+        if now_only and person.sponsorship and not (without and not person.authorized):
+            return "", f"whether you need sponsorship already: {YOURS}"
+        if without:
+            stated = person.authorized and not person.sponsorship
     if stated is None:
         return "", f"work authorization: {NOT_STATED}"
     return ("Yes" if stated else "No"), ""
@@ -242,7 +337,7 @@ def _step(f: forms.Field, person: Applicant, resume: Path, letter: Path | None) 
             )
         return "yours to upload"
     if f.kind == "choice":
-        option, why = _answer(q, person)
+        option, why = _answer(f.label, person)
         return Step(f.key, f.label, "choice", option) if option else why
     if f.kind in _TEXT_KINDS and forms.is_link(q) and (kinds := _link_kinds(q)):
         value = _link(person, kinds)
