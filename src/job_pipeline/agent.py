@@ -404,9 +404,10 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
 # nothing: it fails the same way the sandbox would.
 BWRAP_PROBE = ("--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unshare-user",
                "--cap-drop", "ALL", "--proc", "/proc", "--")  # fmt: skip
-# Claude Code then starts each command in a second user namespace, inside bubblewrap's, which
-# Ubuntu's AppArmor profile for bubblewrap refuses. unshare does the same, where it is installed.
-NESTED_PROBE = ("--user", "--map-root-user", "true")
+# Claude Code then starts each command in a second user namespace, inside bubblewrap's, with a /proc
+# of its own: Ubuntu's AppArmor profile for bubblewrap refuses the first, and a container's may
+# refuse the second. unshare does the same, where it is installed.
+NESTED_PROBE = ("--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "true")
 PROBE_WAIT = 20  # seconds
 
 

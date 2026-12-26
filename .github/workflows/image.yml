@@ -72,9 +72,10 @@ jobs:
           COMPOSE_PROJECT_NAME: job-pipeline
         run: |
           docker tag "ghcr.io/${{ github.repository }}:sha-${{ github.sha }}" job-pipeline-app
+          # Not in /tmp, which copilot's sandbox hides.
           in_app() {
             docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" \
-              -e UV_PROJECT_ENVIRONMENT=/tmp/venv "$@"
+              -e UV_PROJECT_ENVIRONMENT=/home/appuser/venv "$@"
           }
           in_app -e REQUIRE_CLAUDE=1 -e SANDBOX_BLOCKED=1 app \
             uv run --frozen pytest -v -p no:cacheprovider tests/test_claude_sandbox.py -k apply_stops_first
@@ -97,4 +98,4 @@ jobs:
             --headless --disable-gpu --dump-dom about:blank'
       - name: Show what AppArmor refused
         if: failure()
-        run: sudo dmesg | grep 'profile="job-pipeline"' || true
+        run: sudo dmesg | grep -E 'job-pipeline|suppressed' || true
