@@ -80,7 +80,7 @@ _MAX_SIDE = 1584  # points: 22 inches, the largest page Word allows
 _UNREADABLE = (
     OSError,
     zipfile.BadZipFile,
-    KeyError,
+    LookupError,
     ElementTree.ParseError,
     zlib.error,
     EOFError,
@@ -117,7 +117,7 @@ def read(path: Path) -> dict:
     try:
         with zipfile.ZipFile(path) as z:
             z.getinfo("[Content_Types].xml")
-            root = ElementTree.fromstring(_unpacked(z, "word/document.xml", MAX_PART))
+            root = ElementTree.fromstring(unpacked(z, "word/document.xml", MAX_PART))
             parts = {
                 name: _part(z, f"word/{name}.xml")
                 for name in ("styles", "numbering", "settings", "theme/theme1")
@@ -206,7 +206,7 @@ def image(path: Path, name: str) -> tuple[bytes, str]:
         raise ValueError("no such image in the document")
     try:
         with zipfile.ZipFile(path) as z:
-            data = _unpacked(z, MEDIA + name, MAX_IMAGE)
+            data = unpacked(z, MEDIA + name, MAX_IMAGE)
     except _UNREADABLE as e:
         raise ValueError("no such image in the document") from e
     for start, kind in _IMAGE_STARTS:
@@ -215,7 +215,7 @@ def image(path: Path, name: str) -> tuple[bytes, str]:
     raise ValueError("not an image the page can show")
 
 
-def _unpacked(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
+def unpacked(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
     """A part's bytes. BadZipFile when it unpacks to more than limit, whatever size the zip
     says it has, or is packed in a way no .docx is."""
     info = z.getinfo(name)
@@ -282,14 +282,14 @@ def headers(path: Path) -> list[dict[str, ElementTree.Element | None]]:
     a ValueError, since a caller keeps their text."""
     try:
         with zipfile.ZipFile(path) as z:
-            root = ElementTree.fromstring(_unpacked(z, "word/document.xml", MAX_PART))
+            root = ElementTree.fromstring(unpacked(z, "word/document.xml", MAX_PART))
             rels = _rels(z, "word/document.xml")
             settings = None
             if "word/settings.xml" in z.namelist():
-                settings = ElementTree.fromstring(_unpacked(z, "word/settings.xml", MAX_PART))
+                settings = ElementTree.fromstring(unpacked(z, "word/settings.xml", MAX_PART))
 
             def load(rid: str) -> ElementTree.Element:
-                return ElementTree.fromstring(_unpacked(z, rels[rid], MAX_PART))
+                return ElementTree.fromstring(unpacked(z, rels[rid], MAX_PART))
 
             return list(_shown_margins(root, settings, "header", load))
     except _UNREADABLE as e:
@@ -392,7 +392,7 @@ def _margin(
 def _part(z: zipfile.ZipFile, name: str, limit: int = MAX_PART) -> ElementTree.Element | None:
     """An optional part of the package: None when it isn't there or can't be read."""
     try:
-        return ElementTree.fromstring(_unpacked(z, name, limit))
+        return ElementTree.fromstring(unpacked(z, name, limit))
     except _UNREADABLE:
         return None
 
@@ -1107,9 +1107,12 @@ def _joined(runs: list[dict]) -> list[dict]:
 
 
 def _symbol(code: str | None) -> str:
+    """The character of a w:sym by its hex code, "" for a code that is no character."""
     try:
         point = int(code or "", 16)
     except ValueError:
+        return ""
+    if not 0x20 <= point <= 0x10FFFF or 0xD800 <= point <= 0xDFFF:
         return ""
     return _SYMBOLS.get(point, "•") if 0xF000 <= point <= 0xF0FF else chr(point)
 

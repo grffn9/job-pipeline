@@ -373,9 +373,48 @@ def test_docx_text_turns_a_damaged_zip_into_a_value_error(tmp_path, monkeypatch,
     def damaged(self, name, *args, **kwargs):
         raise error
 
-    monkeypatch.setattr(zipfile.ZipFile, "read", damaged)
+    monkeypatch.setattr(zipfile.ZipFile, "open", damaged)
     with pytest.raises(ValueError, match="Not a readable .docx"):
         apply.docx_text(path)
+
+
+def test_docx_text_refuses_a_document_nested_too_deep(tmp_path):
+    body = "<w:sdt>" * 1500 + "<w:p/>" + "</w:sdt>" * 1500
+    with pytest.raises(ValueError, match="nested too deep"):
+        apply.docx_text(make_docx(tmp_path / "deep.docx", body))
+
+
+def test_docx_text_refuses_a_document_that_unpacks_to_too_much(tmp_path):
+    body = "<w:p/>" + " " * apply.MAX_DOCX_XML
+    with pytest.raises(ValueError, match="too big"):
+        apply.docx_text(make_docx(tmp_path / "huge.docx", body))
+
+
+def test_docx_text_reads_a_very_long_cv_whole(tmp_path):
+    line = "Led the design of a data pipeline used by three hospitals. " * 2
+    run = f'<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>{line}</w:t></w:r></w:p>'
+    text = apply.docx_text(make_docx(tmp_path / "cv.docx", run * 20_000))  # some 400 pages
+    assert text == "\n".join([line] * 20_000)
+
+
+def test_docx_text_reads_moved_text_only_where_it_went(tmp_path):
+    def para(text, moved=""):
+        run = f"<w:r><w:t>{text}</w:t></w:r>"
+        return f"<w:p>{f'<w:{moved}>{run}</w:{moved}>' if moved else run}</w:p>"
+
+    body = para("Built agents.", "moveFrom") + para("Ran a lab.") + para("Built agents.", "moveTo")
+    text = apply.docx_text(make_docx(tmp_path / "moved.docx", body))
+    assert text.split("\n") == ["", "Ran a lab.", "Built agents."]
+
+
+def test_docx_text_refuses_an_encoding_nobody_knows(tmp_path):
+    path = tmp_path / "odd.docx"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/document.xml", '<?xml version="1.0" encoding="none-such"?><w/>')
+    for read in (apply.docx_text, apply.docx_page.read):
+        with pytest.raises(ValueError, match="Not a readable .docx"):
+            read(path)
 
 
 def test_docx_text_reads_words_own_tabs_and_hyphens_but_not_tab_settings(tmp_path):

@@ -3499,6 +3499,22 @@ def test_the_review_sends_each_documents_page_layout_to_draw(site):
     assert answers["page"] is None  # not a Word document
 
 
+@pytest.mark.parametrize("damage", ["nested", "huge"])
+def test_a_damaged_document_says_so_and_the_other_pieces_still_open(site, damage):
+    from test_apply import make_docx
+
+    folder = packet(site)
+    deep = "<w:sdt><w:sdtContent>" * 700 + "<w:p/>" + "</w:sdtContent></w:sdt>" * 700
+    body = deep if damage == "nested" else "<w:p/>" + " " * apply.MAX_DOCX_XML
+    make_docx(folder / "4_Acme_AI_Resume.docx", body)
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    assert status == 200
+    resume, letter, answers = data["pieces"]
+    assert (resume["text"], resume["page"]) == (ui.UNREADABLE, None)
+    assert letter["text"] == "Dear Acme,\nI want to [why]." and letter["page"]
+    assert "Agents." in answers["text"]
+
+
 def test_the_review_finds_documents_named_after_the_applicant(site):
     from test_apply_build import write_docx
 

@@ -93,7 +93,7 @@ from .llm import PROVIDER_KEY_VARS, AISetupRequired, AIUnreachable, LLMError
 from .local_server import LocalServer
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
-from .previews import ApprovalRequired, Previews
+from .previews import UNREADABLE, ApprovalRequired, Previews
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
@@ -315,7 +315,6 @@ def packet_files(folder: Path) -> list[str]:
 
 
 PIECE_LABELS = {"resume": "Resume", "letter": "Cover letter", "answers": "Essay answers"}
-UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
