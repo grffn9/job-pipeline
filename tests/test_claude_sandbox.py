@@ -134,6 +134,7 @@ def run(monkeypatch):
             monkeypatch.delenv(var)
     for var in (OWN_KEY_VAR, OWN_AGENT_VAR, "JOB_PIPELINE_AGENT_SANDBOX"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(agent, "LINUX", sys.platform.startswith("linux"))  # conftest.py's is False
     model = Model()
     threading.Thread(target=model.serve_forever, daemon=True).start()
     monkeypatch.setenv("HOME", str(home))

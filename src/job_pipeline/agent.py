@@ -353,8 +353,9 @@ def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
 
 def agent_uv_cache() -> Path:
     """uv's cache for sandboxed agents: their own, so a package one downloads (or plants)
-    never reaches the person's own uv runs."""
-    return Path.home() / ".cache" / "job-pipeline" / "agent-uv"
+    never reaches the person's own uv runs. Its real path: a link on the way (~/.cache kept on
+    another disk) may not be there in the sandbox (_rebuilt)."""
+    return (Path.home() / ".cache" / "job-pipeline" / "agent-uv").resolve()
 
 
 def _claude_home() -> list[str]:
