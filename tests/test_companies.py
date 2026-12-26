@@ -269,6 +269,16 @@ def test_merge_checklist_with_nothing_new_leaves_the_copy_unchanged():
         ),
         ("https://jobs.lever.co/civic-arts", "Civic Arts"),
         ("https://boards.greenhouse.io/summithvac", "Summithvac"),
+        # A hosted board Jobvite serves is named by its path, not by Jobvite.
+        ("https://jobs.jobvite.com/acme", "Acme"),
+        ("https://jobs.jobvite.com/acme-robotics/job/oAbC123", "Acme Robotics"),
+        ("https://jobs.jobvite.com/careers/acme/jobs", "Acme"),
+        ("https://www.jobvite.com/careers", "Jobvite"),
+        # A region in front of the company's domain isn't its name.
+        ("https://jobs.eu.acme.com", "Acme"),
+        ("https://eu.jobs.acme.co.uk/openings", "Acme"),
+        ("https://jobs.uk.com", "Uk"),
+        ("https://acme.bamboohr.com/careers", "Acme"),
     ],
 )
 def test_company_name_from_a_board_url_is_the_company_not_the_board_site(url, name):

@@ -10,6 +10,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from itertools import accumulate
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from . import forms
@@ -578,7 +579,8 @@ def _name_matches_brand(company: str, brand: str) -> bool:
     """True when brand (a domain name or board slug, letters and digits only) reads as
     company's name: the name itself, with or without a corporate word (acmecareers, getacme),
     its first word(s) (acme for Acme Robotics), its words run together or its initials.
-    A name merely inside a longer brand (acmejobboard) doesn't count."""
+    A name merely inside a longer brand (acmejobboard) doesn't count, nor does a brand that is
+    only part of a word of the name (acme for Acmetric Labs)."""
     tokens = [t for t in re.findall(r"[a-z0-9]+", str(company or "").lower()) if t]
     if not tokens or not brand or brand in _GENERIC_BRAND_WORDS:
         return False
@@ -597,7 +599,7 @@ def _name_matches_brand(company: str, brand: str) -> bool:
             return True
         if len(base) >= 3 and brand.endswith(base) and brand[: -len(base)] in _BRAND_PREFIXES:
             return True
-    if len(brand) >= 4 and len(core_no_stop) >= 2 and joined_core.startswith(brand):
+    if len(brand) >= 4 and brand in accumulate(core_no_stop):  # its first word(s), whole
         return True
     sig = [t for t in core_no_stop if len(t) >= 3]
     if len(sig) >= 2 and _made_of(brand, sig):
@@ -614,17 +616,44 @@ def company_matches_host(company: str, host: str) -> bool:
 _BOARD_PARAMS_NOT_EMPLOYER = frozenset({"host", "wd"})  # which server, not whose board
 
 
+def _eightfold_matches(company: str, params: Mapping) -> bool:
+    """True when an Eightfold link's domain setting (acme.com) is company's, and so is the site
+    serving it: company's own, or its tenant of eightfold.ai. The domain alone is only a word in
+    the link, which a page on any site could carry."""
+    if not company_matches_host(company, str(params.get("domain") or "")):
+        return False
+    host = (urlsplit(str(params.get("base") or "")).hostname or "").lower()
+    if host.endswith(".eightfold.ai"):
+        tenant = host.removesuffix(".eightfold.ai")
+        return _name_matches_brand(company, re.sub(r"[^a-z0-9]", "", tenant))
+    return company_matches_host(company, host)
+
+
+def _on_companys_site(url: str, company: str, board: str) -> bool:
+    """True when url is on company's own site, by its name or its mapped board's."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    slug = re.sub(r"[^a-z0-9]", "", board.lower())
+    return company_matches_host(company, host) or (bool(slug) and slug == _registrable_brand(host))
+
+
 def ats_matches_company(url: str, company: str, entry: Mapping | None = None) -> bool:
     """True when an ATS posting or board URL is company's own: its sources.yaml entry (entry)
     names the same board, or the board's identifier (slug, tenant, site) reads as the
     company's name. A board with no identifier of its own (Amazon Jobs) counts when its host
-    is the company's. Any other employer's board, as in a page's "related jobs", is False."""
-    link = parse_link(url, dict(entry) if entry else None)
+    is the company's. A company-site link that names no board (?gh_jid=123) is read on the
+    entry's, so it counts only on the company's own site. Any other employer's board, as in a
+    page's "related jobs", is False."""
+    link = parse_link(url)
     ref = None if link else parse_board(url)
     if link is not None:
         source, params = link.source, link.params
     elif ref is not None:
         source, params = ref.source, ref.params
+    elif entry and parse_link(url, dict(entry)):
+        return _on_companys_site(url, company, str(entry.get("board") or ""))
     else:
         return False
     if entry and str(entry.get("source") or "").lower() == source:
@@ -636,6 +665,8 @@ def ats_matches_company(url: str, company: str, entry: Mapping | None = None) ->
         except ValueError:
             return False
         return company_matches_host(company, host)
+    if source == "eightfold":
+        return _eightfold_matches(company, params)
     return any(
         _name_matches_brand(company, re.sub(r"[^a-z0-9]", "", str(value).lower()))
         for key, value in params.items()
