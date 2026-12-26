@@ -145,7 +145,7 @@ def _unplaced(job: Job) -> bool:
 
 
 def _title_key(job: Job) -> str:
-    return re.sub(r"\W+", " ", job.title.lower()).strip()
+    return " ".join(match.title_words(job.title))
 
 
 def _buckets(jobs: list[Job]) -> list[list[Job]]:

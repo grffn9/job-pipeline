@@ -509,6 +509,7 @@ class Result:
     missing: list[Step] = field(default_factory=list)  # not on the page, or wouldn't take it
     stopped: str | None = None  # the blocker that stopped the fill, None when it ran through
     loaded: bool = True  # False when the form's page didn't load (stopped says why)
+    closed: bool = False  # its tab or the browser was closed: there is no form to hand over
 
 
 _CHANNELS = {"chrome": "chrome", "msedge": "msedge", "edge": "msedge", "chromium": None}
@@ -880,24 +881,37 @@ def _do(page: Any, step: Step) -> bool:
     return _type(page, step.key, step.value)
 
 
+_NAVIGATED = "a different page than the form (it navigated away)"
+_TAB_CLOSED = "the tab was closed"
+
+
+def _is_closed(page: Any, e: Exception) -> bool:
+    """Whether e, raised by a call on page, came of the person closing its tab or the browser.
+    The error can arrive before the page is marked closed, so its message counts too."""
+    return page.is_closed() or "has been closed" in str(e)
+
+
 def _blocked(page: Any) -> str | None:
     try:
         return blocker(page.evaluate(_SNAPSHOT))
-    except Exception:  # noqa: BLE001 - e.g. the page navigated away mid-read
-        return "a different page than the form (it navigated away)"
+    except Exception as e:  # noqa: BLE001 - e.g. the page navigated away mid-read
+        return _TAB_CLOSED if _is_closed(page, e) else _NAVIGATED
 
 
 def _wait_for_form(page: Any, plan: Plan) -> None:
     """Wait until one of the planned fields is on the page, or something blocks it; a page
-    that shows neither in time is handed over as it is."""
+    that shows neither in time, or can't be read, is left for the caller to look at."""
     selector = ", ".join(
         f"[{attr}={_css(s.key)}]" for s in plan.steps[:5] for attr in ("id", "name", "data-ui")
     )
     deadline = time.monotonic() + _FORM_MS / 1000
     while time.monotonic() < deadline:
-        if (selector and page.locator(selector).count()) or _blocked(page):
+        try:
+            if (selector and page.locator(selector).count()) or _blocked(page):
+                return
+            page.wait_for_timeout(_POLL_MS)
+        except Exception:  # noqa: BLE001 - its tab was closed, or it navigated away
             return
-        page.wait_for_timeout(_POLL_MS)
 
 
 def _settle(page: Any) -> None:
@@ -963,6 +977,10 @@ def _first_line(e: Exception) -> str:
 
 
 def _report(plan: Plan, result: Result, say: Callable[[str], None]) -> None:
+    if result.closed:  # nothing in the browser to finish
+        say(f"  {result.stopped[:1].upper()}{result.stopped[1:]}, so this form isn't filled.")
+        say("  To fill it, run `apply --fill` on this job again.")
+        return
     if not result.loaded:
         say(f"  {result.stopped[:1].upper()}{result.stopped[1:]}. Nothing was filled.")
     elif result.stopped and not result.filled:
@@ -997,19 +1015,26 @@ class Tab:
 
 
 def _fill_page(page: Any, tab: Tab) -> Result:
-    """Load tab's form in page and carry out its plan, stopping at a blocker on the page."""
+    """Load tab's form in page and carry out its plan, stopping at a blocker on the page or when
+    the person closes it."""
     result = Result()
     try:
         page.goto(tab.url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
     except Exception as e:  # noqa: BLE001 - offline, or the board is down: hand it over
-        result.stopped, result.loaded = f"the form didn't load: {_first_line(e)}", False
+        result.loaded, result.closed = False, _is_closed(page, e)
+        result.stopped = _TAB_CLOSED if result.closed else f"the form didn't load: {_first_line(e)}"
         return result
     _settle(page)
     _wait_for_form(page, tab.plan)
     result.stopped = _blocked(page)
+    if not result.stopped:
+        try:
+            page.evaluate(_GUARD, True)
+        except Exception:  # noqa: BLE001 - closed or navigated away: never fill it unguarded
+            result.stopped = _blocked(page) or _NAVIGATED
     if result.stopped:
+        result.closed = result.stopped == _TAB_CLOSED
         return result
-    page.evaluate(_GUARD, True)
     for step in tab.plan.steps:
         try:
             done = _do(page, step)
@@ -1018,6 +1043,7 @@ def _fill_page(page: Any, tab: Tab) -> Result:
         (result.filled if done else result.missing).append(step)
         result.stopped = _blocked(page)
         if result.stopped:
+            result.closed = result.stopped == _TAB_CLOSED
             break
     try:
         page.evaluate(_GUARD, False)  # the person's own Submit must work
@@ -1200,10 +1226,10 @@ def run(
     hand_over: Callable[[list[Any], Any], None] | None = None,
 ) -> list[Result]:
     """Open each tab's form in its own tab of one browser on profile_dir, one after another:
-    carry out its plan and report on it. A blocker on a page, before or after any step, stops
-    that tab's fill there and only that tab's. Then hand the browser over once (by default:
-    wait for the person to close it). One Result per tab, in order. FillError when no browser
-    can start."""
+    carry out its plan and report on it. A blocker on a page, before or after any step, or the
+    person closing its tab, stops that tab's fill there and only that tab's. Then hand the
+    browser over once (by default: wait for the person to close it). One Result per tab, in
+    order. FillError when no browser can start."""
     check()
     from playwright.sync_api import sync_playwright
 
@@ -1221,8 +1247,8 @@ def run(
                     blank = context.pages[0] if not pages and context.pages else None
                     page = blank or context.new_page()
                 except Exception as e:  # noqa: BLE001 - the person closed the browser
-                    why = f"the browser closed before this form opened: {_first_line(e)}"
-                    result = Result(stopped=why, loaded=False)
+                    why = f"the browser closed before this form opened ({_first_line(e)})"
+                    result = Result(stopped=why, loaded=False, closed=True)
                 else:
                     pages.append(page)
                     result = _fill_page(page, tab)

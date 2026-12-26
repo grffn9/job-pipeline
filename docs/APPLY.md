@@ -351,10 +351,11 @@ What it never does:
   shows, before or during the fill, it stops there and hands the browser to you.
 
 Then it prints what it filled and what's left on each form and waits, once, until you close the
-browser. A blocker on one tab stops only that tab. Record each application with
+browser. A blocker on one tab stops only that tab, and so does closing a tab while it fills: the
+other forms are still filled and handed over. Record each application with
 `update <id> --status applied`. It exits 0 when every job's form was filled without a blocker,
-1 when a page stopped one or a job couldn't be built or filled, and 2 on a setup problem (no
-profile, Playwright or browser).
+1 when a page stopped one, its tab was closed or a job couldn't be built or filled, and 2 on a
+setup problem (no profile, Playwright or browser).
 
 ## Browser agent fill (apply --agent-fill)
 

@@ -15,7 +15,6 @@ once. ``llm.AISetupRequired`` stops the run; any other AI failure leaves that hi
 
 from __future__ import annotations
 
-import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -289,12 +288,16 @@ def _atom_link(node: ET.Element) -> str:
 
 
 def _matches_keywords(text: str, keywords: tuple[str, ...]) -> bool:
+    """Whether text has every word of one of the keywords, inside a longer word or not. C, C++
+    and C# must stand as words of their own; any other single Latin letter or digit is
+    skipped."""
     if not keywords:
         return True
-    lower = text.lower()
+    folded, have = match.fold(text), set(match.title_words(text))
     for kw in keywords:
-        words = [w for w in re.findall(r"[a-z0-9]+", kw.lower()) if len(w) > 1]
-        if words and all(w in lower for w in words):
+        words = [w for w in match.title_words(kw) if len(w) > 1 or w == "c" or not w.isascii()]
+        whole = [w for w in words if w == "c" or w.endswith(("+", "#"))]
+        if words and have.issuperset(whole) and all(w in folded for w in words):
             return True
     return False
 

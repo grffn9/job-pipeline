@@ -28,6 +28,10 @@ truststore.inject_into_ssl()
 USER_AGENT = "Mozilla/5.0 (compatible; job-pipeline/0.1)"
 TIMEOUT = 30
 MAX_DECODED = 64 * 1024 * 1024  # a few KB of gzip can expand to gigabytes
+_AFTER_HOST = re.compile(r"(?<=//)([^/?#]*)(.*)", re.S)
+# What a browser would encode for the person: a space, or any character outside ASCII. Control
+# characters aren't here, so http.client still refuses them.
+_UNENCODED = re.compile(r"[ \u00a0-\U0010ffff]+")
 _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: worth another try
 
 
@@ -106,6 +110,16 @@ def _require_public(url: str) -> None:
         raise addresses.NotPublicError("the link isn't to a public site")
 
 
+def _encoded(url: str) -> str:
+    """url as it can be asked for: raw spaces and accents after its host percent-encoded, as a
+    browser does. What is already encoded stays as it is, and so does the host."""
+
+    def after_host(m: re.Match[str]) -> str:
+        return m[1] + _UNENCODED.sub(lambda raw: urllib.parse.quote(raw[0]), m[2])
+
+    return _AFTER_HOST.sub(after_host, url.strip(), count=1)
+
+
 @functools.cache
 def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_HTTPHandler, _HTTPSHandler, _RedirectHandler)
@@ -137,11 +151,12 @@ def _reply(
         "Accept-Encoding": "gzip",
     }
     hdrs.update(headers or {})
+    address = _encoded(url)
     last: Exception | None = None
     for attempt in range(retries):
-        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        req = urllib.request.Request(address, data=data, headers=hdrs, method=method)
         try:
-            _require_public(url)
+            _require_public(address)
             with _opener().open(req, timeout=timeout) as resp:
                 body = _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
                 return body, resp.geturl()
@@ -243,6 +258,11 @@ class _TextExtractor(HTMLParser):
             self.parts.append(data)
 
 
+# A "<" that starts no whole tag: another "<" or the end comes before its ">". HTMLParser would
+# take the words after it as part of a tag and lose them. Only a quoted value may hold "<" or ">".
+_STRAY_LT = re.compile(r"""<(?=/?[a-zA-Z])(?!(?:=\s*"[^"]*"|=\s*'[^']*'|=(?!\s*["'])|[^<>=])++>)""")
+
+
 def html_to_text(html: str) -> str:
     """Strip tags; also handles HTML that arrives entity-escaped (Greenhouse does this)."""
     if not html:
@@ -250,7 +270,10 @@ def html_to_text(html: str) -> str:
     if "&lt;" in html and "<" not in html:
         html = unescape(html)
     parser = _TextExtractor()
-    parser.feed(html)
+    # Can still be lost: words between a stray "<" and a later ">" ("<a lot> of"), which read as
+    # a tag, and those after a comment that is never closed.
+    parser.feed(_STRAY_LT.sub("&lt;", html))
+    parser.close()  # without this, text after the last tag that holds a "&" is dropped
     text = unescape("".join(parser.parts))
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
     return re.sub(r"\n\s*\n+", "\n", text).strip()

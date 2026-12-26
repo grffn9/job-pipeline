@@ -4845,6 +4845,40 @@ def test_an_interviews_answer_from_before_a_change_is_not_shown(path, change):
     assert requested(shown, "/api/interviews") == 3
 
 
+@pytest.mark.parametrize(
+    "path, steps",
+    [
+        ("upcoming", [{"interviewForm": "new-upcoming", "id": 7, "values": ADDED}]),
+        ("prior", [{"interviewForm": "log-prior", "id": 7, "values": LOGGED}]),
+        (
+            "upcoming/edit",
+            [
+                {"interviewClick": "edit-upcoming", "id": 7},
+                {"interviewForm": "edit-upcoming", "id": 7, "values": ADDED},
+            ],
+        ),
+    ],
+)
+def test_pressing_an_interview_forms_button_twice_saves_once(path, steps):
+    path = f"/api/interviews/{path}"
+    twice = [*steps, steps[-1]]
+    page = interview_views([interview_job()]) | {path: {"interview": {"id": 4}}}
+    shown = open_interviews(page, twice, held=[path])
+    assert requested(shown, path) == 1
+    # Once it is saved, the same form saves the next one.
+    shown = open_interviews(page, [*twice, release(path, 1), *steps], held=[path])
+    assert requested(shown, path) == 2
+    # After an error the button works again.
+    refused = {path: {"status": 500, "body": {"error": "the disk is full"}}}
+    failed = [*twice, release(path, 1)]
+    shown = open_interviews(page, failed, held=[path], statuses=refused)
+    assert shown["banner"] == "Couldn't {} the interview: the disk is full".format(
+        "log" if path.endswith("prior") else "save"
+    )
+    shown = open_interviews(page, [*failed, steps[-1]], held=[path], statuses=refused)
+    assert requested(shown, path) == 2
+
+
 def test_only_the_latest_review_asked_for_opens_and_the_typed_request_stays():
     shown = run_page(
         _two_reviews(),

@@ -1977,6 +1977,12 @@ dialog h2 {
   font-size: 14px;
 }
 
+/* Off while an answer is saving: dimmed only when that takes a moment. */
+.survey-body > [inert] {
+  opacity: 0.6;
+  transition: opacity 0.1s 0.3s;
+}
+
 .survey-nav {
   display: flex;
   align-items: center;

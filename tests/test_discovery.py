@@ -902,3 +902,31 @@ def test_muse_hit_in_two_cities_is_filtered_on_both(monkeypatch, cities, kept):
         filter_prefs=True,
     )
     assert bool(res.jobs) is kept
+
+
+@pytest.mark.parametrize(
+    "keyword, title, kept",
+    [
+        ("C++ Developer", "C++ Developer", True),
+        ("C++ Developer", "C# Developer", False),
+        ("C# Developer", "C++ Developer", False),
+        ("C Developer", "C Developer", True),
+        ("C Developer", "C++ Developer", False),
+        ("Инженер-программист", "Инженер-программист", True),
+        ("データエンジニア", "【東京】データエンジニア募集", True),
+        ("データエンジニア", "看護師", False),
+        ("इंजीनियर", "इंजीनियर", True),
+        ("匠", "匠", True),
+        ("Cafe Manager", "Cafe\u0301 Manager", True),
+        ("R&D Engineer", "Research and Development Engineer", True),  # "R" and "D" say too little
+        ("Electrician", "Electricians", True),
+    ],
+)
+def test_a_feed_keeps_the_postings_that_name_a_keyword(monkeypatch, keyword, title, kept):
+    link = "https://acme.example/careers/1"
+    feed = f"<rss><channel><item><title>{title}</title><link>{link}</link></item></channel></rss>"
+    monkeypatch.setattr(http, "get_text", lambda *a, **k: feed)
+    hits = PublicRssAdapter("feed", "https://feed.example/rss").search(
+        SearchQuery(keywords=(keyword,))
+    )
+    assert [h.title for h in hits] == ([title] if kept else [])

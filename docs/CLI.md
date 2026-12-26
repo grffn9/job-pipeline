@@ -149,6 +149,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | --- | --- |
 | `id` | stable id shown by `list`, used by `update` |
 | `title`, `company`, `url` | from the posting |
+| `original_url` | the link the job had before you first corrected `url` (empty = never corrected, or corrected before this was kept), so a scan that finds the posting under it still knows the job |
 | `learned_via` | `Company careers site` for scanned jobs, `Manual entry` for jobs from `add` |
 | `deadline` | stated deadline (YYYY-MM-DD), else empty (`N/A` in exports) |
 | `materials` | e.g. `Resume, Cover Letter`: from the application form when it was read, else guessed from the description |
