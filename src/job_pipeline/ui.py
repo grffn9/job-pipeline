@@ -1646,8 +1646,9 @@ def company_rows(
     """The survey's companies, in its list's order, as the Companies tab shows them: what the
     survey has (name, selected, custom, type, why, careers), the person's notes, the company's
     stored jobs (jobs, new_jobs, untouched_jobs: the ones removing it deletes, last_found: the
-    latest day one was found) and how it stands: status, one of COMPANY_STATES, with the last
-    scan's message, source and scanned_at, and left_out: the jobs that scan left out for their link (title, url, reason), less any whose
+    latest day one was found) and how it stands:
+    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at, and
+    left_out: the jobs that scan left out for their link (title, url, reason), less any whose
     link is a stored job's now, as one added through Add job is. book is
     CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
     scanning ("queued" | "running"), each keyed by db.norm of the name. Companies that have
