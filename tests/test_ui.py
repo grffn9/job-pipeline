@@ -4646,6 +4646,26 @@ def test_the_download_keeps_removed_jobs_in_a_sheet_of_their_own(site):
     assert title not in sheet_titles(files["jobs.xlsx"])
 
 
+def test_the_download_keeps_all_of_a_text_too_long_for_a_cell(site):
+    import io
+
+    from openpyxl import load_workbook
+
+    notes = {
+        job: f"{job} " + "long " * 8_000 + "the very end" for job in (site.ids.ready, site.ids.uk)
+    }
+    with JobDB(site.db_path) as db:
+        for job, text in notes.items():
+            db.update(job, notes=text)
+    assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200
+    files = export(site)[2]
+    for name, job in (("jobs.xlsx", site.ids.ready), ("removed-jobs.xlsx", site.ids.uk)):
+        sheet = load_workbook(io.BytesIO(files[name]))["Full text"]
+        rows = list(sheet.iter_rows(min_row=2, values_only=True))
+        assert {(row[0], row[3]) for row in rows} == {(job, "Notes")}
+        assert "".join(row[5] for row in rows) == notes[job]
+
+
 def test_an_account_whose_jobs_are_all_removed_still_has_data_to_download(site):
     with JobDB(site.db_path) as db:
         for row in db.list():
