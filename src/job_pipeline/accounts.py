@@ -5,6 +5,9 @@ Every Cloudflare Access email (or service token) is an account with its own fold
 profiles folder, `profiles/<key>/`: its job database, prefs, setup survey, application packets,
 applicant profile, browser profile and run logs. Every account is the same: nothing in one
 account's folder is read for another, and none of them uses the server's own --db or packets.
+The folder of an account that `job-pipeline remove-account` deleted is never used again: the same
+identity invited later gets a new one, `profiles/<key>-2/` (own_paths), since a server that is
+still running, and the runs it started, may go on with the old one.
 `job-pipeline import-account` copies those into one account once (import_files), and the
 command line's --account works on an account that is already there (existing); each folder's
 account.json names whose it is, so `job-pipeline accounts` can list them (listing).
@@ -69,6 +72,7 @@ from .llm import (
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
+REMOVED = ".removed"  # profiles/<key>.removed: how many folders the account has had deleted
 ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its email or token name}
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
 CREDENTIAL_FILE = "ai-keys.enc"  # provider keys and connection settings, encrypted
@@ -109,7 +113,8 @@ def identity(user: Mapping) -> str:
 
 
 def key(user: Mapping) -> str:
-    """The account's folder name: a hash, so an email never becomes a path."""
+    """The account's folder name (its first folder's, own_paths): a hash, so an email never
+    becomes a path."""
     return hashlib.sha256(identity(user).encode("utf-8")).hexdigest()
 
 
@@ -159,9 +164,22 @@ class Paths:
             info.write_text(text, encoding="utf-8")
 
 
+def _removals(record: Path) -> int:
+    """How many of an account's folders remove_files deleted, from its REMOVED file."""
+    try:
+        return int(retrying(lambda: record.read_text(encoding="ascii")))
+    except FileNotFoundError:
+        return 0
+    except ValueError:  # never guess: the folder could be one the earlier person's runs still use
+        raise AccountError(f"{record.name} in the profiles folder can't be read") from None
+
+
 def own_paths(profiles: Path, user: Mapping) -> Paths:
-    """An account's files, all in its own folder under profiles."""
-    folder = Path(profiles) / key(user)
+    """An account's files, all in its own folder under profiles: <key>, or <key>-2 and so on
+    once remove_files has deleted the one before."""
+    name = key(user)
+    removed = _removals(Path(profiles) / (name + REMOVED))
+    folder = Path(profiles) / (f"{name}-{removed + 1}" if removed else name)
     return Paths(
         folder=folder,
         db=folder / "jobs.db",
@@ -1533,8 +1551,10 @@ def contents(paths: Paths) -> list[str]:
 
 def remove_files(paths: Paths) -> None:
     """Delete the account's whole folder: its database, prefs, survey and uploads, packets,
-    applicant and browser profile and run logs. AccountError when it has no folder, or when
-    something in it couldn't be deleted (a file in use)."""
+    applicant and browser profile and run logs. The account's next folder then has another name
+    (own_paths): a running server sees by it that this one is gone, and what its runs still
+    write never reaches the next person. AccountError when it has no folder, or when something
+    in it couldn't be deleted (a file in use)."""
     from .apply import remove_tree  # apply is heavy; only removing an account needs it
 
     if not paths.folder.is_dir():
@@ -1544,3 +1564,14 @@ def remove_files(paths: Paths) -> None:
             f"couldn't delete everything in {paths.folder} (a file is in use?): stop the app "
             "and run it again"
         )
+    name, _, number = paths.folder.name.partition("-")
+    record = paths.folder.with_name(name + REMOVED)
+    part = record.with_name(record.name + ".part")
+    try:
+        part.write_text(number or "1", encoding="ascii")
+        retrying(lambda: os.replace(part, record))  # whole or not at all: the server reads it
+    except OSError as e:
+        raise AccountError(
+            f"deleted {paths.folder}, but couldn't write {record.name} beside it ({e}): restart "
+            "the app before you invite this account again"
+        ) from e
