@@ -3223,9 +3223,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _poll_device(self) -> dict:
         """Whether the person finished the device sign-in: {"state": "pending", "interval"},
-        or "connected" with the AI view."""
+        or "connected" with the AI view. A 503 is worth asking again; a 400 ends the sign-in."""
         try:
             done = self._credential().poll_device()
+        except accounts.GitHubUnreachable as e:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, redact.paths(str(e))) from None
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key() | done if done["state"] == "connected" else done

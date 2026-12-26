@@ -443,6 +443,10 @@ class CredentialError(Exception):
     that can't be read."""
 
 
+class GitHubUnreachable(CredentialError):
+    """GitHub didn't answer: the sign-in under way is kept, so asking again may work."""
+
+
 @dataclass(frozen=True)
 class GitHubApp:
     """The server owner's GitHub App (or OAuth App), with the device flow on, that accounts sign
@@ -926,7 +930,7 @@ class Credential:
     def poll_device(self) -> dict:
         """Ask GitHub once whether the person finished: {"state": "pending", "interval"} or
         {"state": "connected", "checked"} (the token saved). CredentialError when they refused,
-        it expired, or no sign-in is under way."""
+        it expired, or no sign-in is under way; GitHubUnreachable when it can be asked again."""
         fernet = self._need_fernet("keep your own AI key")
         again = "that GitHub sign-in has expired or was already used: sign in again"
         try:
@@ -952,8 +956,9 @@ class Credential:
                     app.client_secret,
                 )
             except model_backends.ModelBackendsError as e:
-                if e.kind != "unreachable":
-                    self.device_path.unlink(missing_ok=True)
+                if e.kind in ("unreachable", "timeout"):
+                    raise GitHubUnreachable(str(e)) from None
+                self.device_path.unlink(missing_ok=True)
                 raise CredentialError(str(e)) from None
             if res.get("state") == "pending":
                 new_interval = int(res.get("interval") or pending.get("interval") or 5)
@@ -1329,7 +1334,7 @@ def check_key(key: str, provider_id: str = ANTHROPIC, timeout: float = KEY_CHECK
 
 def _github_post(url: str, form: dict, timeout: float = KEY_CHECK_TIMEOUT) -> dict:
     """POST a form to GitHub's OAuth endpoints and read its JSON answer (errors come back as
-    {"error": ...} with a 200). CredentialError when GitHub can't be reached."""
+    {"error": ...} with a 200). GitHubUnreachable when GitHub can't be reached or is failing."""
     request = Request(
         url,
         data=urlencode(form).encode("ascii"),
@@ -1340,11 +1345,13 @@ def _github_post(url: str, form: dict, timeout: float = KEY_CHECK_TIMEOUT) -> di
         with urlopen(request, timeout=timeout) as reply:
             data = json.loads(reply.read())
     except HTTPError as e:
+        if e.code >= 500:
+            raise GitHubUnreachable(f"GitHub is failing (HTTP {e.code}): try again") from None
         raise CredentialError(
             f"GitHub refused the sign-in (HTTP {e.code}): sign in again"
         ) from None
     except (OSError, ValueError):
-        raise CredentialError("couldn't reach GitHub: try again") from None
+        raise GitHubUnreachable("couldn't reach GitHub: try again") from None
     return data if isinstance(data, dict) else {}
 
 

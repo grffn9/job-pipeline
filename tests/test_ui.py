@@ -5429,6 +5429,22 @@ def test_an_account_signs_in_to_copilot_with_a_github_device_code(plans_site, mo
     assert data["agent"] is True
 
 
+def test_a_copilot_poll_says_whether_it_is_worth_asking_again(plans_site, monkeypatch):
+    """The page asks again after a 503; any other refusal ends the sign-in."""
+    errors = [accounts.GitHubUnreachable("couldn't reach GitHub: try again"),
+              accounts.CredentialError("GitHub didn't sign you in: sign in again")]  # fmt: skip
+
+    def poll(self):
+        raise errors.pop(0)
+
+    monkeypatch.setattr(accounts.Credential, "poll_device", poll)
+    answers = [
+        as_user(plans_site, "b@example.com", "POST", "/api/ai-key/device/poll", {})
+        for _ in range(2)
+    ]
+    assert [status for status, _, _ in answers] == [503, 400]
+
+
 def test_an_account_on_the_servers_ai_drafts_with_the_servers_backend(accounts_site):
     a = "a@example.com"
     as_user(accounts_site, a, "POST", "/api/onboarding/answer",
