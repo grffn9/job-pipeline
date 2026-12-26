@@ -133,9 +133,11 @@ limits back it up:
   `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux a file is hidden by
   hiding the folder it is in and putting back everything else that was there when the run started, so
   it stays hidden when it is replaced or first written during the run; anything new in that folder
-  (your home folder, say) stays hidden too. A private file right in `/tmp` or in a system folder such as `/etc`
-  or `/run` is hidden only until it is replaced, so keep yours elsewhere. If it
-  can't start, the run stops rather than going ahead without it: on Linux, apply checks bubblewrap
+  (your home folder, say) stays hidden too. A link right in your home folder is not
+  put back for claude, so uv must be on your `PATH` by a folder that isn't reached through one (a
+  linked `~/.local`, say). A private file right in `/tmp` or in a system folder such as `/etc`
+  or `/run` is hidden only until it is replaced, so keep yours elsewhere. If the
+  sandbox can't start, the run stops rather than going ahead without it: on Linux, apply checks bubblewrap
   first and says why. The container runs it too, under the repo's own seccomp profile
   ([docs/DEPLOY.md](DEPLOY.md)). [tests/test_claude_sandbox.py](../tests/test_claude_sandbox.py)
   tries it with the real CLI and a stand-in for Anthropic's API, on Linux and macOS (CI runs it).

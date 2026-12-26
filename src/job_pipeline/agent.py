@@ -369,24 +369,13 @@ def _claude_home() -> list[str]:
 
 def _rebuilt(denied: Iterable[str], writable: Iterable[Path]) -> tuple[list[str], list[str]]:
     """agent_sandbox.rebuilt for Claude Code's sandbox on Linux: the folders to deny and what to
-    allow again, folders and plain files. Claude Code follows an allowed link, so none that leads
-    to what is hidden is allowed."""
-    denied = [Path(p).expanduser() for p in denied]
+    allow again, folders and plain files. It can't put a link back, and allowing one would allow
+    what it leads to, so what a link leads to is found there only by its real path."""
     if temp := os.environ.get("CLAUDE_CODE_TMPDIR", "").strip():
         writable = (*writable, Path(temp))
-    folders, shown = agent_sandbox.rebuilt(denied, writable)
-    real = [p.resolve() for p in denied]
-
-    def allowed(entry: Path) -> bool:
-        to = entry.resolve()
-        if not entry.is_symlink() or not (to.is_dir() or to.is_file()):
-            return to.is_dir() or to.is_file()
-        return not (
-            any(to.is_relative_to(p) for p in real)
-            or any(p.is_relative_to(to) for p in (*real, *folders))
-        )
-
-    return [str(p) for p in folders], [str(p) for p in shown if allowed(p)]
+    folders, shown = agent_sandbox.rebuilt(map(Path, denied), writable)
+    shown = [p for p in shown if not p.is_symlink() and (p.is_dir() or p.is_file())]
+    return [str(p) for p in folders], [str(p) for p in shown]
 
 
 def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -> dict:

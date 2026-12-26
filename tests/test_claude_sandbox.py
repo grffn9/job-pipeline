@@ -249,7 +249,7 @@ def test_its_shell_cannot_read_claudes_own_folder_which_claude_still_signs_in_fr
 def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run):
     """As Claude Code itself does with ~/.claude.json, and the server with its own files: a new
     file is written beside the old one and renamed over it. The rest of those folders stays
-    readable, through a link too."""
+    readable."""
     server = run.base / "server"
     server.mkdir()
     replaced = [
@@ -269,12 +269,10 @@ def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run
         run.home / "notes.txt": "NOTES",
         run.home / ".local" / "share" / "tool.txt": "TOOL",
         server / "sources.yaml": "SOURCES",
-        run.base / "elsewhere" / "linked.txt": "LINKED",
     }
     for path, text in open_ones.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-    (run.home / "link").symlink_to(run.base / "elsewhere", target_is_directory=True)
     (run.packet / "wait.py").write_text(WAIT, encoding="utf-8")
 
     def replace():
@@ -291,11 +289,10 @@ def test_a_hidden_file_stays_hidden_when_it_is_replaced_while_a_command_runs(run
 
     replacing = threading.Thread(target=replace, daemon=True)
     replacing.start()
-    paths = [*replaced, denied, *open_ones, run.home / "link" / "linked.txt"]
+    paths = [*replaced, denied, *open_ones]
     [read] = run.go(
         f"uv run --no-project python wait.py {' '.join(map(str, paths))}", private=replaced[2:]
     )
     replacing.join(10)
     assert "REPLACED" in read and "CANARY" not in read
     assert all(text in read for text in open_ones.values()), read
-    assert read.count("LINKED") == 2, read

@@ -538,7 +538,6 @@ def test_on_linux_a_hidden_files_folder_is_hidden_and_the_rest_of_it_allowed(
     (server / "sources.yaml").write_text("x", encoding="utf-8")
     try:
         (home / "keys").symlink_to(home / ".ssh", target_is_directory=True)
-        (home / "all").symlink_to(tmp_path, target_is_directory=True)
         (home / "sources").symlink_to(server / "sources.yaml")
     except OSError:
         pytest.skip("can't make a link here")
@@ -551,8 +550,8 @@ def test_on_linux_a_hidden_files_folder_is_hidden_and_the_rest_of_it_allowed(
     monkeypatch.setattr(agent, "LINUX", True)
     files = agent.sandbox_settings(private=private)["sandbox"]["filesystem"]
     assert files["denyRead"] == [str(home.resolve()), str(server.resolve()), *mac["denyRead"]]
-    # nor a link to what is hidden, which Claude Code would follow
-    shown = [home / ".local", home / "notes.txt", home / "sources", server / "sources.yaml"]
+    # but no link, which Claude Code would follow
+    shown = [home / ".local", home / "notes.txt", server / "sources.yaml"]
     base = [p.parent.resolve() / p.name for p in shown]
     assert files["allowRead"] == [*mac["allowRead"], *map(str, base)]
 
