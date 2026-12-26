@@ -384,6 +384,8 @@ _NICE = (
     r"\b(?:preferred|a\s+plus|nice\s+to\s+have|desired|desirable|strongly\s+encouraged|a\s+bonus"
     r"|advantageous|beneficial)\b"
 )
+_CL_NICE = _CL + r"(?:(?!requir|must)[^.;,\n]){0,40}?" + _NICE  # "TS/SCI is preferred"
+_NICE_HELD = _NICE + _gap(40) + _HELD + _gap(40) + _CL  # "Preferred: active TS/SCI"
 _IMMIGRATION = r"(?:\bvisas?\b|\bh-?1b\b|work\s+auth|green\s+card|immigration|\bopt\b)"
 _OBTAINABLE = [
     # "ability to obtain", "obtain and maintain", "assist you in obtaining one".
@@ -407,8 +409,8 @@ _OBTAINABLE = [
     + _gap(40)
     + r"\bsponsor(?:s|ship|ing|ed)?\b(?![^.;\n]{0,30}\b(?:not|unavailable)\b)",
     # Held clearance only preferred, or needed some time after start.
-    _CL + r"(?:(?!requir|must)[^.;,\n]){0,40}?" + _NICE,
-    _NICE + _gap(40) + _HELD + _gap(40) + _CL,
+    _CL_NICE,
+    _NICE_HELD,
     _CL + _gap(40) + r"\brequired\s+(?:after|within)\b",
 ]
 _OBTAINABLE_RE = re.compile("|".join(_OBTAINABLE), re.I)
@@ -521,6 +523,62 @@ def _relaxed(text: str) -> bool:
     return False
 
 
+# A preference for another clearance than the required one, in the same sentence or line ("Active
+# Secret clearance required, TS/SCI preferred").
+_PREFERENCE_RE = re.compile(rf"(?P<before>{_CL_NICE})|{_NICE_HELD}", re.I)
+_NICE_RE = re.compile(_NICE, re.I)
+_ANY_CL_RE = re.compile(rf"{_CLP}|{_LEVEL_RE.pattern}", re.I)
+# Where the clause that holds a preference may start; a closed "(...)" is part of its clause, and
+# so is a list of levels ("active Secret, Top Secret or TS/SCI clearance preferred").
+_CLAUSE_RE = re.compile(
+    r"(?<=clearance),|,(?!\s*(?:top\s+secret|secret|ts(?:\s*/\s*sci)?|sci),?\s+(?:or|and)\b)"
+    r"|[;:\u2013\u2014]|\s-+\s|[(\[](?![^()\[\]]*[)\]])|\b(?:required|mandatory|a\s+must)\b",
+    re.I,
+)
+_CLAUSE_WINDOW = 300  # how far before a preference its clause is looked for
+_JOIN_RE = re.compile(r"\b(?:with|and|but|plus|while|though|although)\b", re.I)
+# A new clause between "preferred" and a held clearance: "Python preferred, active TS required".
+_NEW_CLAUSE_RE = re.compile(r"[,;)]|\b(?:and|but)\b", re.I)
+_OBTAIN_RE = re.compile(r"\b(?:obtain|attain|acquir|eligib|sponsor|willing)", re.I)
+
+
+def _preference_span(unit: str, m: re.Match[str]) -> tuple[int, int]:
+    """The part of a sentence/line that a _PREFERENCE_RE match makes optional."""
+    if not m["before"]:  # "Preferred: active TS/SCI"
+        nice = _NICE_RE.match(unit, m.start())
+        new = _NEW_CLAUSE_RE.search(unit, nice.end(), m.end()) if nice else None
+        if nice and new and _ACTIVE_RE.search(re.split("[,;]", unit[new.end() :])[0]):
+            return nice.span()  # it belongs to the words before it, not to this clearance
+        return m.span()
+    # The nearest clause start with a clearance after it: "(preferred)" is about the one before.
+    end = m.end()
+    nice_at = [n.start() for n in _NICE_RE.finditer(unit, m.start(), end)][-1]
+    first = max(0, m.start() - _CLAUSE_WINDOW)
+    starts = [c.end() for c in _CLAUSE_RE.finditer(unit, first, nice_at)]
+    start = max((x for x in starts if _ANY_CL_RE.search(unit, x, nice_at)), default=first)
+    # "Must have an active TS clearance with SCI preferred": only what is joined on is optional.
+    for join in _JOIN_RE.finditer(unit, start, nice_at):
+        if _ANY_CL_RE.search(unit, join.end(), nice_at) and _ACTIVE_RE.search(
+            unit[start : join.start()]
+        ):
+            return join.start(), end
+    return start, end
+
+
+def _without_extras(unit: str) -> str:
+    """A sentence/line without the clearances it only prefers, when it requires a held clearance
+    apart from them. Unchanged when the held clearance itself is only preferred, or when a
+    preference offers to obtain one instead ("or eligible for a Secret clearance preferred")."""
+    kept = unit
+    for m in reversed(list(_PREFERENCE_RE.finditer(unit))):
+        start, end = _preference_span(unit, m)
+        phrase = unit[start:end]
+        if _OR_RE.search(phrase) and _OBTAIN_RE.search(phrase):
+            return unit
+        kept = kept[:start] + " " + kept[end:]
+    return kept if _ACTIVE_RE.search(kept) else unit
+
+
 def mentions_clearance(text: str) -> bool:
     """Whether the text says anything about a security clearance. When it does, a "none" from
     clearance_status() is an explicit "not required", not a lack of evidence."""
@@ -540,6 +598,8 @@ def clearance_status(text: str) -> str:
         return structured
     if not _MENTION_RE.search(t):
         return "none"
+    parts = re.split(f"({_UNIT_SPLIT_RE.pattern})", t)  # the separators at odd places
+    t = "".join(part if i % 2 else _without_extras(part) for i, part in enumerate(parts))
     if _relaxed(t):
         return "obtainable"  # also when an active clearance is asked for: keep the job
     if _ACTIVE_RE.search(t):
