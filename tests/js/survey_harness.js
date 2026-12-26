@@ -8,7 +8,7 @@
 // "release" action.
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
-// unticks the i-th company, and "set:<id>=<value>" types value into the input with that id.
+// unticks the i-th company, "check:<id>" ticks or unticks the checkbox with that id, and "set:<id>=<value>" types value into the input with that id.
 // With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round), or a "timer" action, which runs only the
 // oldest one, as two set a moment apart fire; without, timers are real. The output's
@@ -217,8 +217,10 @@ async function main() {
       if (!input) throw new Error(`no input #${id}`);
       input.value = value;
       for (const type of ["input", "change"]) for (const fn of input.listeners[type] || []) fn({ target: input });
-    } else if (action.startsWith("toggle:")) {
-      const box = find(`#company-${action.slice("toggle:".length)}`);
+    } else if (action.startsWith("toggle:") || action.startsWith("check:")) {
+      const [kind, id] = action.split(":");
+      const box = find(kind === "check" ? `#${id}` : `#company-${id}`);
+      if (!box) throw new Error(`no checkbox for ${action}`);
       box.checked = !("checked" in box ? box.checked : "checked" in box.attrs);
       for (const fn of box.listeners.change || []) fn({ target: box });
     }

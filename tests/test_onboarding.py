@@ -1581,12 +1581,56 @@ def test_an_experience_is_kept_with_its_title_description_and_links():
         ([INTERN | {"files": [{"name": "x.pdf", "file": "../answers.json"}]}], "attach"),
         ([INTERN | {"files": [{"name": "x.pdf", "file": "resume.pdf"}]}], "attach"),
         ([INTERN | {"surprise": 1}], "unknown"),
+        ([INTERN | {"company": ["Acme"]}], "company must be text"),
+        ([INTERN | {"company": "x" * 201}], "company is too long"),
+        ([INTERN | {"start": 2024}], "start date must be text"),
+        ([INTERN | {"start": "-06"}], "start date needs a year"),
+        ([INTERN | {"start": "June 2024"}], "start date needs a year"),
+        ([INTERN | {"end": "2024-13"}], "end date needs a year"),
+        ([INTERN | {"start": "present"}], "start date needs a year"),
+        ([INTERN | {"start": "2024-06", "end": "2024-05"}], "ends before it starts"),
+        ([INTERN | {"start": "2024-06", "end": "2023"}], "ends before it starts"),
         ([INTERN] * (onboarding.EXPERIENCE_LIMIT + 1), "at most"),
     ],
 )
 def test_an_experience_the_survey_cant_take_is_refused(value, problem):
     with pytest.raises(SurveyError, match=problem):
         onboarding.validate("experiences", value)
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("2024-06", "2025-01"), ("2024-06", "present"), ("2024", "2024"), ("2024-06", "2024"),
+     ("2024-06", "2024-06")],
+)  # fmt: skip
+def test_an_experience_keeps_its_company_and_dates(start, end):
+    given = INTERN | {"company": "  Acme   Robotics ", "start": start, "end": end}
+    (kept,) = onboarding.validate("experiences", [given])
+    assert (kept["company"], kept["start"], kept["end"]) == ("Acme Robotics", start, end)
+
+
+def test_an_experiences_company_and_dates_are_optional():
+    (kept,) = onboarding.validate(
+        "experiences", [INTERN | {"company": " ", "start": "", "end": None}]
+    )
+    assert not {"company", "start", "end"} & set(kept)
+
+
+@pytest.mark.parametrize(
+    ("item", "shown"),
+    [
+        ({"start": "2024-06", "end": "present"}, "Jun 2024 to Present"),
+        ({"start": "2022", "end": "2024-01"}, "2022 to Jan 2024"),
+        ({"start": "2024-06", "end": "2024-06"}, "Jun 2024"),
+        ({"start": "2024-06"}, "From Jun 2024"),
+        ({"end": "2024-06"}, "Until Jun 2024"),
+        ({"start": 2020, "end": "Spring 2021"}, "2020 to Spring 2021"),  # a hand-written profile
+        ({"start": ["x"]}, ""),
+        ({}, ""),
+    ],
+)
+def test_an_experiences_dates_as_text(item, shown):
+    assert onboarding.experience_dates(item) == shown
 
 
 def test_a_file_attached_to_an_experience_is_saved_under_its_own_name(tmp_path):
@@ -1699,6 +1743,18 @@ def test_an_experiences_skills_are_written_into_the_sources(tmp_path):
     listed, unlisted = context["experiences"]
     assert listed["skills"] == ["conduit bending", "PLC wiring"]
     assert "skills" not in unlisted  # only an experience that has some
+
+
+def test_an_experiences_company_and_dates_are_written_into_the_sources(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    job = {"company": "Acme Robotics", "start": "2024-06", "end": "present"}
+    store.answer("experiences", [INTERN | job, INTERN])
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    dated, undated = context["experiences"]
+    assert {k: dated[k] for k in job} == job
+    assert not set(job) & set(undated)
 
 
 def test_an_attachment_no_saved_experience_lists_is_never_copied(tmp_path):
@@ -1843,6 +1899,9 @@ def test_universal_survey_syncs_to_prefs_and_applicant(tmp_path):
             {
                 "title": "Apprentice Electrician",
                 "description": "5-year IBEW apprenticeship.",
+                "company": "Spark Electric",
+                "start": "2019",
+                "end": "present",
                 "skills": ["Conduit bending", "NEC code"],
             }
         ],
@@ -1867,7 +1926,13 @@ def test_universal_survey_syncs_to_prefs_and_applicant(tmp_path):
     assert a.skills == ("Conduit bending", "NEC code")
     assert a.certifications == ("Journeyman Electrician #4821", "OSHA-30")
     assert a.work_history == (
-        {"title": "Apprentice Electrician", "description": "5-year IBEW apprenticeship."},
+        {
+            "title": "Apprentice Electrician",
+            "description": "5-year IBEW apprenticeship.",
+            "company": "Spark Electric",
+            "start": "2019",
+            "end": "present",
+        },
     )
     assert a.links == {"portfolio": "https://spark.example.com/work"}
 

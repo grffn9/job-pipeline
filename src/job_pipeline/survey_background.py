@@ -68,7 +68,10 @@ def _experience(item: object) -> str:
         return ""
     title, about = _text(item.get("title")), _text(item.get("description"))
     skills = ", ".join(s for s in map(_text, _list(item.get("skills"))) if s)
-    lines = [title, f"Skills used: {skills[:SKILLS_LIMIT]}" if skills else "", about]
+    where = ", ".join(
+        p for p in (_text(item.get("company")), onboarding.experience_dates(item)) if p
+    )
+    lines = [title, where, f"Skills used: {skills[:SKILLS_LIMIT]}" if skills else "", about]
     return "\n".join(line for line in lines if line)
 
 

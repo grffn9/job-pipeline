@@ -118,7 +118,11 @@ def _work_history(value: object, where: str) -> tuple[dict[str, str], ...]:
             title = _text(item, "title", f"{where}: work_history")
             desc = _text(item, "description", f"{where}: work_history")
             if title or desc:
-                out.append({"title": title, "description": desc})
+                entry = {"title": title, "description": desc}
+                for key in ("company", "start", "end"):  # only those it gives
+                    if text := _text(item, key, f"{where}: work_history"):
+                        entry[key] = text
+                out.append(entry)
         else:
             raise ApplicantError(f"{where}: work_history entries must be text or mappings")
     return tuple(out)

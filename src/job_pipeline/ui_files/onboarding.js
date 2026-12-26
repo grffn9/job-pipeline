@@ -810,13 +810,38 @@
     return { body: box, valid: () => !uploading && Boolean(survey.answers[step.id]), save: async () => null };
   }
 
-  // The person's experiences: one card each (a title, what they did, and links and files that
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  // When an experience was, "Jun 2024 to Present" (the server's experience_dates); "" with no dates.
+  function datesOf(x) {
+    const shown = (text) => {
+      if (text === "present") return "Present";
+      const [year, month] = (text || "").split("-");
+      return month ? `${MONTHS[month - 1]} ${year}` : year;
+    };
+    const [start, end] = [shown(x.start), shown(x.end)];
+    if (start && end) return start === end ? start : `${start} to ${end}`;
+    return start ? `From ${start}` : end ? `Until ${end}` : "";
+  }
+
+  // The person's experiences: one card each (a title, where and when, what they did, and links and files that
   // show it), starting with one, with more added below. A file is uploaded when it is picked
   // (attachments) and joins the answer when the experiences are saved.
   function experiencesScreen(step, answer) {
-    const blank = () => ({ title: "", description: "", links: [], files: [], skills: [], skillsDraft: "", linkDraft: "" });
+    // A date is saved as "2024-06", or "2024" with no month; a current experience's end as "present".
+    const readDate = (text) => {
+      const [, year, month] = /^(\d{4})(?:-(\d\d))?$/.exec(text || "") || [];
+      return { year: year || "", month: month || "" };
+    };
+    // A month without its year is sent as it is ("-06"), for the server to say what is missing.
+    const writeDate = (d) => d.year.trim() + (d.month ? `-${d.month}` : "");
+    const blank = () => ({ title: "", company: "", start: readDate(""), end: readDate(""), present: false, description: "", links: [], files: [], skills: [], skillsDraft: "", linkDraft: "" });
     const copy = (x) => ({
       title: typeof x.title === "string" ? x.title : "",
+      company: typeof x.company === "string" ? x.company : "",
+      start: readDate(x.start),
+      end: readDate(x.end),
+      present: x.end === "present",
       description: typeof x.description === "string" ? x.description : "",
       links: Array.isArray(x.links) ? x.links.filter((l) => typeof l === "string") : [],
       files: Array.isArray(x.files) ? x.files.filter((f) => f && typeof f === "object").map((f) => ({ ...f })) : [],
@@ -828,7 +853,7 @@
     });
     // A card left empty is not an experience: work history is optional.
     const blankItem = (x) =>
-      !x.title.trim() && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim() && !x.linkDraft.trim();
+      !x.title.trim() && !x.company.trim() && !writeDate(x.start) && !writeDate(x.end) && !x.present && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim() && !x.linkDraft.trim();
     const skillsIn = (text) => text.split(",").map((t) => t.trim()).filter(Boolean);
     const withSkills = (have, text) => {
       const out = [...have];
@@ -940,6 +965,41 @@
         item.skillsDraft = "";
         redraw(`#${id("skills")}`);
       }
+      // A start or end date: its month (which may be left out) and its year.
+      const date = (which, name, off) => {
+        const d = item[which];
+        const month = el(
+          "select",
+          { id: id(`${which}-month`), "aria-label": `${name} month`, disabled: off, onchange: (e) => (d.month = e.target.value) },
+          el("option", { value: "", text: "Month" }),
+          MONTHS.map((m, k) => el("option", { value: String(k + 1).padStart(2, "0"), text: m })),
+        );
+        month.value = off ? "" : d.month;
+        return el(
+          "div",
+          { class: "field", role: "group", "aria-label": `${name} date` },
+          el("span", { class: "field-label", text: `${name} (optional)` }),
+          el(
+            "div",
+            { class: "experience-date" },
+            month,
+            el("input", {
+              type: "text",
+              inputmode: "numeric",
+              id: id(`${which}-year`),
+              maxlength: 4,
+              placeholder: "Year",
+              "aria-label": `${name} year`,
+              value: off ? "" : d.year,
+              disabled: off,
+              oninput: (e) => {
+                d.year = e.target.value;
+                refreshNext();
+              },
+            }),
+          ),
+        );
+      };
       const file = el("input", {
         type: "file",
         id: id("file"),
@@ -985,6 +1045,42 @@
               refreshNext();
             },
           }),
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("company"), text: "Company or organization (optional)" }),
+          el("input", {
+            type: "text",
+            id: id("company"),
+            maxlength: 200,
+            placeholder: step.company_placeholder || "",
+            value: item.company,
+            oninput: (e) => {
+              item.company = e.target.value;
+              refreshNext();
+            },
+          }),
+        ),
+        el(
+          "div",
+          { class: "experience-dates" },
+          date("start", "Start", false),
+          date("end", "End", item.present),
+          el(
+            "label",
+            { class: "experience-present", for: id("present") },
+            el("input", {
+              type: "checkbox",
+              id: id("present"),
+              checked: item.present,
+              onchange: (e) => {
+                item.present = e.target.checked;
+                redraw(`#${id("present")}`);
+              },
+            }),
+            "Present (still doing this)",
+          ),
         ),
         el(
           "div",
@@ -1100,6 +1196,8 @@
           const entry = { title: x.title.trim(), description: x.description.trim(), links: withLink(x), files: x.files };
           const skills = withSkills(x.skills, x.skillsDraft || ""); // a skill typed but not added counts
           if (skills.length) entry.skills = skills;
+          const given = { company: x.company.trim(), start: writeDate(x.start), end: x.present ? "present" : writeDate(x.end) };
+          for (const [k, text] of Object.entries(given)) if (text) entry[k] = text;
           return entry;
         }),
       valid: () =>
@@ -1800,6 +1898,9 @@
               "div",
               { class: "summary-experience" },
               el("strong", { text: x.title }),
+              x.company || datesOf(x)
+                ? el("span", { class: "muted small", text: [x.company, datesOf(x)].filter(Boolean).join(" · ") })
+                : null,
               x.description ? el("p", { class: "summary-text", text: x.description }) : null,
               shown.length ? tags(shown) : null,
             );

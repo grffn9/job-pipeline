@@ -201,6 +201,7 @@ def applicant_values(answers: dict) -> dict[str, object]:
                 "title": str(e.get("title") or "").strip(),
                 "description": str(e.get("description") or "").strip(),
             }
+            | {k: str(e[k]).strip() for k in ("company", "start", "end") if e.get(k)}
             for e in exps
             if isinstance(e, dict) and (e.get("title") or e.get("description"))
         ]
