@@ -229,6 +229,8 @@ class _TextExtractor(HTMLParser):
             self._skip += 1
         elif tag in self.BLOCK:
             self.parts.append("\n")
+        elif tag in ("td", "th") and self.parts[-1:] != ["\n"]:
+            self.parts.append(" ")  # cells of one row stay on one line, as separate words
 
     def handle_endtag(self, tag):
         if tag in ("script", "style") and self._skip:
