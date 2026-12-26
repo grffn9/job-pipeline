@@ -199,11 +199,14 @@ backends:
     sandboxed: false
     bias: 0.3
     skills: { classify: 7, enrich: 7, mission: 7, stability: 7, suggest_titles: 7 }
+  # Unless JOB_PIPELINE_CLAUDE_MODEL names a model (opus, or a full name), Claude Code runs on the
+  # default for the account it is signed in to.
   - id: claude-cli
     label: Claude Code CLI
     account: claude-code
     adapter: cli
     cli: claude
+    model: "${JOB_PIPELINE_CLAUDE_MODEL:-}"
     web: true
     sandboxed: true
     bias: -1.0
