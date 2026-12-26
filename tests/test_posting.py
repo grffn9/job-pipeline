@@ -552,6 +552,42 @@ def test_ats_links_belong_to_the_company_whose_board_they_name():
     assert not posting.ats_matches_company(other, "Greenhouse Software")
 
 
+def test_an_eightfold_link_is_its_domains_company_without_an_entry():
+    def link(host, domain):
+        return f"https://{host}/careers?pid=42&domain={domain}"
+
+    assert posting.ats_matches_company(link("acme.eightfold.ai", "acme.com"), "Acme")
+    assert posting.ats_matches_company(link("jobs.acme.com", "acme.com"), "Acme Robotics")
+    assert not posting.ats_matches_company(link("globex.eightfold.ai", "globex.com"), "Acme")
+    # The domain in the link isn't enough on another employer's site.
+    assert not posting.ats_matches_company(link("globex.eightfold.ai", "acme.com"), "Acme")
+    assert not posting.ats_matches_company(link("jobs.globex.com", "acme.com"), "Acme")
+    mapped = {"source": "eightfold", "base": "https://jobs.globex.com", "domain": "globex.com"}
+    assert posting.ats_matches_company(link("jobs.globex.com", "globex.com"), "Acme", mapped)
+
+
+def test_a_board_named_for_part_of_a_word_is_another_companys():
+    meta = "https://boards.greenhouse.io/meta/jobs/1"
+    assert not posting.ats_matches_company(meta, "Metaphysic AI")
+    assert not posting.company_matches_host("Metaphysic AI", "careers.meta.com")
+    assert posting.ats_matches_company(meta, "Meta Platforms")
+    two_words = "https://boards.greenhouse.io/summitcity/jobs/1"
+    assert posting.ats_matches_company(two_words, "Summit City Robotics")
+
+
+def test_a_company_site_link_counts_only_on_the_companys_own_site():
+    entry = {"source": "greenhouse", "board": "acmehq"}
+
+    def ours(url):
+        return posting.ats_matches_company(url, "Acme", entry)
+
+    assert ours("https://careers.acme.com/jobs?gh_jid=123")
+    assert not ours("https://careers.globex.com/jobs?gh_jid=123")
+    assert not ours("https://boards.greenhouse.io/embed/job_board?for=globex&gh_jid=123")
+    # A site named like the mapped board is the company's, whatever the company is called.
+    assert posting.ats_matches_company("https://acmehq.com/jobs?gh_jid=123", "Zenith", entry)
+
+
 def test_extract_canonical_links_for_a_company_drops_other_employers_boards():
     html_body = (
         "<html><body>"

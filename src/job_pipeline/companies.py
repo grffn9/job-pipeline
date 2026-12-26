@@ -258,7 +258,9 @@ def set_checked(path: Path, name: str, checked: bool) -> bool:
 _CAREER_SUBDOMAINS = frozenset(
     {"www", "careers", "career", "jobs", "job", "apply", "hire", "talent"}
 )
-
+# The part of the world a company's site serves (jobs.eu.acme.com), never its name.
+_REGION_SUBDOMAINS = frozenset({"eu", "us", "uk", "na", "emea", "apac", "latam"})
+_SLD_LABELS = ("co", "com", "org", "net", "edu", "gov")
 
 # Which board setting names the company, per ATS. Workday's and Oracle HCM's "site" is the
 # board's own name (Careers, External, CX_1001), never the company's: Workday names it by its
@@ -314,10 +316,20 @@ def company_name_from_url(url: str) -> str:
                 return name
         host = oracle_host
 
+    if host == "jobs.jobvite.com":  # jobs.jobvite.com/acme, or its older /careers/acme
+        path = [p for p in parts.path.split("/") if p]
+        if path and path[0].lower() == "careers":
+            path.pop(0)
+        if path and (name := _humanize_slug(path[0])):
+            return name
+
     labels = [p for p in host.split(".") if p]
-    while len(labels) > 2 and labels[0] in _CAREER_SUBDOMAINS:
+    own = 3 if len(labels) >= 3 and labels[-2] in _SLD_LABELS else 2  # acme.co.uk, acme.com
+    while (len(labels) > 2 and labels[0] in _CAREER_SUBDOMAINS) or (
+        len(labels) > own and labels[0] in _REGION_SUBDOMAINS
+    ):
         labels.pop(0)
-    if len(labels) >= 3 and labels[-2] in ("co", "com", "org", "net", "edu", "gov"):
+    if len(labels) >= 3 and labels[-2] in _SLD_LABELS:
         main = labels[-3]
     elif len(labels) >= 2:
         main = labels[0] if labels[0] not in _CAREER_SUBDOMAINS else labels[-2]
