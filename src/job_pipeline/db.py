@@ -274,6 +274,21 @@ def parse_date(text) -> date | None:
     return _written_date(text)
 
 
+def _interview_order(key: str):
+    """A sort key putting interview rows in time order by row[key], then by id. A time with no UTC
+    offset is read as UTC and a date alone as its midnight, whatever zone the server is in; text
+    that isn't a date sorts first. `chronological` in app.js keeps the same order."""
+
+    def order(row: sqlite3.Row) -> tuple[datetime, int]:
+        try:
+            at = datetime.fromisoformat(row[key])
+        except ValueError:
+            at = datetime.min
+        return (at if at.tzinfo else at.replace(tzinfo=UTC)), row["id"]
+
+    return order
+
+
 def _iso(value) -> str | None:
     d = parse_date(value)
     return d.isoformat() if d else None
@@ -1262,16 +1277,12 @@ class JobDB:
         if not self._has_table("upcoming_interviews"):
             return []
         if job_id is None:
-            rows = self.conn.execute(
-                "SELECT * FROM upcoming_interviews ORDER BY scheduled_at ASC, id ASC"
-            ).fetchall()
+            rows = self.conn.execute("SELECT * FROM upcoming_interviews").fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT * FROM upcoming_interviews WHERE job_id = ? "
-                "ORDER BY scheduled_at ASC, id ASC",
-                (job_id,),
+                "SELECT * FROM upcoming_interviews WHERE job_id = ?", (job_id,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in sorted(rows, key=_interview_order("scheduled_at"))]
 
     def delete_upcoming_interview(self, interview_id: int) -> None:
         """Delete one upcoming interview by id. InterviewNotFound if missing."""
@@ -1315,15 +1326,11 @@ class JobDB:
             self.get(job_id)
         if not self._has_table("interview_logs"):
             return []
-        order = "DESC" if newest_first else "ASC"
         if job_id is None:
-            rows = self.conn.execute(
-                f"SELECT * FROM interview_logs ORDER BY occurred_at {order}, id {order}"
-            ).fetchall()
+            rows = self.conn.execute("SELECT * FROM interview_logs").fetchall()
         else:
             rows = self.conn.execute(
-                f"SELECT * FROM interview_logs WHERE job_id = ? "
-                f"ORDER BY occurred_at {order}, id {order}",
-                (job_id,),
+                "SELECT * FROM interview_logs WHERE job_id = ?", (job_id,)
             ).fetchall()
+        rows.sort(key=_interview_order("occurred_at"), reverse=newest_first)
         return [dict(r) for r in rows]

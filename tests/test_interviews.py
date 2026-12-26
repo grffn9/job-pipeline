@@ -179,6 +179,46 @@ def test_prior_interview_logs_chronological_order(tmp_path):
             store.log_prior(9999, "2026-12-01", outcome="passed")
 
 
+# In time order: no offset is read as UTC, and a date alone as its midnight.
+IN_TIME_ORDER = [
+    ("2026-12-20", "2026-12-20"),
+    ("2026-12-20T09:00-05:00", "2026-12-20T09:00:00-05:00"),
+    ("2026-12-20T15:00", "2026-12-20T15:00:00"),
+    ("2026-12-20T16:00Z", "2026-12-20T16:00:00+00:00"),
+    ("2026-12-20T13:00-08:00", "2026-12-20T13:00:00-08:00"),
+    ("2026-12-21T05:00+05:30", "2026-12-21T05:00:00+05:30"),
+]
+
+
+def test_upcoming_interviews_with_utc_offsets_list_in_time_order(tmp_path):
+    with InterviewStore.for_user(tmp_path / "profiles", {"email": "ana@example.com"}) as store:
+        job_id = _add_job(store)
+        for typed, _ in reversed(IN_TIME_ORDER):
+            store.create_upcoming(job_id, typed)
+        for listed in (store.list_upcoming(job_id), store.list_upcoming()):
+            assert [row["scheduled_at"] for row in listed] == [kept for _, kept in IN_TIME_ORDER]
+
+
+def test_prior_interviews_with_utc_offsets_list_in_time_order_both_ways(tmp_path):
+    with InterviewStore.for_user(tmp_path / "profiles", {"email": "ana@example.com"}) as store:
+        job_id = _add_job(store)
+        for typed, _ in reversed(IN_TIME_ORDER):
+            store.log_prior(job_id, typed)
+        kept = [when for _, when in IN_TIME_ORDER]
+        for only in (job_id, None):
+            assert [row["occurred_at"] for row in store.list_prior(only)] == kept
+            newest = store.list_prior(only, newest_first=True)
+            assert [row["occurred_at"] for row in newest] == kept[::-1]
+
+
+def test_interviews_at_the_same_moment_list_in_the_order_added(tmp_path):
+    with InterviewStore.for_user(tmp_path / "profiles", {"email": "ana@example.com"}) as store:
+        job_id = _add_job(store)
+        same = ("2026-12-20T16:00Z", "2026-12-20T11:00-05:00", "2026-12-20T16:00")
+        ids = [store.create_upcoming(job_id, when)["id"] for when in same]
+        assert [row["id"] for row in store.list_upcoming(job_id)] == ids
+
+
 def test_per_user_isolation_without_cross_user_leakage(tmp_path):
     profiles = tmp_path / "profiles"
     alice = {"email": "alice@example.com"}
