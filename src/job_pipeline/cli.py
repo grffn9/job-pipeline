@@ -3489,8 +3489,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="copy this setup's job database, packets and prefs into one ui account",
         description="Copy the job database (--db), the applications folder and the prefs file "
         "into the `job-pipeline ui` account that signs in with EMAIL (or the service token "
-        "--token names), so it starts with them. Run it once, before that account has jobs or "
-        "packets of its own; the originals are left as they are.",
+        "--token names), so it starts with them. Run it once, before that account has jobs "
+        "(removed ones count), packets or interview prep of its own; the originals are left as they are.",
     )
     ia.add_argument("email", metavar="EMAIL", nargs="?", help="the account's sign-in email")
     ia.add_argument("--token", metavar="NAME", help=TOKEN_ACCOUNT_HELP)
