@@ -2452,7 +2452,7 @@ def test_the_companies_tab_lists_each_company_with_its_status_and_jobs():
              firm("Kappa", "unchecked"), firm("Iota", "failed", message="board is down")]
         )
     )  # fmt: skip
-    assert shown["companies"] == ["acme", "zeta", "kappa", "iota"]
+    assert shown["companies"] == ["acme", "iota", "kappa", "zeta"]  # by name
     text = "\n".join(shown["text"])
     assert "Scanned" in text and "3 jobs ·" in text  # with the day it was scanned
     assert "No job board" in text and "no job board on file yet" in text

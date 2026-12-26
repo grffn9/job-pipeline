@@ -189,7 +189,7 @@ def test_repeated_failures_stop_after_max_fallbacks(keys):
 def test_the_prompt_functions_name_their_task(keys):
     script = Script(only='[{"name": "Acme", "why": "fits", "type": "", "careers": ""}]')
     r = make([api("only", 9)], script)
-    companies = llm.suggest_companies(["Finance"], ["Analyst"], r)
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], r, limit=1)
     assert companies[0]["name"] == "Acme" and script.calls == [("only", True)]
     with pytest.raises(llm.LLMError, match="needs the task's name"):
         r.run("p")

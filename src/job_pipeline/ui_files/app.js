@@ -4281,6 +4281,12 @@ function renderCompanies() {
   const shown = state.companies.filter(
     (c) => !q || [c.name, c.type, c.why, c.notes, c.careers].some((v) => String(v || "").toLowerCase().includes(q)),
   );
+  // By name, with the ones that aren't on the list after them.
+  const unlisted = (c) => Number(c.listed === false);
+  shown.sort(
+    (a, b) =>
+      unlisted(a) - unlisted(b) || a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }),
+  );
   const rows = shown.map(companyRow);
   if (!rows.length) {
     const text = state.companies.length

@@ -1170,6 +1170,7 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
 
 SURVEY_COMPANY_NAME = 100  # characters in a company name the survey takes
 SUGGEST_LIMIT = 100  # companies suggest_companies asks for
+SUGGEST_TOP_UPS = 3  # times suggest_companies asks again for the companies still missing
 CAREERS_URL = re.compile(r"https?://[^\s/?#]+\.[^\s/?#]+(?:[/?#]\S*)?", re.I)
 NO_JOB_BOARDS = (
     "Job boards such as LinkedIn and Indeed are fine for spotting who is hiring, but never "
@@ -1197,8 +1198,11 @@ def suggest_companies(
     company_types is the person's ranked (value, label, how many) mix: each type is drafted
     in its own call, all at once, so no one long answer times out or comes back cut short;
     the batches are mixed by each type's share, so any top of the list keeps the ranked mix
-    (the survey's slider ticks the top n), a name a higher-ranked type already has is
-    dropped, and a type whose call fails is left out (an error only when every call fails).
+    (the survey's slider ticks the top n), and a name a higher-ranked type already has is
+    dropped. When that, a short answer or a failed call leaves fewer than asked for, the types
+    are asked again for the missing ones, naming those already listed, up to SUGGEST_TOP_UPS
+    times; a type with no more to add leaves its share to the highest-ranked one that has. An
+    error only when every type's first call fails.
     home leans the list toward employers near them. The model may browse (job boards
     included) to see who is hiring, but a careers link is kept only when it is the company's
     own site. The answers are fenced like a posting, so a stray instruction stays data."""
@@ -1206,30 +1210,52 @@ def suggest_companies(
     titles = [line for line in map(one_line, titles) if line]
     if not fields and not titles:
         raise LLMError("suggesting companies needs a field or job title")
-    batches = [(value, one_line(label), min(n, limit)) for value, label, n in company_types]
-    batches = [batch for batch in batches if batch[2] > 0]
-    if not batches:
-        return _companies_batch(fields, titles, backend, limit, None, home)
-    with ThreadPoolExecutor(len(batches)) as pool:
-        futures = [
-            pool.submit(_companies_batch, fields, titles, backend, n, (value, label), home)
-            for value, label, n in batches
-        ]
-    out: dict[str, tuple[float, int, dict]] = {}
+    kinds = [(value, one_line(label), min(n, limit)) for value, label, n in company_types]
+    kinds = [kind for kind in kinds if kind[2] > 0] or [("", "", limit)]
+    total = min(limit, sum(n for _, _, n in kinds))
+    found: list[list[dict]] = [[] for _ in kinds]  # each kind's companies, best first
+    names: dict[str, str] = {}  # every name found, by its lowercase
     errors = []
-    for rank, ((value, _, n), future) in enumerate(zip(batches, futures, strict=True)):
-        try:
-            companies = future.result()
-        except LLMError as e:
-            errors.append(f"{value}: {e}")
-            continue
-        for i, company in enumerate(companies):
-            # the i-th of a type's n companies sits at its share's midpoint, (i + 0.5) / n
-            out.setdefault(company["name"].lower(), ((i + 0.5) / n, rank, company))
-    if not out:
-        raise LLMError("the AI suggested no companies: " + " | ".join(errors))
-    mixed = sorted(out.values(), key=lambda spot: spot[:2])
-    return [company for _, _, company in mixed][:limit]
+    dry: set[int] = set()  # kinds asked again that had nothing to add
+    asking = {i: n for i, (_, _, n) in enumerate(kinds)}  # how many more each kind is asked for
+    for _ in range(1 + SUGGEST_TOP_UPS):
+        with ThreadPoolExecutor(len(asking)) as pool:
+            futures = {
+                i: pool.submit(
+                    _companies_batch, fields, titles, backend, n, kinds[i][:2], home,
+                    list(names.values()),
+                )
+                for i, n in asking.items()
+            }  # fmt: skip
+        first_round = not names
+        for i, future in futures.items():  # in rank order, so a shared name goes to the higher
+            try:
+                companies = future.result()
+            except LLMError as e:
+                errors.append(f"{kinds[i][0]}: {e}" if kinds[i][0] else str(e))
+                companies = []
+            new = [c for c in companies if c["name"].lower() not in names]
+            names.update((c["name"].lower(), c["name"]) for c in new)
+            found[i] += new
+            if not new and not first_round:
+                dry.add(i)
+        if not names:
+            raise LLMError("the AI suggested no companies: " + " | ".join(errors))
+        # Each kind is asked for what it lacks, and the highest-ranked one that hasn't run out
+        # for what the ones that have left.
+        live = [i for i in range(len(kinds)) if i not in dry]
+        missing = total - len(names)
+        if missing <= 0 or not live:
+            break
+        asking = {i: max(0, kinds[i][2] - len(found[i])) for i in live}
+        asking[live[0]] += max(0, missing - sum(asking.values()))
+        asking = {i: n for i, n in asking.items() if n}
+    # the i-th of a kind's n companies sits at its share's midpoint, (i + 0.5) / n
+    mixed = sorted(
+        ((i + 0.5) / kinds[rank][2], rank, i) for rank, kept in enumerate(found)
+        for i in range(len(kept))
+    )  # fmt: skip
+    return [found[rank][i] for _, rank, i in mixed][:limit]
 
 
 def _companies_batch(
@@ -1237,11 +1263,13 @@ def _companies_batch(
     titles: list[str],
     backend: Backend | Chain,
     limit: int,
-    kind: tuple[str, str] | None,
+    kind: tuple[str, str],
     home: str,
+    listed: list[str],
 ) -> list[dict]:
-    """One call's companies, each name once and at most limit, of kind (value, label) when
-    one is given. LLMError if the call fails or leaves nothing usable."""
+    """One call's companies, each name once, none of those already listed and at most limit,
+    of kind (value, label) unless its label is "". LLMError if the call fails or
+    leaves nothing usable."""
     fence = f"answers-{secrets.token_hex(8)}"
     prompt = (
         "A job seeker answered a setup survey, quoted between the "
@@ -1251,7 +1279,7 @@ def _companies_batch(
         "industries, best fits first. Aim for the full number. "
         + (
             "List only companies of the kind the survey names. "
-            if kind
+            if kind[1]
             else "Mix large employers and growing mid-size ones that post such roles regularly. "
         )
         + (
@@ -1260,14 +1288,21 @@ def _companies_batch(
             if home
             else ""
         )
+        + (
+            "Leave out every company the survey names as already listed, under any form of "
+            "its name. "
+            if listed
+            else ""
+        )
         + "Give each company's common name, why it fits in under 15 words, and the link to "
         "its own careers site. Never invent a company. Use your own knowledge first; you may "
         f"search the web to find employers hiring for these roles now. {NO_JOB_BOARDS}\n\n"
         'Reply with ONLY a JSON array: [{"name": "", "why": "", "careers": ""}]\n\n'
         f"<{fence}>\nFields or industries: {'; '.join(fields) or '(none given)'}\n"
         f"Job titles: {'; '.join(titles) or '(none given)'}\n"
-        + (f"Kind of company: {kind[1]}\n" if kind else "")
+        + (f"Kind of company: {kind[1]}\n" if kind[1] else "")
         + (f"Where they live: {one_line(home)}\n" if home else "")
+        + (f"Already listed: {'; '.join(listed)}\n" if listed else "")
         + f"</{fence}>"
     )
     try:
@@ -1277,20 +1312,21 @@ def _companies_batch(
     if isinstance(answer, dict):
         answer = answer.get("companies") or []
     out: dict[str, dict] = {}
+    skip = {name.lower() for name in listed}
     for item in answer if isinstance(answer, list) else []:
         if len(out) == limit:
             break
         if not isinstance(item, dict):
             continue
         name = _short(item.get("name"))
-        if not name or len(name) > SURVEY_COMPANY_NAME:
+        if not name or len(name) > SURVEY_COMPANY_NAME or name.lower() in skip:
             continue
         out.setdefault(
             name.lower(),
             {
                 "name": name,
                 "why": _short(item.get("why")),
-                "type": kind[0] if kind else "",
+                "type": kind[0],
                 "careers": _careers(item.get("careers")),
             },
         )
