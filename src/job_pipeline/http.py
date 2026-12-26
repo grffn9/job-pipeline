@@ -258,6 +258,11 @@ class _TextExtractor(HTMLParser):
             self.parts.append(data)
 
 
+# A "<" that starts no whole tag: another "<" or the end comes before its ">". HTMLParser would
+# take the words after it as part of a tag and lose them. Only a quoted value may hold "<" or ">".
+_STRAY_LT = re.compile(r"""<(?=/?[a-zA-Z])(?!(?:=\s*"[^"]*"|=\s*'[^']*'|=(?!\s*["'])|[^<>=])++>)""")
+
+
 def html_to_text(html: str) -> str:
     """Strip tags; also handles HTML that arrives entity-escaped (Greenhouse does this)."""
     if not html:
@@ -265,7 +270,10 @@ def html_to_text(html: str) -> str:
     if "&lt;" in html and "<" not in html:
         html = unescape(html)
     parser = _TextExtractor()
-    parser.feed(html)
+    # Can still be lost: words between a stray "<" and a later ">" ("<a lot> of"), which read as
+    # a tag, and those after a comment that is never closed.
+    parser.feed(_STRAY_LT.sub("&lt;", html))
+    parser.close()  # without this, text after the last tag that holds a "&" is dropped
     text = unescape("".join(parser.parts))
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
     return re.sub(r"\n\s*\n+", "\n", text).strip()
