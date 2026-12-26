@@ -376,6 +376,7 @@ OWN = {
     "apart": f"""<div><label for="asked">{ASKED}</label> *
         <div><input type="checkbox" id="asked" style="display: none"></div>
         <div>{YES_NO}</div></div>""",
+    "group": f"""<fieldset id="asked"><legend>{ASKED}</legend>{YES_NO}</fieldset>""",
 }
 
 
