@@ -4701,8 +4701,14 @@ function localInput(value) {
   return m ? `${m[1]}T${m[2] || "00:00"}` : "";
 }
 
+// Interviews in time order. A time with no UTC offset is read as UTC and a date alone as its
+// midnight, whatever zone the browser is in: the order db.py's _interview_order gives the store.
 function chronological(rows, key) {
-  return [...rows].sort((a, b) => String(a[key]).localeCompare(String(b[key])) || a.id - b.id);
+  const at = (row) => {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?)([+-]\d{2}:\d{2})?)?/.exec(String(row[key] || ""));
+    return m ? Date.parse(`${m[1]}T${m[2] || "00:00"}${m[3] || "Z"}`) : -Infinity;
+  };
+  return [...rows].sort((a, b) => at(a) - at(b) || a.id - b.id);
 }
 
 function jobName(job) {

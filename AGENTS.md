@@ -306,7 +306,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
   the prior-interview log in the account's jobs.db (any of them makes a job `db.started`; deleting
   a job's row deletes its interviews and its saved prep, `prep_file.py`, and `JobDB.insert` drops
-  any left under a reused id); `interview_prep.py` makes and saves practice
+  any left under a reused id), listed in time order, a time with no UTC offset read as UTC
+  (`db._interview_order` and `chronological` in `app.js`, which must agree); `interview_prep.py` makes and saves practice
   questions and advice (`interview_prep.json`), from the survey's experiences or, with none saved,
   its uploaded resume (`resume_text.py`, the resume reader packets share; both list the
   account's `resume/` with `apply.own_files`, which leaves out links in it);
