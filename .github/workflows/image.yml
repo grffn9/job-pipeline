@@ -93,6 +93,19 @@ jobs:
             if unshare -Urm mount -t tmpfs x /mnt; then exit 1; fi
             if unshare -Urm mount --bind /proc /mnt; then exit 1; fi
             if cat /proc/keys || cat /proc/interrupts || ls /sys/firmware; then exit 1; fi'
+      # As the review's Read it in a browser starts it, with its own sandbox: by default, and under
+      # the AppArmor profile the step above loaded.
+      - name: Test Chromium's sandbox in the image
+        if: env.PUBLISH != 'true'
+        env:
+          COMPOSE_PROJECT_NAME: job-pipeline
+        run: |
+          for paths in "" unconfined; do
+            JOB_PIPELINE_SYSTEMPATHS=$paths docker compose run --rm --no-deps app sh -c \
+              'timeout 60 ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome \
+              --headless --disable-gpu --dump-dom about:blank' | tee page.html
+            grep -q '<html>' page.html
+          done
       - name: Show what AppArmor refused
         if: failure()
         run: sudo dmesg | grep -E 'job-pipeline|suppressed' || true

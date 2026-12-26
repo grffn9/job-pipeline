@@ -929,10 +929,11 @@
 				"unshare",
 				"mount",
 				"umount2",
-				"pivot_root"
+				"pivot_root",
+				"chroot"
 			],
 			"action": "SCMP_ACT_ALLOW",
-			"comment": "job-pipeline: lets bubblewrap (Claude Code's Linux sandbox for Apply's agent shell) create its user, pid, net and mount namespaces and its own root without CAP_SYS_ADMIN. Everything above is Docker's default profile (moby docker-v29.9.3); see docs/DEPLOY.md."
+			"comment": "job-pipeline: lets bubblewrap (Claude Code's Linux sandbox for Apply's agent shell) create its user, pid, net and mount namespaces and its own root without CAP_SYS_ADMIN, and Chromium's sandbox chroot inside its own user namespace without CAP_SYS_CHROOT. Everything above is Docker's default profile (moby docker-v29.9.3); see docs/DEPLOY.md."
 		}
 	]
 }
