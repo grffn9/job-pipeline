@@ -161,7 +161,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   notes and last scan outcome in the survey folder's companies.json, and `CompanyBook.with_boards` is the one merge of
   sources.yaml with the account's own boards (`cli._sources` for commands and the runs the ui
   starts), which are never written to the shared file; `ui.company_rows` builds the
-  tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
+  tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch
+  (unfinished ones kept in the account's rescans.json for `resume` after a restart; background
+  scans record through `CompanyBook.keep_scan`, which retries and shows a failed save; in
   the server's slots, logged as a scan run; every change to the list goes on to
   `Handler._drop_unticked_scans`, the setup pull asks `CompanyBook.wanted` at each company's
   turn, and a scan, `scan --survey-companies` in its own process too, saves its jobs within

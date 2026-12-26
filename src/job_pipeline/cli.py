@@ -2413,14 +2413,19 @@ def _ui_workspace(
     )
     pull = onboarding.Pull(
         fetch,
-        on_done=book.record_scan,
+        on_done=book.keep_scan,
         wanted=book.wanted,
         saved=paths.folder / onboarding.PULL_FILE,  # not the survey's, which a download zips
     )
     pull.resume()  # one a restart cut short carries on
     rescans = ui.CompanyScans(
-        rescan_fetch, slots=limits.slots, usage=usage, on_done=book.record_scan
+        rescan_fetch,
+        slots=limits.slots,
+        usage=usage,
+        on_done=book.keep_scan,
+        saved=paths.folder / ui.RESCANS_FILE,
     )
+    rescans.resume(book.wanted)  # as the pull does
     discovery_run = ui.DiscoveryRun(
         lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         lambda: prefs_file.load_prefs(paths.prefs),
@@ -2453,7 +2458,7 @@ def _ui_workspace(
             scan_args,
             slots=limits.slots,
             usage=usage,
-            on_done=book.record_scan,  # the Companies tab's Status for each company
+            on_done=book.keep_scan,  # the Companies tab's Status for each company
         ),
         ai=ai,
         credential=credential,

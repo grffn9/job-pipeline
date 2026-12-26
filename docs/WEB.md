@@ -582,7 +582,9 @@ postings; a careers site the AI reads instead needs a public link) and only then
 was found and how many jobs it gave, or why none was found.
 
 An unfinished pull is kept in the account's `pull.json`, so when the server restarts it carries
-on, once the account's page is open again, from the company it was on. While the server is
+on, once the account's page is open again, from the company it was on. The Companies tab's
+Rescan and Refresh queue is kept the same way, in `rescans.json`. A scan whose result can't be
+saved is tried again, then shown as failed with the reason. While the server is
 restarting, the page asks again for about 15 seconds before it says something couldn't be loaded.
 
 A board found by adding or rescanning one company on the Companies tab is kept with the account
