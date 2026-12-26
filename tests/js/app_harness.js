@@ -430,6 +430,7 @@ async function main() {
   };
   const context = {
     window,
+    location: window.location,
     document: document_(),
     fetch,
     localStorage: {
