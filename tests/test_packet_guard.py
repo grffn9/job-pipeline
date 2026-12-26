@@ -13,6 +13,8 @@ from test_packet_api import GENERATED_REPLY, REVISED_ANSWERS_REPLY, FakeAI, _set
 from job_pipeline import apply, packet_api
 from job_pipeline.db import JobDB
 
+pytestmark = pytest.mark.usefixtures("posting_read")
+
 RESUME = "Jane_Doe_Resume.docx"
 LETTER = "Jane_Doe_Cover_Letter.docx"
 REPLY = json.dumps(
@@ -77,6 +79,36 @@ def test_a_held_lock_refuses_the_write_before_any_ai_call(packet, route):
     status, body = write(route, folder, job_id, ai)
     assert status == HTTPStatus.CONFLICT and "working on" in body["error"]
     assert ai.calls == [] and snapshot(packet_dir) == before  # the run's lock is left too
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_with_no_posting_to_read_nothing_is_asked_or_written(packet, route):
+    folder, job_id, packet_dir = packet
+    before = snapshot(packet_dir)
+
+    def fails(row):
+        raise OSError("the board is down")
+
+    for read in (lambda row: "", fails):
+        ai = FakeAI(REPLY)
+        status, body = write(route, folder, job_id, ai, read_posting=read)
+        assert status == HTTPStatus.CONFLICT and body["code"] == packet_api.POSTING_MISSING
+        assert "posting couldn't be read" in body["error"] and "board is down" not in body["error"]
+        assert ai.calls == [] and snapshot(packet_dir) == before
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_link_in_place_of_the_saved_posting_is_not_followed(packet, tmp_path, route):
+    folder, job_id, packet_dir = packet
+    (tmp_path / "secret.md").write_text("Another account's file", encoding="utf-8")
+    try:
+        (packet_dir / apply.DESCRIPTION).symlink_to(tmp_path / "secret.md")
+    except OSError:
+        pytest.skip("no symlinks here")
+    ai = FakeAI(REPLY)
+    write(route, folder, job_id, ai, read_posting=lambda row: "Read again.")
+    (asked,) = ai.calls
+    assert "Another account's file" not in asked["prompt"] and "Read again." in asked["prompt"]
 
 
 @pytest.mark.parametrize("route", ROUTES)

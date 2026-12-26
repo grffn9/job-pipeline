@@ -171,6 +171,8 @@ told not to repeat, with each new one's length against its limit (`job-pipeline 
 The review's own packet builder (build or tailor the packet, revise a piece, answer your questions)
 keeps the versions it replaces the same way and also waits for a run on the packet, as approving it
 does; a job you have marked applied, or moved further on, keeps the packet it has.
+It writes for the job's posting: the one saved in the packet, else the one it reads again from the
+job's link, and when neither can be read it says so and writes nothing.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay
