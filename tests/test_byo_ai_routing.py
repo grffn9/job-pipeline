@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -504,39 +505,12 @@ def test_the_real_bridge_starts_claude_after_the_switch_on_the_plan_alone(
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(llm.shutil, "which", REAL_WHICH)  # model_backends has to find Node
+    r = over_openrouters_cap(tmp_path)
+    # model-backends starts no backend without a model name, which the bundled list leaves out
+    r.backends = [replace(b, model="sonnet") if b.id == "claude-cli" else b for b in r.backends]
     with pytest.raises(llm.LLMError) as failed:  # it only wrote down its environment
-        over_openrouters_cap(tmp_path).run("p", task="classify")
-    notes = [str(failed.value)]
-    spec = next(b for b in router.Router.load().backends if b.id == "claude-cli")
-    user = {"keys": {}, "claudeConfigDir": switched}
-    signed = {"claudeAiOauth": {"accessToken": "made-up", "refreshToken": "made-up",
-                                "expiresAt": 4102444800000, "scopes": ["user:inference"],
-                                "subscriptionType": "max"}}  # fmt: skip
-    for creds in (False, True):
-        if creds:
-            os.makedirs(switched, exist_ok=True)
-            with open(os.path.join(switched, ".credentials.json"), "w", encoding="utf-8") as out:
-                json.dump(signed, out)
-        for command in ("claude", str(fake)):
-            for change in ({}, {"efforts": ["low"]}, {"model": "sonnet"}, {"env": None}):
-                said.unlink(missing_ok=True)
-                backend = model_backends.backend_to_mb(spec) | {"command": command} | change
-                try:
-                    model_backends.run(
-                        [backend],
-                        [{"id": spec.account, "label": "c", "kind": "subscription"}],
-                        "p",
-                        user=user,
-                        env=llm.claude_plan_env(spec.login),
-                    )
-                    why = "answered"
-                except model_backends.ModelBackendsError as e:
-                    why = str(e)
-                notes.append(
-                    f"creds={creds} {os.path.dirname(command) and 'abs'} {change}: "
-                    f"started={said.exists()} {why}"
-                )
-    pytest.fail(" || ".join(notes))
+        r.run("p", task="classify")
+    assert said.exists(), f"claude wasn't started: {failed.value}"
     env = dict(line.split("=", 1) for line in said.read_text("utf-8").splitlines() if "=" in line)
     assert env["CLAUDE_CONFIG_DIR"] == switched
     assert KEY_OPENROUTER not in env.values()
