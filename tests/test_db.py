@@ -418,6 +418,8 @@ NEW_COLUMNS = V2_ONLY | {
     "stability_from",
     "entered",
     "original_url",
+    "fit",
+    "fit_profile",
 }
 
 

@@ -81,6 +81,9 @@ none is one you want; a job whose workplace isn't known is kept.
   a career ladder (career path, promotion cycles), one point each. Mentoring others,
   "growth-stage company" or a growth team don't count. A posting that lists none ranks in the
   middle (between 2 and 3 points), not last.
+- `fit`: jobs your experience is likeliest to get you an interview for first, as the AI rated
+  them 1-5 ([Scanning](SCANNING.md), Enrich). A job not rated (no AI, no survey experiences or
+  resume, or added from the page) ranks as a 3, not last.
 - `mission`: jobs whose company and work best fit the causes in `mission` first. While
   scanning (and for a job you add yourself), an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
   causes directly, 3 is neutral or unrelated, 1 works against them. A job with no rating (no

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from . import onboarding
+from . import onboarding, resume_text
 
 LIMIT = 8_000
 SKILLS_LIMIT = 1_000  # characters of the skills line: each experience can list many
@@ -23,6 +23,20 @@ def read(folder: Path, limit: int = LIMIT) -> str:
         return from_answers(onboarding.Onboarding(folder).answers(), limit)
     except (onboarding.OnboardingError, OSError):
         return ""
+
+
+def for_fit(folder: Path, limit: int) -> str:
+    """The background jobs are rated against (llm.rate_fit): the survey's, with the uploaded
+    resume's text when it lists no experiences. "" when there are neither, since education alone
+    would make every job look out of reach."""
+    try:
+        experiences = _list(onboarding.Onboarding(folder).answers().get("experiences"))
+    except (onboarding.OnboardingError, OSError):
+        return ""
+    if any(map(_experience, experiences)):
+        return read(folder, limit)
+    resume = resume_text.uploaded(folder)
+    return cut("\n\n".join(t for t in (read(folder), resume) if t), limit) if resume else ""
 
 
 def from_answers(answers: Mapping[str, object], limit: int = LIMIT) -> str:

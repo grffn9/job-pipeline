@@ -37,6 +37,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `qualify.py` whether a posting's stated minimum degree and years are ones the person meets
   (`unmet`, rules over the full text; `match.Target` carries the level and degree; scans and
   discovery drop what it names, on clear evidence only),
+  `fit.py` the 1-5 scale of `llm.rate_fit`, the person's chance of an interview (the `fit` key),
+  judged against `survey_background.for_fit`; `scan` leaves out one that is `fit.too_far` and
+  `JobDB.add` only scores a row it already has,
   `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key;
   a posting's 0 takes `llm.company_culture`, the company's own pages, kept with when it was
   read in `company_book`'s companies.json, the runs folder's without `--survey`, and asked
