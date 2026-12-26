@@ -515,6 +515,33 @@ def test_field_answers_pair_each_label_with_its_value_and_leave_out_blank_ones()
     assert parts["Anything else"] == ["Nothing added"]
 
 
+def described(text: str) -> dict:
+    return ALL_ANSWERED | {"experiences": [{"title": "ML intern", "description": text}]}
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("a" * 200, "a" * 200),  # fits, so nothing is cut
+        ("word " * 800, ("word " * 40).rstrip() + "..."),
+        ("a" * 198 + " bcdef", "a" * 198 + "..."),  # never half a word
+        ("a" * 4000, "a" * 200 + "..."),  # unless one word is the whole text
+        ("\U0001f916" * 300, "\U0001f916" * 200 + "..."),  # nor half an emoji
+    ],
+)
+def test_the_summary_cuts_a_long_experience_short(text, shown):
+    assert summary_of(described(text))["summaryParts"]["Experiences"] == ["ML intern", shown]
+
+
+def test_editing_a_shortened_experience_has_its_whole_description():
+    text = "word " * 799 + "end"
+    view = survey_view(described(text), at=None, complete=True)
+    shown = run_survey(
+        {"*": view, "/api/onboarding/pull": IDLE_PULL}, ["click:Edit Experiences", "submit"]
+    )
+    assert sent_answer(shown)["value"][0]["description"] == text
+
+
 def test_companies_show_how_many_were_picked_and_name_the_first_dozen():
     shown = summary_of(ALL_ANSWERED)
     assert shown["summaryParts"]["Companies"][0] == "15 selected"
