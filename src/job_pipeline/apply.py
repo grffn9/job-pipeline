@@ -1282,8 +1282,8 @@ def build(
     entry is the company's sources.yaml entry (posting.lookup). A .lock file keeps a second
     run out of the folder meanwhile, and row is read again once it is held, so a job built or
     marked applied since the command read it is skipped. On failure the folder is kept as it
-    is, with the agent's logs in .work/, and the job keeps its status; a failed rebuild also
-    gets its last packet back.
+    is, with the agent's logs in .work/, and the job keeps its status; a job that had a packet,
+    a ready one or one set back to new, also gets that packet back.
 
     survey (see survey_source) gives the resume sources from the setup survey's uploads
     instead of resume_dir, and drafts the cover letter template once when it was skipped.
@@ -1329,7 +1329,7 @@ def build(
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:  # e.g. no agent CLI
         out.message = str(e)
     finally:  # also on Ctrl+C or an error that ends the whole command
-        if job.rebuilding and out.status != "built" and (stuck := job.put_back()):
+        if job.had_packet and out.status != "built" and (stuck := job.put_back()):
             old = job.moved[0][1].parent.name
             out.message = (
                 f"{out.message}; the last packet is still in {old}/: couldn't restore "
@@ -1931,6 +1931,12 @@ class _Job:
     def rebuilding(self) -> bool:
         return self.row.get("status") == "ready"
 
+    @property
+    def had_packet(self) -> bool:
+        """Whether what move_aside moves is the job's packet: a ready job's, or one built before
+        the job was set back to new, and not what a build that never finished left there."""
+        return self.rebuilding or self.row.get("packet") == self.name
+
     def recheck(self) -> str:
         """Read the row again now the folder is locked: the command read it before building
         the jobs ahead of this one, and another run may have built it, or you marked it
@@ -1946,7 +1952,7 @@ class _Job:
         return f"its status is now {status}"
 
     def put_back(self) -> list[str]:
-        """Undo move_aside after a rebuild that didn't finish, so the job's packet is the one
+        """Undo move_aside after a build that didn't finish, for a job that had_packet, so the job's packet is the one
         it had. This run's failed documents go to .work/ for inspection. Each file is tried on
         its own, since Word may hold one open, and old-N goes only once all are back. The
         names that couldn't be restored."""

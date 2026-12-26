@@ -962,6 +962,41 @@ def test_a_failed_rebuild_puts_the_last_packet_back(env):
     assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "First"
 
 
+def set_back_to_new(env):
+    with JobDB(env.db_path) as db:
+        db.update(1, status="new")
+
+
+def test_a_failed_build_of_a_job_set_back_to_new_puts_its_packet_back(env):
+    built(env)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    set_back_to_new(env)
+    folder = env.folder()
+    before = tree(folder)
+    out, _ = env.build(FakeRunner([Run(broken=True)]))
+    assert (out.status, out.message) == ("failed", f"{RESUME} isn't a readable Word file")
+    assert (env.row()["status"], env.row()["packet"]) == ("new", folder.name)
+    assert not (folder / "old-1").exists()
+    after = {n: b for n, b in tree(folder).items() if Path(n).parts[0] not in (".work", "resume")}
+    assert after == before
+    assert undo(env, "resume").status == "undone"  # its last change can still be undone
+
+
+def test_a_stale_file_beside_another_folders_packet_stays_aside(env):
+    built(env)
+    set_back_to_new(env)
+    with JobDB(env.db_path) as db:  # renamed since, so it builds in a folder of its own
+        db.update(1, title="Staff Engineer")
+    folder = env.apps / apply.packet_for(env.row())
+    assert folder != env.folder()
+    write_docx(folder / f"{folder.name}_Resume.docx", ["Old attempt"])
+    out, _ = env.build(FakeRunner([Run(save=False)]))
+    assert out.status == "failed" and out.packet == folder.name
+    assert not (folder / f"{folder.name}_Resume.docx").exists()
+    old = folder / "old-1" / f"{folder.name}_Resume.docx"
+    assert apply.docx_text(old) == "Old attempt"
+
+
 def test_a_failed_rebuild_puts_back_what_it_can_when_word_holds_a_file(env, monkeypatch):
     env.build(FakeRunner([Run(("First",))]))
     folder = env.folder()
