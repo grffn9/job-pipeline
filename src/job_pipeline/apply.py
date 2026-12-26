@@ -2024,9 +2024,9 @@ class _Job:
 
     def put_back(self) -> list[str]:
         """Undo move_aside after a build that didn't finish, for a job that had_packet, so its
-        packet is the one it had. This run's failed documents go to .work/ for inspection. Each file is
-        tried on its own, since Word may hold one open, and old-N goes only once all are back.
-        The names that couldn't be restored."""
+        packet is the one it had. This run's failed documents go to .work/ for inspection. Each
+        file is tried on its own, since Word may hold one open, and old-N goes only once all are
+        back. The names that couldn't be restored."""
         stuck = []
         for was, now in self.moved:
             try:
