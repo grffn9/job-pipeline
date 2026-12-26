@@ -80,7 +80,7 @@ def _folder_text(paths: Iterable[Path], limit: int) -> str:
     for path in sorted(paths):
         if path.suffix.lower() in TEXT_SUFFIXES and (t := _read_text(path)):
             parts.append(f"[{path.name}]\n{t.strip()}")
-    return "\n\n".join(parts)[:limit]
+    return survey_background.cut("\n\n".join(parts), limit)
 
 
 def _uploaded_resume(survey: Path) -> str:
@@ -91,7 +91,7 @@ def _uploaded_resume(survey: Path) -> str:
             return ""
     except (onboarding.OnboardingError, OSError):
         return ""
-    return resume_text.uploaded(survey)[:BACKGROUND_CHARS]
+    return survey_background.cut(resume_text.uploaded(survey), BACKGROUND_CHARS)
 
 
 def _packet_folder(job: dict, applications: Path) -> Path | None:
