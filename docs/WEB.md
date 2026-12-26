@@ -209,7 +209,8 @@ folder). The server says at start whether it is on; the Docker image has the bro
 docker-compose.yml turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting
 with a rule on
 applicants using AI, and a rule the form shows is recorded on the job.
-**Download for submission** downloads the pieces in one zip, and each piece
+**Download for submission** downloads the pieces in one zip, exactly as approved (one that changes
+while the zip is made stops the download until the packet is approved again), and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Each run's output is
 saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
