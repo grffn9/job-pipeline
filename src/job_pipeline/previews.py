@@ -12,6 +12,7 @@ the first one's PDF.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -40,6 +41,10 @@ _CV = re.compile(r"(?<![A-Za-z])[Cc][Vv](?![A-Za-z])|(?<=[a-z])CV(?![A-Za-z])")
 
 class ApprovalRequired(Exception):
     """Raised when building or exporting a packet archive before the packet is approved."""
+
+
+class PacketChanged(RuntimeError):
+    """Raised when approving a packet whose files aren't the ones the person was shown."""
 
 
 def _now_iso() -> str:
@@ -418,11 +423,21 @@ class Previews:
         """Whether packet currently has valid persisted approval."""
         return bool(self.approval(packet).get("approved"))
 
-    def approve(self, packet: Path | str, *, approved_by: str = "", note: str = "") -> dict:
-        """Persist explicit approval metadata for packet under approvals_dir."""
+    def approve(
+        self,
+        packet: Path | str,
+        *,
+        approved_by: str = "",
+        note: str = "",
+        shown: str | None = None,
+    ) -> dict:
+        """Persist explicit approval metadata for packet under approvals_dir. PacketChanged,
+        recording nothing, when shown (the digest preview gave) isn't the packet's digest now."""
         digest = _packet_digest(packet)
         if digest is None:
             raise FileNotFoundError(f"Packet {_packet_name(packet)} does not exist")
+        if shown is not None and shown != digest:
+            raise PacketChanged(f"Packet {_packet_name(packet)} changed since it was shown")
         payload = {
             "approved": True,
             "packet": _packet_name(packet),
@@ -518,9 +533,13 @@ class Previews:
         include_pdf: bool = False,
         include_layout: bool = True,
     ) -> dict:
-        """Return structured previews of packet's documents and answers with safe job metadata."""
+        """Return structured previews of packet's documents and answers with safe job metadata.
+
+        Each file is read once, and digest is that of the bytes read: what approve takes as
+        shown, so an approval covers only what this preview says ("" when a file couldn't be
+        read, which matches no packet)."""
         packet_path = Path(packet)
-        initial_digest = _packet_digest(packet_path)
+        read: dict[str, bytes | None] = {}  # every file an archive would hold, as shown
         docx_files, answers = _packet_files(packet_path)
         can_pdf = bool(include_pdf and self.available())
 
@@ -535,18 +554,26 @@ class Previews:
                 kind = "document"
             layout: dict | None = None
             text = ""
-            try:
-                layout = docx_page.read(doc)
-                text = _layout_text(layout)
-            except (OSError, ValueError):
-                layout = None
-                text = ""
             pdf_path: str | None = None
-            if can_pdf:
-                try:
-                    pdf_path = str(self.pdf(doc))
-                except (pages.Unavailable, pages.ExportError, OSError):
-                    pdf_path = None
+            read[doc.name] = None
+            try:
+                read[doc.name] = data = doc.read_bytes()
+                with tempfile.TemporaryDirectory(
+                    prefix="job-pipeline-shown-", ignore_cleanup_errors=True
+                ) as tmp:
+                    copy = Path(tmp) / doc.name
+                    copy.write_bytes(data)
+                    if can_pdf:
+                        try:
+                            pdf_path = str(self.pdf(copy))
+                        except (pages.Unavailable, pages.ExportError, OSError):
+                            pdf_path = None
+                    layout = docx_page.read(copy)
+                    text = _layout_text(layout)
+            except ValueError:
+                pass  # not a readable .docx: shown without its text
+            except OSError:
+                read[doc.name] = None
             documents.append(
                 {
                     "name": doc.name,
@@ -558,9 +585,9 @@ class Previews:
             )
 
         if answers is not None:
-            raw_answers = _plain_text(
-                answers.read_text(encoding="utf-8", errors="replace"), multiline=True
-            )
+            read[answers.name] = data = answers.read_bytes()
+            with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as lines:
+                raw_answers = _plain_text(lines.read(), multiline=True)
             answers_preview = {
                 "present": True,
                 "file": answers.name,
@@ -570,16 +597,15 @@ class Previews:
         else:
             answers_preview = {"present": False, "file": "answers.md", "text": "", "items": []}
 
+        digest = "" if None in read.values() else _content_digest(read)
         # Approval must describe the files now being shown, after any slow PDF rendering.
         approval_state = self.approval(packet_path)
-        if approval_state["approved"] and (
-            initial_digest != approval_state["digest"]
-            or _packet_digest(packet_path) != initial_digest
-        ):
+        if approval_state["approved"] and approval_state["digest"] != digest:
             approval_state = approval_state | {"approved": False}
 
         return {
             "packet": _packet_name(packet_path),
+            "digest": digest,
             "approved": approval_state["approved"],
             "approval": approval_state,
             "job": sanitize_job_metadata(job),
