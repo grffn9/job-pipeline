@@ -3350,6 +3350,79 @@ def test_a_rebuild_forgets_what_was_added(env):
     assert not apply.was_added(env.folder(), "letter")  # this build wrote its letter
 
 
+def leave_out(env, piece):
+    """The review's builder generating the packet again without piece, which it keeps for undo."""
+    folder = env.folder()
+    with apply.replacing(folder, [file := apply.piece_file(folder, piece)]):
+        (folder / file).unlink()
+
+
+def checked_letter(env):
+    record = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
+    return [d for d in record["documents"] if d["kind"] == "letter"]
+
+
+def test_removing_an_added_letter_keeps_the_built_one_it_took_the_place_of(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(), Run(("Built letter",)), Run(answers=answers(WHY))]), essays=True)
+    folder, record = env.folder(), checked_letter(env)
+    leave_out(env, "letter")
+    add(env, "letter", "", FakeRunner([Run(("Added letter",), reply="Added.")]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Added letter, warmer",))]))
+    leave_out(env, "answers")
+    add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert checked_letter(env) != record
+
+    assert remove(env, "letter").status == "removed"
+    assert not (folder / LETTER).exists() and not apply.was_added(folder, "letter")
+    kept = apply.earlier_version(folder, "letter")
+    assert apply.docx_text(kept) == "Built letter"  # and not the added one's versions
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == "Built letter"
+    assert checked_letter(env) == record and not apply.was_added(folder, "letter")
+
+    assert remove(env, "answers").status == "removed"
+    assert undo(env, "answers").status == "undone"
+    assert WHY in (folder / "answers.md").read_text(encoding="utf-8")
+    assert "added" not in json.loads((folder / ".checked.json").read_text(encoding="utf-8"))
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert (out.status, out.files) == ("built", [RESUME, LETTER]), out.message
+
+
+def test_undoing_back_past_an_add_leaves_the_built_letter_which_cant_be_removed(env):
+    built(env)
+    folder, record = env.folder(), checked_letter(env)
+    before = apply.docx_text(folder / LETTER)
+    leave_out(env, "letter")
+    add(env, "letter", "", FakeRunner([Run(("Added letter",), reply="Added.")]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Added letter, warmer",))]))
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == "Added letter" and apply.was_added(folder, "letter")
+    assert undo(env, "letter").status == "undone"
+    assert apply.docx_text(folder / LETTER) == before
+    assert checked_letter(env) == record and not apply.was_added(folder, "letter")
+    assert remove(env, "letter").status == "failed" and (folder / LETTER).is_file()
+
+
+def test_a_renamed_packet_still_keeps_the_built_letter_under_an_added_one(env):
+    built(env)
+    leave_out(env, "letter")
+    add(env, "letter", "", FakeRunner([Run(("Added letter",))]))
+    assert rename(env).status == "renamed"
+    assert remove(env, "letter").status == "removed"
+    assert undo(env, "letter").status == "undone"
+    file = apply.piece_file(env.folder(), "letter")
+    assert file != LETTER and [d["file"] for d in checked_letter(env)] == [file]
+
+
+def test_a_failed_add_over_a_built_letter_leaves_the_record_as_it_was(env):
+    built(env)
+    leave_out(env, "letter")
+    before = tree(env.folder())
+    out, _ = add(env, "letter", "", FakeRunner([Run(broken=True)]))
+    assert out.status == "failed" and tree(env.folder()) == before
+
+
 def test_an_essays_only_rebuild_keeps_a_letter_the_form_has_no_field_for(env):
     essays_built(env)
     folder = env.folder()

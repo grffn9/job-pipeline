@@ -164,7 +164,8 @@ form's questions, one per line, with any help text on the line under its questio
 "Help text:") or the resume, and the review shows it once it's written and checked as a build would
 (`job-pipeline revise <id> letter --add`). A piece added by mistake shows **Remove this cover
 letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
-it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
+it, and notes the removal in notes.md; a piece the build wrote never offers it, and one kept from
+before the add stays in `old-revisions/` for `--undo`. When the packet
 already has essay answers and the form asks more, pick **More essay questions** and paste them:
 the AI drafts them after the answers already there, which stay as they were and whose stories it is
 told not to repeat, with each new one's length against its limit (`job-pipeline revise <id> answers

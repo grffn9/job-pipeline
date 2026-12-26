@@ -1495,15 +1495,26 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         if earlier is None:
             out.message = f"there's no earlier {label} to go back to"
             return out
-        file = earlier.name.partition("-")[2]  # its own name, for a piece no longer there
+        n, _, file = earlier.name.partition("-")  # its own name, for a piece no longer there
+        # one kept from before the piece was added: this takes the added one out again
+        unadded = int(n) <= _added_over(folder).get(piece, {}).get("version", 0) and was_added(
+            folder, piece
+        )
         try:
             os.replace(earlier, folder / file)
         except OSError:
             out.message = f"couldn't put the earlier {label} back (is {file} open in Word?)"
             return out
         day = (today or date.today()).isoformat()
+        note = f"- {day} {piece}: undid the last change"
+        if unadded:
+            note = f"- {day} removed the {label}: undid adding it, so the earlier one is back"
+            try:
+                _drop_checked(folder, piece)
+            except OSError:
+                out.flags.append(f"couldn't take the added {label} out of {CHECKED}")
         try:
-            _add_revisions(folder, row, [f"- {day} {piece}: undid the last change"])
+            _add_revisions(folder, row, [note])
         except OSError:
             out.flags.append(f"couldn't note the undo in {NOTES}")
         try:
@@ -1637,8 +1648,12 @@ def _renamed_record(text: str, names: dict[str, str]) -> str:
     except (ValueError, RecursionError):
         return text
     items = record.get("documents") if isinstance(record, dict) else None
+    items = list(items) if isinstance(items, list) else []
+    added = record.get("added") if isinstance(record, dict) else None
+    for noted in added.values() if isinstance(added, dict) else ():  # _added_over
+        items.append(noted.get("checked") if isinstance(noted, dict) else None)
     changed = False
-    for item in items if isinstance(items, list) else []:
+    for item in items:
         if isinstance(item, dict) and isinstance(item.get("file"), str) and item["file"] in names:
             item["file"], changed = names[item["file"]], True
     return json.dumps(record, indent=2) + "\n" if changed else text
@@ -1693,28 +1708,57 @@ def _document_revisions(folder: Path) -> list[str]:
     return lines
 
 
-def _drop_checked(folder: Path, piece: str) -> None:
-    """Take piece's entry out of the packet's CHECKED record, so --essays-only never reuses a
-    document that is gone."""
-    path = folder / CHECKED
+def _checked_record(folder: Path) -> dict:
+    """The packet's CHECKED record, {} when there is none or it is damaged."""
     try:
-        found = json.loads(read_plain(path))
-    except FileNotFoundError:
-        return
-    except (ValueError, RecursionError):  # a damaged record: --essays-only ignores it anyway
-        return
-    items = found.get("documents") if isinstance(found, dict) else None
+        found = json.loads(read_plain(folder / CHECKED))
+    except (OSError, ValueError, RecursionError):  # --essays-only ignores it too
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _added_over(folder: Path) -> dict[str, dict]:
+    """What add noted in CHECKED for each piece it wrote where the packet had kept an earlier one
+    ("generate" can leave a letter out): {piece: {"version": the newest version kept by then,
+    "checked": the earlier one's entry}}."""
+    found = _checked_record(folder).get("added")
+    return {
+        piece: noted
+        for piece, noted in (found.items() if isinstance(found, dict) else ())
+        if isinstance(noted, dict) and type(noted.get("version")) is int
+    }
+
+
+def _save_added_over(folder: Path, added: dict[str, dict]) -> None:
+    """Put added, as _added_over reads it, in CHECKED, which is written only if that changes."""
+    if added != _added_over(folder):
+        record = _checked_record(folder)
+        record.pop("added", None)
+        record |= {"added": added} if added else {}
+        _write_plain(folder / CHECKED, json.dumps(record, indent=2) + "\n")
+
+
+def _drop_checked(folder: Path, piece: str) -> None:
+    """Take piece, one add wrote, out of the packet's CHECKED record, so --essays-only never
+    reuses a document that is gone; the entry of the earlier one it was added over goes back."""
+    record, added = _checked_record(folder), _added_over(folder)
+    noted, items = added.pop(piece, None), record.get("documents")
     if not isinstance(items, list):
-        return
+        items = []
     kept = [i for i in items if not (isinstance(i, dict) and i.get("kind") == piece)]
-    if len(kept) != len(items):
-        path.write_text(json.dumps({**found, "documents": kept}, indent=2) + "\n", "utf-8")
+    if noted and isinstance(noted.get("checked"), dict):
+        kept.append(noted["checked"])
+    if noted or len(kept) != len(items):
+        new = {k: v for k, v in record.items() if k != "added"} | {"documents": kept}
+        new |= {"added": added} if added else {}
+        _write_plain(folder / CHECKED, json.dumps(new, indent=2) + "\n")
 
 
 def remove(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
     """Delete one piece of a job's built packet that add wrote (was_added), from the page's
     review, with the versions its revisions kept, and note the removal in notes.md; a piece
-    the build wrote is never removed. Outcome "removed", or "failed" with why (the packet is
+    the build wrote is never removed, nor an earlier one kept from before the add, which undo
+    still puts back. Outcome "removed", or "failed" with why (the packet is
     then as it was)."""
     out = Outcome(row["id"], "failed")
     if piece not in REVISABLE:
@@ -1741,13 +1785,14 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
                 "with the packet"
             )
             return out
+        before = _added_over(folder).get(piece, {}).get("version", 0)
         try:
             (folder / file).unlink()
         except OSError:
             out.message = f"couldn't remove the {label} (is {file} open in Word?)"
             return out
         for n, kept in _versions(folder):
-            if kept.name == f"{n}-{file}":
+            if n > before and kept.name == f"{n}-{file}":
                 kept.unlink(missing_ok=True)
         try:
             (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
@@ -1978,10 +2023,10 @@ class _Job:
         return f"its status is now {status}"
 
     def put_back(self) -> list[str]:
-        """Undo move_aside after a build that didn't finish, for a job that had_packet, so the job's packet is the one
-        it had. This run's failed documents go to .work/ for inspection. Each file is tried on
-        its own, since Word may hold one open, and old-N goes only once all are back. The
-        names that couldn't be restored."""
+        """Undo move_aside after a build that didn't finish, for a job that had_packet, so its packet is
+        the one it had. This run's failed documents go to .work/ for inspection. Each file is
+        tried on its own, since Word may hold one open, and old-N goes only once all are back.
+        The names that couldn't be restored."""
         stuck = []
         for was, now in self.moved:
             try:
@@ -2664,6 +2709,13 @@ class _Job:
         path = self.folder / file
         more = piece == "answers" and plain_file(path)  # more questions, after those there
         before = self.folder / WORK / f"before-{file}"
+        # noted with the piece, so remove takes only it and its own versions
+        added = _added_over(self.folder)
+        if not more:
+            added.pop(piece, None)
+            if earlier_version(self.folder, piece) is not None:
+                newest = max(n for n, _ in _versions(self.folder))
+                added[piece] = {"version": newest, "checked": self._read_checked().get(piece)}
         saved = False  # whether before holds the answers.md there was, to put back on a failure
         try:
             if more:
@@ -2698,6 +2750,7 @@ class _Job:
             else:
                 lines = [f"- {self.today.isoformat()} added the {REVISABLE[piece]}"]
                 lines[0] += f": {what}" if what else ""
+            _save_added_over(self.folder, added)  # _make's record starts without it
             _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
             if more:  # Undo last change takes the new questions back off
                 _keep_version(self.folder, file, before)
