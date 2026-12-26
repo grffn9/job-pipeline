@@ -277,14 +277,20 @@ def ai_rule(text: str, questions: Iterable[tuple[str, str]] = ()) -> str | None:
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 # Word saves each text box twice: as DrawingML and as a VML fallback for old readers.
 _FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
-_RUN_BREAKS = {f"{_W}tab": "\t", f"{_W}br": "\n", f"{_W}cr": "\n"}
+_RUN_BREAKS = {
+    f"{_W}tab": "\t",
+    f"{_W}ptab": "\t",
+    f"{_W}br": "\n",
+    f"{_W}cr": "\n",
+    f"{_W}noBreakHyphen": "\u2011",
+}
 
 
 def _read_paragraphs(elem: ElementTree.Element, line: list[str], lines: list[list[str]]) -> None:
     """Text into the innermost paragraph, so a text box anchored in a paragraph gets its own
     lines. Deleted text (w:delText) and field codes are not w:t, so they are skipped."""
     for child in elem:
-        if child.tag == _FALLBACK:
+        if child.tag in (_FALLBACK, f"{_W}pPr"):  # a paragraph's w:tab settings are no tabs
             continue
         if child.tag == f"{_W}p":
             lines.append(inner := [])
@@ -381,6 +387,11 @@ def docx_text(path: Path) -> str:
         raise ValueError(f"Not a readable .docx: {path} ({e})") from e
     if root.tag != f"{_W}document":
         raise ValueError(f"Not a readable .docx: {path} (its document part is <{root.tag}>)")
+    return part_text(root)
+
+
+def part_text(root: ElementTree.Element) -> str:
+    """The text of one part of a .docx (its document, a page header), one line per paragraph."""
     lines: list[list[str]] = []
     _read_paragraphs(root, [], lines)
     return "\n".join("".join(line) for line in lines)
