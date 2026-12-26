@@ -9894,7 +9894,10 @@ def test_the_days_first_restore_backs_up_the_database(site):
         "https://www.glassdoor.com/job-listing/ml-engineer-acme-JV_IC1154532.htm",
         "https://www.ziprecruiter.com/c/Acme/Job/Tech/-in-Denver,CO",
         "https://example.com/privacy",
+        "https://example.com/privacy-policy",
+        "https://example.com/terms-of-use",
         "https://facebook.com/acme/jobs",
+        "https://discord.com/invite/jobs",
         "javascript:alert(1)",
     ],
 )
@@ -9950,6 +9953,21 @@ def test_api_add_accepts_resolved_aggregator_redirect_and_ats_url(site):
             {"company": "Acme", "title": "Control Tech", "url": bad_url},
         )
         assert status == 400 and "aggregator" in bad["error"].lower()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://careers.example.com/careers/privacy-engineer",
+        "https://acme.wd1.myworkdayjobs.com/Careers/job/Boston/Privacy-Engineer_R1",
+        "https://www.cloudflare.com/careers/jobs/123",
+    ],
+)
+def test_api_add_accepts_a_job_whose_link_looks_like_a_policy_or_social_page(site, url):
+    status, _, data = post(
+        site, "/api/add", {"company": "Acme", "title": "Privacy Engineer", "url": url}
+    )
+    assert status == 201 and data["job"]["url"] == url
 
 
 def test_api_add_without_url_still_works_after_setup(site):
