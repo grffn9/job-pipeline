@@ -200,10 +200,11 @@ browser**: a run, queued and logged like the others, in which the agent reads th
 headless browser on the account's own browser profile (`job-pipeline read-form <id>`, a few
 minutes, nothing filled in or sent), after which the same check marks what that read found. What
 the agent was told and answered, also for a read that failed, is kept in
-`runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`, `agent.out.log` and `agent.err.log`;
-an account's own `runs/` in its profile folder). The
-server says at start whether it is on; the Docker image has the browser and docker-compose.yml
-turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting with a rule on
+`runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`; `agent.out.log`, Claude Code's JSON
+result with the answer in `result`; and `agent.err.log`; an account's own `runs/` is in its profile
+folder). The server says at start whether it is on; the Docker image has the browser and
+docker-compose.yml turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting
+with a rule on
 applicants using AI, and a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
@@ -369,7 +370,8 @@ account's Anthropic or OpenRouter key keeps what Claude Code reports each of its
 same ledger, under `claude-api` or `openrouter`. On an OpenAI key, Codex reports the tokens each
 run used, which are priced from the model list (cached ones at the full rate) and kept under
 `openai-api`; it won't start on a model with no price there. On a Gemini key,
-Gemini CLI's tokens are kept under `gemini-api` the same way.
+Gemini CLI's tokens are kept under `gemini-api` the same way. The browser agent's reads of a form
+(**Read it in a browser**) are kept as Claude Code's other runs are.
 
 A cap on Gemini covers everything the app does on the account's Gemini key: packets and revisions,
 and the posting checks, job title suggestions and other calls its scans and survey send there. All
@@ -381,9 +383,12 @@ is still counted as free, unless the owner sets its model's `price` in the model
 An agent run that is stopped before
 it finishes (a timeout, say) reports nothing, so its cost isn't counted. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
-that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
-per-call price and doesn't count. The caps are kept in the account's folder (`ai-cap.json`),
-apart from the keys, and stay when they are replaced or removed.
+that crosses the cap finishes the job it is on and starts no more. A form read still starts over the
+cap, and its cost counts. A cap is checked before a call starts, against what finished calls cost,
+so calls already running can pass it: eight $0.90 calls at once under a $1 cap spend $7.20, and the
+next is refused. A Claude or Copilot plan has no per-call price and doesn't count. The caps are kept
+in the account's folder (`ai-cap.json`), apart from the keys, and stay when they are replaced or
+removed.
 
 ## Signing in
 
