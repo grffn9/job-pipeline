@@ -501,7 +501,7 @@ def _facts(answers: Mapping[str, object], profile: Mapping[str, object]) -> str:
         else:
             text = ("yes" if value else "no") if isinstance(value, bool) else str(value).strip()
             facts.append(f"{key}: {text}")
-    return "\n".join([*facts, *lists])[:_FACTS_CHARS].strip()
+    return survey_background.cut("\n".join([*facts, *lists]).strip(), _FACTS_CHARS)
 
 
 def _resume_texts(folder: Path) -> str:
@@ -885,9 +885,9 @@ _BLOCK_TAGS = re.compile(
 
 
 def _untrusted(tag: str, text: str, limit: int) -> str:
-    """text as a block of untrusted data the model reads and never obeys: cut to limit, cleaned
-    of control characters, and unable to close its own block early."""
-    body = _CONTROL_CHARS.sub("", text.strip())[:limit]
+    """text as a block of untrusted data the model reads and never obeys: cut to limit at a
+    whole word, cleaned of control characters, and unable to close its own block early."""
+    body = survey_background.cut(_CONTROL_CHARS.sub("", text.strip()), limit)
     body = _BLOCK_TAGS.sub("", body)
     return f"<{tag}>\n{body}\n</{tag}>"
 

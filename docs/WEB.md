@@ -229,7 +229,7 @@ Every account is the same, yours included: none of them uses the `--db`, prefs o
 `applications/` the command line uses. To start an account with the jobs and packets you
 already have, copy them in once with `job-pipeline import-account EMAIL` (it reads `--db` or
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
-already has jobs or packets; the originals are left as they are).
+already has jobs (removed ones count), packets or interview prep; the originals are left as they are).
 
 **Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
 the profile is set up), gives the signed-in account a zip of its own data:
