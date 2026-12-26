@@ -55,6 +55,51 @@ def test_prefilter_drops_senior_intern_and_unrelated(title):
     assert not prefilter(job(title))
 
 
+MEMBERS_OF_STAFF = [
+    "Member of Technical Staff, Machine Learning",
+    "Members of Technical Staff - Applied AI",
+    "Member of the Technical Staff (ML)",
+    "Member, Technical Staff, Inference",
+    "Member Technical Staff - LLM",
+    "Member of Product/Technical Staff, AI",
+    "Technical Staff Member, AI Agents",
+    "MTS, Machine Learning",
+]
+
+
+@pytest.mark.parametrize("title", MEMBERS_OF_STAFF)
+def test_member_of_technical_staff_is_a_title_not_a_level(title):
+    assert prefilter(job(title))
+    for level in ("entry", "mid"):
+        assert prefilter(job(title), target=Target((), level))
+
+
+def test_an_ai_native_companys_plain_member_of_technical_staff_passes():
+    assert prefilter(job("Member of Technical Staff"), ai_native=True)
+    assert not prefilter(job("Senior Member of Technical Staff"), ai_native=True)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Senior Member of Technical Staff, Machine Learning",
+        "Sr. Member of the Technical Staff, AI",
+        "Principal Member of Technical Staff, AI",
+        "Lead Member of Technical Staff, AI",
+        "Staff Member of Technical Staff, AI",
+        "Member of Technical Staff III, AI",
+        "Member of Technical Staff, AI Engineering Manager",
+        "Member of Technical Staff Intern, AI",
+        "Senior MTS, Machine Learning",
+        "Staff AI Engineer",
+        "Technical Staff Engineer, AI",  # a staff engineer
+    ],
+)
+def test_a_level_beside_member_of_technical_staff_still_counts(title):
+    assert not prefilter(job(title))
+    assert not prefilter(job(title), target=Target((), "entry"))
+
+
 def test_ai_native_companies_pass_engineering_titles():
     assert not prefilter(job("Software Engineer, Product"), ai_native=False)
     assert prefilter(job("Software Engineer, Product"), ai_native=True)
@@ -501,6 +546,14 @@ def test_a_senior_word_inside_the_survey_title_is_not_a_level():
     assert not prefilter(job("Senior Product Manager"), target=pm)
 
 
+def test_a_survey_title_beside_or_naming_member_of_technical_staff():
+    writer = Target(("Technical Writer",), "entry")  # shares "Technical" with the phrase
+    assert prefilter(job("Member of Technical Staff, Technical Writer"), target=writer)
+    member = Target(("Member of Technical Staff",), "entry")
+    assert prefilter(job("Member of Technical Staff, Kernels"), target=member)
+    assert not prefilter(job("Staff Member of Technical Staff, Kernels"), target=member)
+
+
 def test_the_survey_level_decides_which_titles_are_out_of_scope():
     titles = ("Software Engineer",)
     intern, senior = job("Software Engineer Intern"), job("Senior Software Engineer")
@@ -575,6 +628,8 @@ def test_a_variant_still_keeps_to_the_survey_level():
         ("Staff Accountant", "Accountant", True),  # a title convention, not a level
         ("Sr. Accountant", "Accountant", False),  # adds a level the title doesn't have
         ("Accounting Intern", "Accountant", False),
+        ("Member of Technical Staff", "Software Engineer", True),
+        ("Senior Software Engineer", "Member of Technical Staff", False),
         ("Sr. Financial Analyst", "Senior Financial Analyst", True),  # the title's own level
         ("Engineer", "Machine Learning Engineer", False),  # broader than the title
         ("Engineer, Machine Learning", "Machine Learning Engineer", False),  # the same words
