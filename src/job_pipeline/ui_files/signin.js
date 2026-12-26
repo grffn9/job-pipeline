@@ -145,14 +145,15 @@ function wire() {
       show(link.dataset.go);
     });
   }
+  // A link pasted into a tab already on this page changes only the address's fragment, so the
+  // browser loads nothing. (The page's own links replace the address without this event.)
+  window.addEventListener("hashchange", openAddress);
   $("#script-note").hidden = true; // the forms work from here on
 }
 
-async function start() {
-  if (location.hash.startsWith("#verify=")) verifyLink = location.hash;
-  // Before anything is waited for: the form is on screen already, and until it is wired its
-  // button does nothing.
-  wire();
+// Open the form the address names, its code filled in; what is typed in the others stays.
+async function openAddress() {
+  verifyLink = location.hash.startsWith("#verify=") ? location.hash : "";
   const { mode, code } = fromAddress();
   const box = $(`#form-${mode} input[name=code]`); // only sign-up and reset take a code
   if (code && box) box.value = code;
@@ -162,12 +163,20 @@ async function start() {
     try {
       if ((await fetch("/api/auth/me")).ok) {
         location.replace(appAddress());
-        return;
+        return true;
       }
     } catch {
       // signed out, or the server is unreachable: the form signs in first
     }
   }
+  return false;
+}
+
+async function start() {
+  // Before anything is waited for: the form is on screen already, and until it is wired its
+  // button does nothing.
+  wire();
+  if (await openAddress()) return; // signed in already: on its way to the app
   try {
     sendsMail = (await (await fetch("/api/auth/options")).json()).mail === true;
   } catch {
