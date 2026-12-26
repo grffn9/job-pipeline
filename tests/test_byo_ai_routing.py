@@ -8,20 +8,26 @@ user A connected an Anthropic key of their own; user B connected nothing.
 """
 
 import json
+import os
+import shutil
+import subprocess
 import threading
 from types import SimpleNamespace
 
 import pytest
+from test_accounts import SignedIn
 from test_ui import FakeAccess, FakeServer, call, insert, set_up_profile
 
 from job_pipeline import (
     accounts,
+    agent,
     ai_adapters,
     cli,
     discovery,
     interview_api,
     interview_prep,
     llm,
+    model_backends,
     packet_api,
     router,
     ui,
@@ -395,3 +401,122 @@ def test_the_cli_router_still_runs_on_the_hosts_keys(host_ai_env, monkeypatch):
     anthropic = [b for b in cli_router.backends if b.adapter == "anthropic"]
     assert anthropic and all(not b.missing() for b in anthropic)  # ANTHROPIC_API_KEY here
     assert cli_router.user is None  # bound to no account: the CLI's own ledger and budgets
+
+
+# --- a Claude plan and an OpenRouter key, switched to OpenRouter: a run's environment holds the
+# OpenRouter sign-in its packet agent uses, and its claude calls are still the plan's (#340)
+
+REAL_WHICH = shutil.which  # before a test fakes it
+KEY_OPENROUTER = "sk-or-v1-" + "a" * 64  # the account's own OpenRouter key
+OPENROUTER_AGENT = {
+    "ANTHROPIC_BASE_URL": llm.OPENROUTER_ANTHROPIC_URL,
+    "ANTHROPIC_AUTH_TOKEN": KEY_OPENROUTER,
+}
+# What the server's own environment may point its Claude Code elsewhere with.
+SERVER_CLAUDE = {
+    "ANTHROPIC_CUSTOM_HEADERS": "x-gateway: the server's",
+    "ANTHROPIC_MODEL": "the-servers-model",
+    "CLAUDE_CODE_USE_BEDROCK": "1",
+}
+
+
+@pytest.fixture
+def switched(tmp_path, monkeypatch):
+    """This process as a scan of an account that switched from its Claude plan to OpenRouter:
+    the environment the ui starts it with, over the server's. Gives the plan's folder."""
+    # conftest fakes the adapters; the CLI one starts only what the test fakes in turn
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "cli", ai_adapters.run_cli)
+    claude = SignedIn(tmp_path)
+    cred = accounts.Credential(tmp_path / "acct", SECRET, claude=claude)
+    cred.save(KEY_OPENROUTER, "openrouter")
+    cred.set_preferred("openrouter")
+    for name, value in (SERVER_CLAUDE | cred.environ()).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(llm.shutil, "which", lambda name: f"/bin/{name}")
+    return str(claude.folder)
+
+
+def over_openrouters_cap(tmp_path) -> router.Router:
+    """The scan's router with OpenRouter at its cap, so its calls fall back to the plan."""
+    r = router.Router.load(ledger=tmp_path / "ai-usage.jsonl")
+    assert r.ranked("classify")[0].account == "openrouter"
+    r.ledger.spend("openrouter", "earlier", 1000)
+    assert [b.id for b in r.ranked("classify")] == ["claude-cli"]
+    return r
+
+
+def assert_only_the_plan(env, folder) -> None:
+    claudes = {k: v for k, v in env.items() if k.upper().startswith(("ANTHROPIC_", "CLAUDE_"))}
+    assert claudes == {"CLAUDE_CONFIG_DIR": folder}
+    assert KEY_OPENROUTER not in env.values()
+
+
+@pytest.mark.parametrize("web", [False, True])
+def test_a_claude_call_after_a_switch_to_openrouter_gets_only_the_plan(
+    switched, tmp_path, monkeypatch, web
+):
+    seen = []
+
+    def run(command, **kw):
+        seen.append(kw["env"])
+        return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
+
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    r = over_openrouters_cap(tmp_path)
+    r.run("p", web=web, task="scan_site" if web else "classify")
+    assert len(seen) == 1
+    assert_only_the_plan(seen[0], switched)
+
+
+def test_a_claude_call_through_model_backends_after_the_switch_gets_only_the_plan(
+    switched, tmp_path, monkeypatch, fake_bridge
+):
+    # The bridge's claude inherits the bridge's environment, except in a web task (cliEnv).
+    seen = []
+
+    def run(backends, accounts_, prompt, *, user=None, env=None, **kw):
+        seen.append((user, env))
+        return {"text": '{"ok": true}'}
+
+    monkeypatch.setattr(model_backends, "run", run)
+    fake_bridge.handlers["cli_exec"] = lambda cliEnv, **kw: (
+        seen.append((None, cliEnv)) or {"code": 0, "stdout": '{"ok": true}'}
+    )
+    r = over_openrouters_cap(tmp_path)
+    r.run("p", task="classify")
+    r.run("p", web=True, task="scan_site")
+    assert len(seen) == 2
+    assert seen[0][0]["claudeConfigDir"] == switched
+    for _, env in seen:
+        assert env is not None  # None is this process's own
+        assert_only_the_plan(env, switched)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake claude is a shell script")
+def test_the_real_bridge_starts_claude_after_the_switch_on_the_plan_alone(
+    model_backends_on, switched, tmp_path, monkeypatch
+):
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    fake, said = bin_ / "claude", tmp_path / "claude-env.txt"
+    fake.write_text(f"#!/bin/sh\nenv > '{said}'\nexit 1\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(llm.shutil, "which", REAL_WHICH)  # model_backends has to find Node
+    with pytest.raises(llm.LLMError):  # it only wrote down its environment
+        over_openrouters_cap(tmp_path).run("p", task="classify")
+    env = dict(line.split("=", 1) for line in said.read_text("utf-8").splitlines() if "=" in line)
+    assert env["CLAUDE_CONFIG_DIR"] == switched
+    assert KEY_OPENROUTER not in env.values()
+    for name in (*OPENROUTER_AGENT, *SERVER_CLAUDE, "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        assert not env.get(name), name
+
+
+def test_the_packet_agent_still_signs_in_through_openrouter_after_the_switch(switched):
+    assert os.environ[llm.OWN_AGENT_VAR] == "openrouter"
+    agent.check_own_key(agent.parse("claude"))
+    env = agent.child_env()
+    assert agent.on_openrouter()
+    assert env.items() >= OPENROUTER_AGENT.items()
+    assert env["ANTHROPIC_API_KEY"] == ""  # blank: Claude Code then uses the token
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"].startswith("anthropic/")

@@ -1541,3 +1541,20 @@ def test_a_cli_on_an_accounts_own_login_gets_it_and_none_of_the_servers(monkeypa
     llm.Backend("claude", env=login).run("p")
     assert seen["env"]["CLAUDE_CONFIG_DIR"] == "/profiles/pat/claude-login"
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen["env"]  # "" removes it
+
+
+def test_a_claude_plans_environment_has_none_of_claudes_other_settings():
+    environ = {
+        "PATH": "/bin",
+        "claude_config_dir": "/owner/.claude",  # Windows compares names in any case
+        "ANTHROPIC_API_KEY": "a",
+        "ANTHROPIC_AUTH_TOKEN": "t",
+        "Anthropic_Base_Url": "https://elsewhere.example",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "anthropic/claude-opus",
+        "CLAUDE_CODE_OAUTH_TOKEN": "o",
+        "CLAUDE_CODE_USE_VERTEX": "1",
+        "OPENROUTER_API_KEY": "r",
+    }
+    login = {"CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+    assert llm.claude_plan_env(login, environ) == {"PATH": "/bin"} | login
+    assert llm.claude_plan_env({}, environ) is None  # the server's own claude
