@@ -279,7 +279,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
 
 def test_the_scores_that_need_it_explain_themselves():
     helps = {c["key"]: c.get("help", "") for c in ui.COLUMNS}
-    assert {k for k, v in helps.items() if v} == {"culture", "growth", "balance"}
+    assert {k for k, v in helps.items() if v} == {"culture", "growth", "fit", "balance"}
     assert "mentorship" in helps["growth"] and "on-call" in helps["balance"]
 
 
@@ -9581,6 +9581,7 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
             "culture",
             "title",
             "size",
+            "fit",
             "fde",
         ),  # fmt: skip
         "Climate and clean energy",

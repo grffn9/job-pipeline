@@ -12,7 +12,7 @@ const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttri
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "fit", "balance"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 // A column the person edits in place has an edit spec from the server ({kind: text | date |
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
@@ -416,6 +416,7 @@ function display(job, key, full = false) {
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
     case "mission": // fit with the person's causes, 1-5; blank when there is no signal
+    case "fit": // chance of an interview, 1-5; blank when not rated
       return v ? String(v) : "";
     case "balance": // signals for minus against work-life balance; blank when there are none
       return v > 0 ? `+${v}` : v ? String(v) : "";
@@ -428,7 +429,7 @@ function display(job, key, full = false) {
 function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
-  if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
+  if (["benefits", "growth", "mission", "fit"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
   if (key === "title_fit") return job.title_fit_sort ?? null; // your title order, not A to Z

@@ -17,7 +17,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from . import balance, benefits, culture, growth, stability
+from . import balance, benefits, culture, fit, growth, stability
 from .addresses import is_public_url
 from .comp import parse_pay
 from .companies import is_job_board, job_board_refusal
@@ -62,6 +62,7 @@ FIELDS: dict[str, Field] = {
     "culture": Field("choice", (("", 0), *((v, k) for k, v in culture.LABELS.items()))),
     "growth": Field("int", high=growth.MAX_SCORE),
     "mission": Field("int", high=MISSION_TOP),
+    "fit": Field("int", high=fit.TOP),
     "balance": Field("int", low=balance.MIN_SCORE, high=balance.MAX_SCORE),
     "stability": Field(
         "choice",

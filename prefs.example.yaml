@@ -75,6 +75,8 @@ filters:
 #             of unknown kind ranks in the middle, a kind left out last
 #   growth    postings listing more of mentorship, a learning budget, an early-career program
 #             and a career ladder first (a posting that lists none ranks in the middle)
+#   fit       jobs your experience is likeliest to get you an interview for first, as an AI rates
+#             them 1-5 while scanning with a setup survey (unrated jobs rank as a 3, not last)
 #   mission   jobs whose company and work best fit the causes in `mission` below first, as an
 #             AI rates them 1-5 while scanning (unrated jobs rank as neutral, not last)
 #   balance   postings leaning toward work-life balance first (flexible hours, no on-call, a
