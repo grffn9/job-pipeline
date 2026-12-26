@@ -289,7 +289,10 @@ class Previews:
         """The PDF of docx as it is now, rendered the first time this version is asked for.
         pages.Unavailable when no exporter is installed, pages.ExportError when every one
         fails; neither leaves anything cached."""
-        data = Path(docx).read_bytes()
+        return self.pdf_of(Path(docx).read_bytes())
+
+    def pdf_of(self, data: bytes) -> Path:
+        """As pdf, for a .docx's bytes already read, whatever its file holds since."""
         cached = self.folder / f"{hashlib.sha256(data).hexdigest()}.pdf"
         if self._fresh(cached):
             return cached
@@ -434,14 +437,10 @@ class Previews:
 
     mark_revised = clear_approval
 
-    def build_archive(
-        self,
-        packet: Path | str,
-        out: Path | None = None,
-        *,
-        include_pdfs: bool | None = None,
-    ) -> Path:
-        """Build a zip archive of packet's DOCX files, answers, and PDFs; blocked until approved."""
+    def approved_files(self, packet: Path | str) -> dict[str, bytes]:
+        """The .docx files and answers.md of packet by name, exactly the bytes its approval
+        covers, so an archive of them holds nothing changed since. ApprovalRequired when it
+        isn't approved as it is now."""
         packet_path = Path(packet)
         approved = self.approval(packet_path)
         if not approved["approved"]:
@@ -452,6 +451,18 @@ class Previews:
         if not snapshot or _content_digest(snapshot) != approved["digest"]:
             self.clear_approval(packet_path, reason="revised")
             raise ApprovalRequired(f"Packet {_packet_name(packet_path)} changed since approval")
+        return snapshot
+
+    def build_archive(
+        self,
+        packet: Path | str,
+        out: Path | None = None,
+        *,
+        include_pdfs: bool | None = None,
+    ) -> Path:
+        """Build a zip archive of packet's DOCX files, answers, and PDFs; blocked until approved."""
+        packet_path = Path(packet)
+        snapshot = self.approved_files(packet_path)
         want_pdfs = self.available() if include_pdfs is None else bool(include_pdfs)
         if want_pdfs and not self.available():
             raise pages.Unavailable("No PDF exporter is available")
@@ -478,7 +489,7 @@ class Previews:
                         zf.writestr(name, data)
                     for pdf_name, pdf_path in rendered_pdfs:
                         zf.write(pdf_path, pdf_name)
-            if _packet_digest(packet_path) != approved["digest"] or not self.is_approved(
+            if _packet_digest(packet_path) != _content_digest(snapshot) or not self.is_approved(
                 packet_path
             ):
                 self.clear_approval(packet_path, reason="revised")
