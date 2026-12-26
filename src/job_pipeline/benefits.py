@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from . import negation
+
 _HEALTH_WORD = r"(?:health\s?care|health|medical|dental|vision)"
 _LIST_SEP = r"\s*(?:,|/|&|\band\b)\s*"
 # Each kind of benefit, in score order, and the phrases that list it. Plain mentions of the words
@@ -20,7 +22,7 @@ _KINDS = {
         re.IGNORECASE,
     ),
     "health": re.compile(
-        rf"\b{_HEALTH_WORD}(?:{_LIST_SEP}{_HEALTH_WORD})*\s+(?:insurance|coverage|benefits?|plans?)\b"
+        rf"\b{_HEALTH_WORD}(?:{_LIST_SEP}{_HEALTH_WORD}){{0,9}}\s+(?:insurance|coverage|benefits?|plans?)\b"
         rf"|\b(?:medical|dental|vision){_LIST_SEP}(?:dental|vision|medical)\b",
         re.IGNORECASE,
     ),
@@ -32,12 +34,14 @@ _KINDS = {
     ),
 }
 KINDS = tuple(_KINDS)
+_ABSENT = negation.pattern(*_KINDS.values())
 MAX_SCORE = len(KINDS)
 
 
 def found(text: str | None) -> list[str]:
-    """The kinds of benefit (KINDS, in order) the text lists."""
-    return [kind for kind, pattern in _KINDS.items() if pattern.search(text or "")]
+    """The kinds of benefit (KINDS, in order) the text lists, less those it says it lacks."""
+    offered = negation.without(_ABSENT, text)
+    return [kind for kind, pattern in _KINDS.items() if pattern.search(offered)]
 
 
 def score(text: str | None) -> int:
