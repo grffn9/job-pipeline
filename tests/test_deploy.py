@@ -170,6 +170,19 @@ def test_deploy_doc_describes_the_build():
         assert needed in doc
 
 
+def test_scanning_doc_matches_the_bundled_openrouter_budget():
+    settings = yaml.safe_load((REPO / "src" / "job_pipeline" / "ai_models.yaml").read_text(encoding="utf-8"))
+    monthly = next(limit["usd"] for limit in settings["accounts"]["openrouter"]["limits"] if limit["window"] == "month")
+    doc = (REPO / "docs" / "SCANNING.md").read_text(encoding="utf-8")
+    assert f"OpenRouter at ${monthly} per rolling 30 days" in doc
+
+
+def test_deploy_doc_explains_the_anthropic_gateway_boundary():
+    doc = " ".join((REPO / "docs" / "DEPLOY.md").read_text(encoding="utf-8").split())
+    assert "server's `ANTHROPIC_BASE_URL` applies only to server-owned credentials" in doc
+    assert "neither the account's key nor its AI requests are sent to the server's gateway" in doc
+
+
 # ---------------------------------------------------------------- the review's browser reads
 
 
