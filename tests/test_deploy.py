@@ -171,8 +171,10 @@ def test_deploy_doc_describes_the_build():
 
 
 def test_scanning_doc_matches_the_bundled_openrouter_budget():
-    settings = yaml.safe_load((REPO / "src" / "job_pipeline" / "ai_models.yaml").read_text(encoding="utf-8"))
-    monthly = next(limit["usd"] for limit in settings["accounts"]["openrouter"]["limits"] if limit["window"] == "month")
+    models_file = REPO / "src" / "job_pipeline" / "ai_models.yaml"
+    settings = yaml.safe_load(models_file.read_text(encoding="utf-8"))
+    limits = settings["accounts"]["openrouter"]["limits"]
+    monthly = next(limit["usd"] for limit in limits if limit["window"] == "month")
     doc = (REPO / "docs" / "SCANNING.md").read_text(encoding="utf-8")
     assert f"OpenRouter at ${monthly} per rolling 30 days" in doc
 
