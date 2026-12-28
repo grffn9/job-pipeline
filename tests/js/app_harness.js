@@ -35,6 +35,7 @@
 // ticks it there (for {press: "restore-selected"}), {removeLink: id}
 // presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
 // on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
+// {boardLink: url} submits the Job board link dialog (opened with {company, do: "board-link"}).
 // `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
@@ -856,6 +857,9 @@ async function main() {
       button.fire("click");
     } else if (action.addLeftOut !== undefined) {
       node("left-out-groups").querySelector(`button[aria-label="Add ${action.addLeftOut} anyway"]`).fire("click");
+    } else if (action.boardLink !== undefined) {
+      node("board-url").value = action.boardLink;
+      node("board-form").fire("submit");
     } else if (action.openTab) {
       tabs.find((b) => b.dataset.tab === action.openTab).fire("click");
       for (let i = 0; i < 10; i++) await tick();

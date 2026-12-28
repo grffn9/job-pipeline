@@ -1882,6 +1882,7 @@ COMPANY_POSTS = frozenset(
         "/api/companies/remove",
         "/api/companies/rescan",
         "/api/companies/refresh",
+        "/api/companies/board",
     }
 )
 # a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
@@ -2989,6 +2990,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._rescan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/companies/refresh":
             self._json(self._refresh_companies(body), HTTPStatus.ACCEPTED)
+        elif path == "/api/companies/board":
+            self._json(self._set_board(body))
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/validate":
@@ -4063,6 +4066,25 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.CONFLICT, f"Check {c['name']} first to scan it")
         queued = scans.submit(list(dict.fromkeys(str(c["name"]) for c in listed)))
         return self._companies() | {"queued": queued}
+
+    def _set_board(self, body) -> dict:
+        """Give a listed company its job board or careers site link ({"name", "url"}), in place
+        of any it had, and queue a scan of it when the company is ticked. Refused while it is
+        being scanned: that scan reads the board it started with."""
+        what = 'send {"name": the company\'s name, "url": its job board link}'
+        name = str(self._listed(self._name(body, what))["name"])
+        url = body.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise _Refused(HTTPStatus.BAD_REQUEST, what)
+        ws = self._ws()
+        scans = ws.company_scans
+        if scans is not None and scans.states().get(norm(name)) == "running":
+            raise _Refused(
+                HTTPStatus.CONFLICT, f"{name} is being scanned: add the link once that ends"
+            )
+        view = ws.book.map_source(name, url=url)
+        queued = scans.submit([view["name"]]) if scans is not None and view["selected"] else []
+        return self._companies() | {"queued": queued, "company": view}
 
     def _refresh_companies(self, body) -> dict:
         """Queue a refresh scan of one checked company ({"name"}) or all checked companies
