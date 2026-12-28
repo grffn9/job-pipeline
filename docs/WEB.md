@@ -25,7 +25,8 @@ The page has three tabs:
   stored property as a column (status, category, where, pay, effort, benefits,
   culture, growth, mission, fit, balance, job security, materials, essays, locations, variants, notes,
   …). Click a header to sort (Where sorts by how well the
-  place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
+  place suits you, Pay by its annual USD minimum, Culture by its score; the sort is kept with your account, so a refresh or
+  another computer shows the same one), filter by any text or by
   status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
   left or right, show a hidden column again or reset the columns; or drag a header onto another to
   swap the two. The columns you hide and their order are kept with your account (so on any

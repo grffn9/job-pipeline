@@ -2903,6 +2903,15 @@ def test_saving_a_column_layout_is_returned_by_jobs(site):
     assert jobs_layout(site) == body
 
 
+def test_the_jobs_sort_is_saved_with_the_layout_until_it_is_cleared(site):
+    body = {"order": [], "hidden": [], "sort": {"key": "company", "dir": -1}}
+    status, _, data = post(site, "/api/columns", body)
+    assert status == 200 and data == {"layout": body}
+    assert jobs_layout(site) == body
+    post(site, "/api/columns", {"order": [], "hidden": []})
+    assert jobs_layout(site) == {"order": [], "hidden": []}
+
+
 def test_an_empty_column_layout_resets_it(site):
     post(site, "/api/columns", {"order": ["company"], "hidden": ["url"]})
     assert post(site, "/api/columns", {"order": [], "hidden": []})[0] == 200
@@ -2924,6 +2933,10 @@ def test_an_unreadable_saved_layout_still_shows_the_jobs(site, text):
         {"order": [], "hidden": "url"},
         {"order": [1], "hidden": []},
         {"order": [], "hidden": [None]},
+        {"order": [], "hidden": [], "sort": "company"},
+        {"order": [], "hidden": [], "sort": {"key": 1, "dir": 1}},
+        {"order": [], "hidden": [], "sort": {"key": "company", "dir": 2}},
+        {"order": [], "hidden": [], "sort": {"key": "company", "dir": True}},
     ],
 )
 def test_a_column_layout_must_be_lists_of_column_keys(site, body):
@@ -8648,6 +8661,20 @@ def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     page.click(f"#grid th[data-key='{a}'] button.sort")
     assert page.get_attribute(f"#grid th[data-key='{a}']", "aria-sort") == "ascending"
     assert row_ids(page) == sorted(ranked_ids(site))
+
+
+def test_the_sort_is_still_there_after_a_refresh(site, browser):
+    page = jobs_page(site, browser)
+    header = "#grid th[data-key='id']"
+    page.click(f"{header} button.sort")
+    page.click(f"{header} button.sort")
+    by_id = sorted(ranked_ids(site), reverse=True)
+    assert row_ids(page) == by_id
+    wait_for(lambda: saved_layout(site).get("sort") == {"key": "id", "dir": -1})
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert page.get_attribute(header, "aria-sort") == "descending"
+    assert row_ids(page) == by_id
 
 
 def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
