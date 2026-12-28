@@ -1545,6 +1545,7 @@ BOARD_HINTS = {
     "ibm": "no settings (IBM's own careers site)",
     "phenom": "host, path: from https://<host>/<path>/search-results on the company's own site, "
     "path being its country and language (us/en, global/en)",
+    "google": "no settings (Google's own careers site)",
 }
 
 
