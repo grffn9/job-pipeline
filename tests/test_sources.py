@@ -226,7 +226,7 @@ def test_greenhouse_details_reads_form_and_pay_in_one_request(monkeypatch):
     assert params == {"questions": "true", "pay_transparency": "true"}
     assert job.materials == ["Resume", "Cover Letter (optional)"]
     assert (job.form_read, job.essays) == (True, 0)
-    assert job.pays == [Pay(190000, 230000, basis="structured", location="Annual Salary:")]
+    assert job.pays == [Pay(190000, 230000, basis="structured")]
 
 
 def gh_question(label, required, *fields):

@@ -11673,3 +11673,10 @@ def test_tailoring_and_custom_questions_without_the_accounts_own_ai_ask_to_conne
     ):
         status, _, data = post(site, path, body)
         assert status == 409 and data["code"] == "ai_setup_required"
+
+
+def test_saved_pay_shows_without_its_boards_wording():
+    saved = {"min": 500_000, "max": 850_000, "location": "Annual Salary:"}
+    assert ui.pay_text(ui._pay(saved)) == "$500,000–$850,000 USD/year"
+    weekly = {"min": 3850, "max": 3850, "interval": "week"}
+    assert ui.pay_text(ui._pay(weekly)) == "$3,850 USD/week"

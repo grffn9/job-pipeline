@@ -86,7 +86,7 @@ it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date
 read is refused with nothing saved.
 
 When a scan got a job wrong or didn't pull something, correct it the same way: the position,
-company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year`), category, level,
+company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year` or `$2,000/week`), category, level,
 workplace, clearance, deadline, locations, countries, essays and the benefits, culture, growth,
 mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
 opens a checklist of documents, each with an "optional" tick. What the table works out from them
