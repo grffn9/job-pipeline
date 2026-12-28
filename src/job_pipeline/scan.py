@@ -60,6 +60,9 @@ class Result:
     matches: list[Job] = field(default_factory=list)
     error: str = ""
     notes: list[str] = field(default_factory=list)
+    # What the board listed but fetch() couldn't read (sources.Listing), "" when nothing. Such a
+    # scan isn't ticked as done.
+    partial: str = ""
     # Postings left out, with the reason: the prefs filters (location or active
     # clearance), minimums the person doesn't meet (qualify) or a link that doesn't open the
     # posting (link_check).
@@ -571,6 +574,9 @@ def scan_company(
             queries = SEARCH_QUERIES if target is None else target.queries(SEARCH_QUERIES)
             queries = queries if src.searchable else []
             jobs = src.fetch(company.params, queries)
+            res.partial = getattr(jobs, "partial", "")
+            if res.partial:
+                res.notes.append(res.partial)
             for j in jobs:
                 j.company = company.name
             res.fetched = len(jobs)

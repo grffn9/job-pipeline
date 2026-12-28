@@ -64,6 +64,7 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_BROWSER_SANDBOX",
         "JOB_PIPELINE_PROFILES",
         "JOB_PIPELINE_RUNS",
+        "JOB_PIPELINE_POSTINGS",
         "JOB_PIPELINE_ONBOARDING",
         "JOB_PIPELINE_PRIVATE",
         "AI_ALLOWED_EMAILS",

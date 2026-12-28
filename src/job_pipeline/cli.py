@@ -303,7 +303,7 @@ def cmd_scan(args) -> int:
                 outcomes.done(
                     c, len(res.matches), res.link_left_out(), added.was_removed, res.notes
                 )
-                if not args.no_tick:
+                if not args.no_tick and not res.partial:  # the next run reads the rest
                     try:
                         tick(Path(args.companies), c.name)
                     except OSError as e:  # e.g. locked: its jobs are saved, so keep scanning
@@ -656,6 +656,20 @@ def _ai_ledger() -> Path:
     return ROOT / Path(value).expanduser() if value else _runs_root() / _LEDGER_FILE
 
 
+def postings_folder() -> Path:
+    """Where postings read a page at a time are kept between scans (posting_cache), for every
+    account: JOB_PIPELINE_POSTINGS (relative to the project unless absolute), else postings/ in
+    the runs folder. Runs for an account are passed it, as theirs is the account's own."""
+    value = (os.environ.get(POSTINGS_VAR) or "").strip()
+    return ROOT / Path(value).expanduser() if value else _runs_root() / "postings"
+
+
+def _server_shared() -> dict[str, str]:
+    """For a run pointed at one account's files: the files of the server's every run shares."""
+    return {AI_LEDGER_VAR: str(_ai_ledger()), POSTINGS_VAR: str(postings_folder())}
+
+
+POSTINGS_VAR = "JOB_PIPELINE_POSTINGS"
 AI_LEDGER_VAR = "JOB_PIPELINE_AI_LEDGER"
 _LEDGER_FILE = "ai-usage.jsonl"  # in a runs folder, the server's or an account's own
 
@@ -2282,7 +2296,7 @@ def _ui_workspace(
         return ""
 
     # one ledger for the server, whose own files its runs' agents can't read
-    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
+    env = paths.environ() | _server_shared() | _server_private()
     env |= service_tokens.BLANK
     own_ledger = paths.runs / _LEDGER_FILE
 
@@ -3014,7 +3028,7 @@ def _account_environ(args) -> dict[str, str]:
         )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
     # before RUNS and the rest point elsewhere
-    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
+    env = paths.environ() | _server_shared() | _server_private()
     if args.cmd == "scan":  # as the ui scans for it
         args.no_tick = True  # companies.md is the server's, shared by every account
         args.survey = args.survey or str(paths.onboarding)  # its survey's job titles

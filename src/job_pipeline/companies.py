@@ -333,6 +333,8 @@ def company_name_from_url(url: str) -> str:
         return "Apple"
     if board is not None and board.source == "ibm":
         return "IBM"
+    if board is not None and board.source == "meta":
+        return "Meta"
     if board is not None and board.source == "google":
         return "Google"
     if board is not None and board.source == "microsoft":
