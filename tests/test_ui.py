@@ -9967,7 +9967,6 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
             "mission",
             "stability",
             "culture",
-            "title",
             "size",
             "fit",
             "fde",
