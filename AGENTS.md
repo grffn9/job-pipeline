@@ -63,7 +63,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `addresses.py` which links and IP addresses are public: `http.py` fetches only those (each
   redirect and what each name resolves to included; raw spaces and accents after the host are
   percent-encoded first, as a browser does; `http.SPACED_HOSTS` are asked at a set pace across
-  threads, a 429 is tried again after a pause that grows only while they come in a row,
+  threads, Workday's companies together per data center (`http._spaced`), since they share its limit, a 429 is tried again after a pause that grows only while they come in a row,
   `BLOCKED_PAUSES`, never working around a browser check, and `http.AT_ONCE` caps the requests a site has open), entered and edited links are refused by it,
   and a test with its own server on localhost takes the `localhost_is_public` fixture,
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
