@@ -139,6 +139,26 @@ def test_a_heading_with_markup_inside_is_read_whole(site):
     assert problem(ai_job(site)) == ""
 
 
+EXPIRED = (
+    '<div ph-page-state="expired" class="{}"><div><p>Sorry</p></div>'
+    "<p>This job is no longer available.</p></div><p>Apply now.</p>"
+)
+
+
+def test_a_closed_notice_the_page_keeps_hidden_doesnt_close_the_job(site):
+    """Phenom's careers sites (MITRE's) hold one in every open posting's page."""
+    site.pages["/jobs/1"] = (200, POSTING.format("ML Engineer") + EXPIRED.format("hide view"))
+    assert problem(ai_job(site)) == ""
+
+
+@pytest.mark.parametrize(
+    "after", [EXPIRED.format("view"), EXPIRED.format("hide") + "<p>This job has expired.</p>"]
+)
+def test_a_closed_notice_the_page_shows_still_closes_it(site, after):
+    site.pages["/jobs/1"] = (200, POSTING.format("ML Engineer") + "\n" + after)
+    assert problem(ai_job(site)) == CLOSED
+
+
 def test_a_closed_posting_fails(site):
     page = POSTING.format("ML Engineer") + "<p>This job is no longer accepting applications.</p>"
     site.pages["/jobs/1"] = (200, page)

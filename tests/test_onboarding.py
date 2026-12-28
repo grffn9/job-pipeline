@@ -1773,6 +1773,12 @@ def test_the_pull_says_which_jobs_the_scan_left_out_for_their_link():
     assert onboarding.outcome(result)["left_out"] == gone  # as a pull and a rescan report it
 
 
+def test_the_pull_says_how_far_a_scan_got():
+    result = SimpleNamespace(matches=[], error="", notes=["the AI found no postings"])
+    pull = onboarding.board_scanner(SOURCES, lambda company: result, list)
+    assert pull("Fidelity")["message"] == "0 jobs (the AI found no postings)"
+
+
 def test_the_pull_says_which_removed_jobs_it_skipped():
     scanned = FakeScan({"Fidelity": ([Job("Fidelity", "Financial Analyst", "u1")], "")})
     result = onboarding.board_scanner(SOURCES, scanned, lambda jobs: [5, 5, 2])("Fidelity")

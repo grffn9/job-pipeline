@@ -14,7 +14,7 @@ import sys
 import time
 import webbrowser
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
@@ -278,7 +278,7 @@ def cmd_scan(args) -> int:
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
-                    outcomes.done(c, len(res.matches), res.link_left_out())
+                    outcomes.done(c, len(res.matches), res.link_left_out(), notes=res.notes)
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
@@ -300,7 +300,9 @@ def cmd_scan(args) -> int:
                 totals["added"] += added.added
                 totals["removed"] += added.removed
                 updated.extend(added.updated)
-                outcomes.done(c, len(res.matches), res.link_left_out(), added.was_removed)
+                outcomes.done(
+                    c, len(res.matches), res.link_left_out(), added.was_removed, res.notes
+                )
                 if not args.no_tick:
                     try:
                         tick(Path(args.companies), c.name)
@@ -374,8 +376,9 @@ class ScanOutcomes:
         jobs: int,
         left_out: list[dict] | None = None,
         was_removed: list[int] | None = None,
+        notes: Iterable[str] = (),
     ) -> None:
-        message = f"{jobs} job" if jobs == 1 else f"{jobs} jobs"
+        message = onboarding.scan_message(jobs, notes)
         self._keep(company, "done", jobs, message, left_out, was_removed)
 
     def skipped(self, company: Company) -> None:

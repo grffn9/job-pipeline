@@ -46,6 +46,12 @@ _BACHELOR = (
     r"(?:\b(?i:bachelor|undergraduate\s+degree|college\s+degree|(?:four|4)[- ]year\s+degree)"
     r"|\b(?:BSc?|BA|BEng)\b)"
 )
+# A degree of no stated kind, with a higher one as the alternative ("a degree in STEM and 2 years
+# of experience, or an advanced degree"): the first is a bachelor's.
+_ANY_DEGREE_RE = re.compile(
+    r"\b(?i:an?|university|college|technical|relevant|related)\s+(?i:degree)\b"
+    rf"[^.;\n]{{0,200}}?\b(?i:or)\b[^.;\n]{{0,30}}?{_MASTER}"
+)
 _DOCTORATE_RE = re.compile(_DOCTORATE)
 _MASTER_RE = re.compile(_MASTER)
 _BACHELOR_RE = re.compile(_BACHELOR)
@@ -59,7 +65,8 @@ _SOFT_RE = re.compile(
 )
 # Headings, which open or close a list of preferred qualifications.
 _SOFT_HEADING_RE = re.compile(
-    r"\W*(?:(?:additional|other)\s+)?(?:preferred|nice[- ]to[- ]have|bonus|desired|desirable|ideal"
+    r"\W*(?:(?:additional|other)\s+(?:(?:or|and|/)\s+)?)?"
+    r"(?:preferred|nice[- ]to[- ]have|bonus|desired|desirable|ideal"
     r"|pluses|strong\s+candidates|even\s+better|extra\s+credit|what\s+(?:would|will|makes?)\b"
     r"|(?:you(?:['’]ll|\s+will|\s+may|\s+might)?\s+)?stand\s+out|it['’]s\s+a\s+plus)",
     re.I,
@@ -157,7 +164,7 @@ def min_degree(text: str) -> int:
     for unit in _required(text):
         if _FOOTER_RE.match(unit):
             continue
-        if _BACHELOR_RE.search(unit):
+        if _BACHELOR_RE.search(unit) or _ANY_DEGREE_RE.search(unit):
             return 0
         master = _MASTER_RE.search(unit)
         if not master and not _DOCTORATE_RE.search(unit):

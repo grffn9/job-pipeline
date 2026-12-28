@@ -39,6 +39,10 @@ def test_degree_level(text, level):
         ("Hold a Ph.D. or other degree in computer science", 0),
         ("Have a PhD or equivalent experience in research", 0),
         ("Master's or PhD in CS, or equivalent practical experience.", 0),
+        ("Typically requires a University Degree in STEM and minimum 2 years of experience, or an "
+         "Advanced Degree in a related field", 0),
+        ("Requires a degree in Science or Math and 2 years of experience or a Master's degree", 0),
+        ("Requires a master's degree or an advanced degree in a related field", 3),
         # only preferred
         ("PhD in machine learning preferred", 0),
         ("Minimum qualifications\nPython\nPreferred qualifications\nPhD in ML\nMS in CS", 0),
@@ -68,6 +72,8 @@ def test_min_degree(text, degree):
         ("Level 3 - Associate\n2+ years of experience\nLevel 4 - Staff\n4+ years of experience", 2),
         ("5+ years of experience preferred", 0),
         ("Preferred qualifications\n5+ years of experience", 0),
+        ("Additional or preferred qualifications\n6+ years of experience", 0),
+        ("Additional qualifications\n6+ years of experience", 6),
         ("With over 35 years of experience, we lead payments", 0),
         ("We have 10 years of experience serving hospitals", 0),
         ("Up to 5 years of experience", 0),
