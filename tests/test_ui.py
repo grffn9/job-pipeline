@@ -8617,10 +8617,15 @@ def test_dragging_a_columns_edge_resizes_it_and_is_remembered(site, browser):
 
 def test_double_clicking_a_columns_edge_fits_it_to_its_contents(site, browser):
     page = jobs_page(site, browser)
-    before = size_of(page, APPLY_HEAD)["width"]
-    drag_edge(page, f"{APPLY_HEAD} .col-resize", dx=-290)
+    drag_edge(page, f"{APPLY_HEAD} .col-resize", dx=200)
+    wide = size_of(page, APPLY_HEAD)["width"]
     page.dblclick(f"{APPLY_HEAD} .col-resize")
-    assert 62 < size_of(page, APPLY_HEAD)["width"] < before
+    fitted = size_of(page, APPLY_HEAD)["width"]
+    assert fitted < wide
+    drag_edge(page, f"{APPLY_HEAD} .col-resize", dx=-200)
+    assert size_of(page, APPLY_HEAD)["width"] < fitted
+    page.dblclick(f"{APPLY_HEAD} .col-resize")
+    assert size_of(page, APPLY_HEAD)["width"] == pytest.approx(fitted, abs=2)
     cut = page.eval_on_selector_all(
         "#grid td.actions", "tds => tds.filter(t => t.scrollWidth > t.clientWidth).length"
     )
