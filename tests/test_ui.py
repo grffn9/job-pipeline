@@ -2246,13 +2246,13 @@ def test_a_job_route_refused_during_setup_changes_nothing(unfinished):
 def answer_minimal_survey(site, *, leave_out: str = "") -> None:
     """Walk the survey through the server as an API client would: every step answered with the
     least it takes, uploads skipped, and the all-optional fields steps (Links, Relocation, Work
-    authorization) sent with nothing the step knows, so they stay unanswered. leave_out: a step
-    not sent at all."""
+    authorization) sent with nothing the step knows, so they stay unanswered. The optional
+    references aren't sent, nor is leave_out."""
     status, _, view = call(site, "GET", "/api/onboarding")
     assert status == 200
     for spec in view["steps"]:
         sid, kind = spec["id"], spec["kind"]
-        if sid == leave_out:
+        if sid == leave_out or kind == "references":
             continue
         options = [o["value"] if isinstance(o, dict) else o for o in spec.get("options") or []]
         if kind == "file":
