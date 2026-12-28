@@ -2749,6 +2749,9 @@ async function loadPacket(id) {
 function packetText(packet) {
   const parts = (packet.documents || []).map((d) => `${d.name}\n${d.text || ""}`);
   if (packet.answers && packet.answers.present) parts.push(`${packet.answers.file}\n${packet.answers.text || ""}`);
+  if (packet.references && packet.references.present) {
+    parts.push(`${packet.references.file}\n${packet.references.text || ""}`);
+  }
   return parts.join("\n\n");
 }
 
@@ -2845,6 +2848,10 @@ const ADD_DETAILS = {
     label: "Paste the form's essay questions",
     placeholder:
       'One question per line. Put help text, such as what to cover, on the line under its question, starting "Help text:".',
+  },
+  references: {
+    label: "What the form says about references (optional)",
+    placeholder: "e.g. Three professional references, one of them a former manager",
   },
 };
 
@@ -3015,7 +3022,9 @@ async function addPiece(event) {
     if (state.review === r) $("#review-add-details").value = ""; // else it is another job's
     r.filled = "";
     toast(
-      piece.more
+      piece.piece === "references"
+        ? "The AI is picking your references: the review shows them once it's done"
+        : piece.more
         ? "The AI is drafting your new essay questions: the review shows them once it's done"
         : `The AI is writing your ${addedWhat(piece)}: the review shows it once it's done`,
     );
@@ -4596,7 +4605,7 @@ async function tellEnded(id, runId) {
       const added = r.adding;
       const what = addedWhat(added);
       r.adding = null;
-      r.done = made ? `Added your ${what}: the preview shows ${added.more ? "them" : "it"}` : null;
+      r.done = made ? `Added your ${what}: the preview shows ${added.more || added.piece === "references" ? "them" : "it"}` : null;
       if (made) r.piece = added.piece;
       const error = $("#review-add-error");
       error.textContent = made ? "" : `Couldn't add your ${what}: ${why}`;

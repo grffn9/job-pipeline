@@ -2246,13 +2246,13 @@ def test_a_job_route_refused_during_setup_changes_nothing(unfinished):
 def answer_minimal_survey(site, *, leave_out: str = "") -> None:
     """Walk the survey through the server as an API client would: every step answered with the
     least it takes, uploads skipped, and the all-optional fields steps (Links, Relocation, Work
-    authorization) sent with nothing the step knows, so they stay unanswered. leave_out: a step
-    not sent at all."""
+    authorization) sent with nothing the step knows, so they stay unanswered. The optional
+    references aren't sent, nor is leave_out."""
     status, _, view = call(site, "GET", "/api/onboarding")
     assert status == 200
     for spec in view["steps"]:
         sid, kind = spec["id"], spec["kind"]
-        if sid == leave_out:
+        if sid == leave_out or kind == "references":
             continue
         options = [o["value"] if isinstance(o, dict) else o for o in spec.get("options") or []]
         if kind == "file":
@@ -4293,10 +4293,12 @@ def test_the_review_offers_to_add_what_the_packet_lacks(site):
     assert data["addable"] == [
         {"piece": "letter", "label": "Cover letter"},
         {"piece": "answers", "label": "Essay answers"},
+        {"piece": "references", "label": "References"},
     ]
     packet(site)
     assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == [
         {"piece": "answers", "label": "More essay questions", "more": True},
+        {"piece": "references", "label": "References"},
     ]
 
 
@@ -4305,7 +4307,7 @@ def test_the_review_shows_a_rule_on_using_ai_and_still_offers_essays(site):
     rule = "Do not use AI to write your answers."
     set_ai_rule(site, site.ids.ready, rule)
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
-    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
     note = apply.rule_note(rule)
     assert data["checks"].count(note) == 1
     (folder / "notes.md").write_text(
@@ -4413,7 +4415,7 @@ def test_remove_deletes_the_added_piece_and_notes_it(site):
     assert "removed the cover letter" in (folder / "notes.md").read_text(encoding="utf-8")
     review = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
     assert [p["piece"] for p in review["pieces"]] == ["resume", "answers"]
-    assert [p["piece"] for p in review["addable"]] == ["letter", "answers"]
+    assert [p["piece"] for p in review["addable"]] == ["letter", "answers", "references"]
     assert site.launch.calls == []  # on the spot: no run, no AI
 
 
@@ -4600,7 +4602,7 @@ def test_check_the_form_again_suggests_what_the_packet_lacks(site):
     assert status == 200 and form.calls == [site.ids.ready]
     assert data["read"] is True
     assert [m["piece"] for m in data["missing"]] == ["letter", "answers"]
-    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
     assert site.launch.calls == []  # a read of the form: no run, no agent
 
 
@@ -4609,7 +4611,7 @@ def test_a_rule_the_form_shows_is_recorded_and_its_essays_still_offered(site):
     rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
     site.ws.read_form = FakeForm([*FORM, rule])
     data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
-    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
     with site.ws.open_db() as db:
         assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
@@ -4650,7 +4652,11 @@ def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply
     site.ws.read_form = FakeForm(reply)
     status, _, data = post(site, "/api/review/form", {"id": site.ids.ready})
     assert status == 200 and data["read"] is False and data["message"] == ui.FORM_UNREAD
-    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]  # more questions
+    assert [p["piece"] for p in data["addable"]] == [
+        "letter",
+        "answers",
+        "references",
+    ]  # more questions
     assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
 
 
@@ -8203,6 +8209,7 @@ def set_up_profile(site, *, last: bool = True) -> None:
             store.answer(step_id, value)
     store.save_file("resume", "My CV.docx", DOCX)
     store.skip("cover_letter")
+    store.answer("references", [])  # Next with none added
 
 
 def open_page(browser, site, **context_options):
@@ -9548,7 +9555,7 @@ def test_a_requirement_the_build_missed_is_added_from_the_review(site, browser):
     page.wait_for_selector("#review-add", state="visible")
     assert "Found another application requirement?" in page.inner_text("#review-add")
     assert page.locator("#review-add-piece option").all_inner_texts() == [
-        "Cover letter", "Essay answers"
+        "Cover letter", "Essay answers", "References"
     ]  # fmt: skip
     page.select_option("#review-add-piece", "answers")
     assert page.inner_text("#review-add-details-label") == "Paste the form's essay questions"

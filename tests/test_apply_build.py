@@ -180,6 +180,7 @@ class Env:
         survey=None,
         person="",
         agent="claude",
+        references=(),
         **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
@@ -194,6 +195,7 @@ class Env:
                 resume_dir=self.resume,
                 survey=survey,
                 person=person,
+                references=references,
                 prompts_dir=prompts_dir,
                 opts=apply.Options(AgentSpec(agent), **opts),
                 runner=runner,
@@ -2966,7 +2968,7 @@ def test_a_packet_without_that_piece_cant_be_revised(env):
     assert out.status == "failed" and "has no cover letter" in out.message
     assert runner.prompts == []
     out, _ = revise(env, "photo", "Warmer")
-    assert out.status == "failed" and "resume, letter or answers" in out.message
+    assert out.status == "failed" and "resume, letter, answers or references" in out.message
 
 
 def test_a_job_without_a_packet_cant_be_revised(env):
@@ -3093,7 +3095,7 @@ def test_a_piece_the_packet_has_is_revised_not_added(env):
     assert out.status == "failed" and "already has a cover letter" in out.message
     assert runner.prompts == []
     out, _ = add(env, "photo")
-    assert out.status == "failed" and "resume, letter or answers" in out.message
+    assert out.status == "failed" and "resume, letter, answers or references" in out.message
 
 
 def test_a_failed_add_leaves_the_packet_as_it_was(env):
@@ -3221,7 +3223,7 @@ def test_undo_needs_a_packet_and_a_piece(env):
     assert out.status == "failed" and "no packet" in out.message
     built(env)
     out = undo(env, "photo")
-    assert out.status == "failed" and "resume, letter or answers" in out.message
+    assert out.status == "failed" and "resume, letter, answers or references" in out.message
 
 
 # --- renaming an old packet's documents after the applicant, without a rebuild ---
@@ -3532,7 +3534,7 @@ def test_remove_needs_a_packet_and_a_piece(env):
     assert out.status == "failed" and "no packet" in out.message
     built(env)
     out = remove(env, "photo")
-    assert out.status == "failed" and "resume, letter or answers" in out.message
+    assert out.status == "failed" and "resume, letter, answers or references" in out.message
 
 
 # --- a packet's documents renamed just before a review run claims its lock ---

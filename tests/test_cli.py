@@ -3945,7 +3945,7 @@ def test_check_prompts_passes_when_every_copy_matches(library, monkeypatch, caps
     assert cli.main(["check-prompts"]) == 0
     out = capsys.readouterr().out
     assert "  same            profile-resume" in out
-    assert f"6 bundled prompts against {library}: 6 the same, 0 out of step" in out
+    assert f"7 bundled prompts against {library}: 7 the same, 0 out of step" in out
 
 
 def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
@@ -3955,7 +3955,7 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "  differs         resume-bullets: " in out and str(edited) in out
     assert "+One more rule." not in out  # the diff only on request
-    assert "5 the same, 1 out of step" in out
+    assert "6 the same, 1 out of step" in out
     assert cli.main(["check-prompts", "--prompts-dir", str(library), "--diff"]) == 1
     assert "+One more rule." in capsys.readouterr().out
     assert cli.main(["check-prompts", "--prompts-dir", str(tmp_path / "nope")]) == 2

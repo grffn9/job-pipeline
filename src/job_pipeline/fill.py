@@ -4,8 +4,8 @@ and hand it over before Submit.
 Only Greenhouse, Lever, Ashby and Workable forms, whose fields job-pipeline reads with their board
 keys (the element ids or names on the hosted form). plan() decides, from the form and the
 applicant profile, what goes into which field and what is left for the person: contact fields,
-links, current location and company, the packet's resume and letter, and the work-authorization
-and relocation answers the profile states.
+links, current location and company, the packet's resume and letter, its references in one box
+that asks for them, and the work-authorization and relocation answers the profile states.
 EEO, demographic and self-identification questions are never touched; legal and attestation
 questions, essays and everything else are left. blocker() spots a CAPTCHA or bot check, a
 sign-in or account step, or a verification code, which stop the fill: it never tries one.
@@ -358,7 +358,9 @@ def _answer(label: str, person: Applicant) -> tuple[str, str]:
     return ("Yes" if stated else "No"), ""
 
 
-def _step(f: forms.Field, person: Applicant, resume: Path, letter: Path | None) -> Step | str:
+def _step(
+    f: forms.Field, person: Applicant, resume: Path, letter: Path | None, references: str = ""
+) -> Step | str:
     """What to do with one of the form's own fields: a Step, or why it is left ("" when it
     is left without a word, as voluntary questions are)."""
     q = forms.question(f.label)
@@ -366,6 +368,10 @@ def _step(f: forms.Field, person: Applicant, resume: Path, letter: Path | None) 
         return ""
     if _LEGAL_RE.search(q):
         return LEGAL
+    if forms.asks_references(f) and not forms.is_link(q):
+        if references and f.kind == "long":
+            return Step(f.key, f.label, "text", references)
+        return "yours to fill in, from references.md" if references else YOURS
     if f.kind == "file":
         doc = forms.document(f)
         if doc == "Resume":
@@ -405,9 +411,11 @@ def plan(
     person: Applicant,
     resume: Path,
     letter: Path | None,
+    references: str = "",
 ) -> Plan:
     """What to fill on board's form (fields, None when it couldn't be read) from person's
-    profile and the packet's resume and letter, and the required questions left for them."""
+    profile and the packet's resume, letter and references (references.paste_text), and the
+    required questions left for them."""
     standard = _STANDARD[board]
     out = Plan()
     seen: set[str] = set()
@@ -432,7 +440,7 @@ def plan(
             if value := _value(person, what):
                 got = Step(f.key, f.label, _action(what), value)
         else:
-            got = _step(f, person, resume, letter)
+            got = _step(f, person, resume, letter, references)
         if isinstance(got, Step):
             add(got)
         elif got and f.required:

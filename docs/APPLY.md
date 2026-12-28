@@ -89,6 +89,17 @@ its letter with the `profile-cover-letter` prompt instead, from the experiences 
 prompt's questions mode, drawing a different experience for each question where it can, or from the
 resume when no experiences are saved.
 
+When the application form asks for references, a build also picks them from the ones saved in the
+setup survey, with the `pick-references` prompt: the agent reads the posting, the resume being
+sent, what the form asks for, and each person's role, how you know them, how well, and your notes,
+then picks and orders the ones who can best speak to the job. Their email and phone are never in
+the prompt; job-pipeline copies them from your Profile into the packet's `references.md`, with why
+each was picked. `notes.md` reminds you to ask each person first, and says so when you have none
+saved, fewer than the form wants, or the pick failed (which never fails the build). `--fill` types
+them into a form's one box for references and leaves separate name, email or phone fields to you;
+`--agent-fill` fills those too. For a form job-pipeline couldn't read, add them from the review, or
+with `job-pipeline revise <id> references --add --request "Two former managers"`.
+
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
 - **Headless** (default): `claude -p` in the packet folder, with a copy of your resume sources

@@ -10,6 +10,7 @@ from job_pipeline.prompts import Argument, PromptError, find, load, render
 BUNDLED = (
     "cover-letter",
     "interview-prep",
+    "pick-references",
     "profile-cover-letter",
     "profile-resume",
     "resume-bullets",

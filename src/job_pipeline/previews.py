@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from job_pipeline import docx_page, pages, redact
+from job_pipeline import docx_page, pages, redact, references
 
 KEEP_DAYS = 30  # a preview not rendered or shown for this long is dropped at the next render
 UNREADABLE = "(This file can't be shown here: download it to read it.)"
@@ -115,12 +115,14 @@ def _packet_name(packet: Path | str) -> str:
     return _safe_text(Path(packet).name or str(packet))
 
 
-def _packet_files(packet: Path) -> tuple[list[Path], Path | None]:
-    """Return sorted (.docx files, answers.md path or None) directly inside packet."""
+def _packet_files(packet: Path) -> tuple[list[Path], Path | None, Path | None]:
+    """Return sorted (.docx files, answers.md and references.md, None for one it lacks)
+    directly inside packet."""
     if not packet.is_dir():
-        return [], None
+        return [], None, None
     docx_files: list[Path] = []
     answers: Path | None = None
+    picked: Path | None = None
     for entry in sorted(packet.iterdir(), key=lambda p: p.name):
         if not entry.is_file() or entry.is_symlink():
             continue
@@ -130,7 +132,9 @@ def _packet_files(packet: Path) -> tuple[list[Path], Path | None]:
             docx_files.append(entry)
         elif entry.name == "answers.md":
             answers = entry
-    return docx_files, answers
+        elif entry.name == references.FILE:
+            picked = entry
+    return docx_files, answers, picked
 
 
 def _content_digest(files: Mapping[str, bytes]) -> str:
@@ -151,15 +155,16 @@ def _packet_snapshot(packet: Path | str) -> dict[str, bytes] | None:
     if not path.is_dir():
         return None
     try:
-        docx_files, answers = _packet_files(path)
-        files = [*docx_files, *([answers] if answers is not None else [])]
+        docx_files, *texts = _packet_files(path)
+        files = [*docx_files, *(text for text in texts if text is not None)]
         return {file.name: file.read_bytes() for file in files}
     except OSError:
         return None  # removed or replaced while taking the snapshot
 
 
 def _packet_digest(packet: Path | str) -> str | None:
-    """Content digest of a packet's generated .docx documents and answers.md."""
+    """Content digest of a packet's generated .docx documents, answers.md and
+    references.md."""
     snapshot = _packet_snapshot(packet)
     return _content_digest(snapshot) if snapshot is not None else None
 
@@ -439,9 +444,9 @@ class Previews:
     mark_revised = clear_approval
 
     def approved_files(self, packet: Path | str) -> dict[str, bytes]:
-        """The .docx files and answers.md of packet by name, exactly the bytes its approval
-        covers, so an archive of them holds nothing changed since. ApprovalRequired when it
-        isn't approved as it is now."""
+        """The .docx files, answers.md and references.md of packet by name, exactly the bytes
+        its approval covers, so an archive of them holds nothing changed since.
+        ApprovalRequired when it isn't approved as it is now."""
         packet_path = Path(packet)
         approved = self.approval(packet_path)
         if not approved["approved"]:
@@ -518,7 +523,7 @@ class Previews:
         read, which matches no packet)."""
         packet_path = Path(packet)
         read: dict[str, bytes | None] = {}  # every file an archive would hold, as shown
-        docx_files, answers = _packet_files(packet_path)
+        docx_files, answers, picked = _packet_files(packet_path)
         can_pdf = bool(include_pdf and self.available())
 
         documents: list[dict] = []
@@ -575,6 +580,12 @@ class Previews:
         else:
             answers_preview = {"present": False, "file": "answers.md", "text": "", "items": []}
 
+        references_preview = {"present": False, "file": references.FILE, "text": ""}
+        if picked is not None:
+            read[picked.name] = data = picked.read_bytes()
+            text = _plain_text(data.decode("utf-8", errors="replace"), multiline=True)
+            references_preview |= {"present": True, "text": text}
+
         digest = "" if None in read.values() else _content_digest(read)
         # Approval must describe the files now being shown, after any slow PDF rendering.
         approval_state = self.approval(packet_path)
@@ -589,4 +600,5 @@ class Previews:
             "job": sanitize_job_metadata(job),
             "documents": documents,
             "answers": answers_preview,
+            "references": references_preview,
         }

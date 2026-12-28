@@ -292,6 +292,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
   a packet's files may be an agent's work, so whatever reads one checks it with `apply.plain_file`
   (never `Path.is_file`, which follows links) or reads it with `apply.read_plain`,
+  `references.py` holds the packet's references: when the form asks for them
+  (`forms.asks_references`, also what keeps such a field from being an essay) the build has the
+  bundled `pick-references` prompt pick from the survey's by number (`_Job._pick_references`, a
+  `references` piece the review can add, revise, undo and remove), and job-pipeline writes
+  `references.md` with their email and phone, which no prompt may hold,
   `posting.py` re-reads a stored job's posting and form (the form at the person's own `apply_url`
   when a job is applied to elsewhere: `posting.apply_link`, `form_board`; `JobDB.set_form` records
   what it asks and scans leave that alone; the ui's Apply takes the link, and `Runs.submit(first=)`

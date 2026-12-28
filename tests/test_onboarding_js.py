@@ -434,6 +434,8 @@ ALL_ANSWERED = {
                      "files": [{"name": "Poster.pdf", "file": "attachment-1.pdf", "size": 2048}]}],
     "resume": RESUME,
     "cover_letter": None,
+    "references": [{"name": "Dana Reyes", "relation": "Former manager",
+                    "email": "dana@example.com"}],
     "links": {},
     "location": {"relocate": True},
     "workplace": ["Remote", "Hybrid"],
@@ -458,7 +460,10 @@ def test_the_summary_groups_every_answer_under_a_heading_in_survey_order():
         ("You", ["About you", "Education", "Links"]),
         ("The work", ["Field", "Job titles", "Experience", "Workplace", "Relocation"]),
         ("Employers", ["Company types", "Companies"]),
-        ("Experiences and style guides", ["Experiences", "Resume style", "Cover letter style"]),
+        (
+            "Experiences and style guides",
+            ["Experiences", "Resume style", "Cover letter style", "References"],
+        ),
         (
             "Eligibility and priorities",
             ["Work authorization", "Priorities", "Causes", "Anything else"],
@@ -1415,6 +1420,43 @@ def test_the_summary_shows_an_experiences_company_and_dates(given, said):
 def test_an_experience_needs_a_title_and_a_description_before_next():
     shown = experiences(["set:exp-0-title=ML intern", "submit"])
     assert not [p for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]
+
+
+def references(actions: list[str], answer=None) -> dict:
+    answers = {i: ["x"] for i in IDS[: IDS.index("references")]}
+    answers |= {"references": answer} if answer is not None else {}
+    return run_survey({"*": survey_view(answers, at="references")}, actions)
+
+
+REFERENCE = ["set:ref-0-name= Dana Reyes ", "set:ref-0-relation=Former manager"]
+
+
+def test_references_are_saved_with_what_was_given_and_more_can_be_added():
+    shown = references([
+        *REFERENCE, "set:ref-0-email=dana@example.com", "set:ref-0-closeness=very_well",
+        "set:ref-0-notes=Led my team.", "click:Add another reference",
+        "set:ref-1-name=Lee Park", "set:ref-1-relation=Professor", "set:ref-1-phone=555-0101",
+        "submit",
+    ])  # fmt: skip
+    assert sent_answer(shown) == {"step": "references", "value": [
+        {"name": "Dana Reyes", "relation": "Former manager", "email": "dana@example.com",
+         "closeness": "very_well", "notes": "Led my team."},
+        {"name": "Lee Park", "relation": "Professor", "phone": "555-0101"}]}  # fmt: skip
+
+
+def test_an_empty_references_card_is_none_and_one_nobody_can_reach_is_not_sent():
+    assert sent_answer(references(["submit"]))["value"] == []
+    shown = references([*REFERENCE, "submit"])
+    assert not [p for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]
+
+
+def test_saved_references_are_shown_again_and_in_the_summary():
+    saved = [{"name": "Dana Reyes", "relation": "Former manager", "closeness": "well",
+              "email": "dana@example.com"}]  # fmt: skip
+    assert sent_answer(references(["submit"], saved))["value"] == [
+        {"name": "Dana Reyes", "relation": "Former manager", "email": "dana@example.com",
+         "closeness": "well"}]  # fmt: skip
+    assert "Dana Reyes" in summary_of(ALL_ANSWERED)["summaryParts"]["References"]
 
 
 def test_a_link_that_isnt_a_web_link_is_not_added():

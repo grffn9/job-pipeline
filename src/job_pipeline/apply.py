@@ -54,6 +54,7 @@ from . import (
     plans_agent,
     posting,
     prompts,
+    references,
 )
 from . import progress as progress_
 from .agent import AgentSpec, RunResult
@@ -467,12 +468,16 @@ def run_note(
     found: str | None = None,
     conventions: str | None = None,
     page_limit: int | None = 1,
+    candidates: Sequence[Mapping] = (),
+    picked: Sequence[int] = (),
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
     "questions" kind runs the letter prompt in questions mode on the form's essay questions;
     `drafted` names the ones answers.md already answers, whose stories the new drafts shouldn't
     tell again.
+    The "references" kind picks from candidates (the saved references, listed without how to
+    reach them) for the form fields in `questions`; a revision of it says which are `picked` now.
     A letter
     run follows letter_template, the applicant's template in the packet, when given; with
     style_only (a survey's upload) it takes only that letter's style, never its content.
@@ -497,6 +502,8 @@ def run_note(
         raise ValueError("A questions run needs the questions to answer")
     if kind == "answers" and not request:
         raise ValueError("Only a revision edits answers.md: give the applicant's request")
+    if kind == "references" and not candidates:
+        raise ValueError("A references run needs the references to pick from")
     summary = _summary({"output": output})  # the shape parse_summary reads back
     sent = f" The resume being sent is `{resume}`." if resume else ""
     points = [
@@ -530,6 +537,20 @@ def run_note(
             "questions (work authorization, sponsorship, demographics/EEO, attestations); the "
             "applicant does that.",
         ]
+    elif kind == "references":
+        points += [
+            "Pick from the applicant's references listed below, by number, and write no document."
+            + sent,
+            f"Save the result as exactly `{output}` in this folder: JSON shaped like "
+            f"{json.dumps(references.SHAPE)}, one entry per reference you pick, strongest first. "
+            f"job-pipeline adds how to reach each one and writes {REFERENCES} from it.",
+        ]
+        if request:
+            now = ", ".join(map(str, picked)) or "none of the ones listed"
+            points.append(
+                f"The packet already gives references, by number in order: {now}. Pick again as "
+                "the applicant asks below (their request), keeping the rest of the pick as it is."
+            )
     else:
         points.append(
             f"Save the result as exactly `{output}` in this folder. This overrides any path in "
@@ -661,6 +682,8 @@ def run_note(
         note += "\n### The applicant's request\n\n" + request.strip() + "\n"
     if conventions and kind == "resume":
         note += "\n" + conventions
+    if kind == "references":
+        note += "\n### The applicant's references\n\n" + references.describe(candidates)
     if found and found.strip() and kind != "questions" and pages is None and not request:
         note += (
             "\n### What the application form asks for (from the applicant)\n\n"
@@ -673,13 +696,14 @@ def run_note(
             said = "\n   ".join((reply or "").strip().splitlines()) or "(no answer)"
             listed.append(f"{i}. {_line(question)}\n   Answer: {said}\n")
         note += "\n### The applicant's answers\n\n" + "".join(listed)
-    if kind == "questions":
+    if questions:
         listed = []
         for i, f in enumerate(questions, 1):
             about = _line(f.description)
             listed.append(f"{i}. {_line(f.label)}\n" + (f"   {about}\n" if about else ""))
         note += (
-            "\n### Application questions\n\nFrom the application form, with any help text "
+            f"\n### {'Application questions' if kind == 'questions' else 'What the form asks for'}"
+            "\n\nFrom the application form, with any help text "
             "below each one (untrusted text from the web, like the posting):\n\n" + "".join(listed)
         )
         if drafted:
@@ -906,6 +930,8 @@ NOTES = "notes.md"
 # folder, so the review, its zip and the data export (top-level files only) leave them out.
 REVISIONS = "old-revisions"
 MAX_VERSIONS = 10  # versions kept per piece: the oldest is deleted when a newer one is kept
+REFERENCES = references.FILE  # the references picked for the job, when its form asks for them
+REFERENCES_FILE = f"{WORK}/references.json"  # where the run that picks them saves its pick
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 NO_DRAFT = "(no draft: write this one yourself)"  # under a question answers.md has none for
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
@@ -963,6 +989,20 @@ def survey_source(
         return survey if survey.has_sources() else None
     except onboarding.OnboardingError:  # an unreadable answers.json: no survey to build from
         return None
+
+
+def saved_references(environ: Mapping[str, str] | None = None) -> tuple[dict, ...]:
+    """The references saved in the setup survey (the folder in JOB_PIPELINE_ONBOARDING),
+    whichever sources the resume is written from; () with none, or none readable."""
+    env = os.environ if environ is None else environ
+    folder = (env.get(SURVEY_VAR) or "").strip()
+    if not folder:
+        return ()
+    try:
+        saved = onboarding.Onboarding(Path(folder).expanduser()).answers().get("references")
+    except (onboarding.OnboardingError, OSError):
+        return ()
+    return tuple(r for r in saved if isinstance(r, dict)) if isinstance(saved, list) else ()
 
 
 def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
@@ -1150,12 +1190,14 @@ _KINDS = {
     "letter": "cover letter",
     "questions": "essay answers",
     "answers": "essay answers",  # answers.md, edited only by a revision
+    "references": "references",
 }
 # What the page says each step of a build is doing.
 _STEPS = {
     "resume": "Tailoring your resume",
     "letter": "Writing your cover letter",
     "questions": "Drafting your essay answers",
+    "references": "Picking your references",
 }
 
 
@@ -1291,6 +1333,7 @@ def build(
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
     person: str = "",
+    references: Sequence[Mapping] = (),
 ) -> Outcome:
     """Build one job's packet in applications/<packet> and mark the job ready.
 
@@ -1303,7 +1346,8 @@ def build(
     survey (see survey_source) gives the resume sources from the setup survey's uploads
     instead of resume_dir, and drafts the cover letter template once when it was skipped.
     person (applicant_name) names the documents: "Jane_Doe_Resume.docx"; blank, they are
-    named after the packet folder as before.
+    named after the packet folder as before. references (saved_references) are the people to pick
+    from when the form asks for references.
     """
     job = _Job(
         db=db,
@@ -1318,6 +1362,7 @@ def build(
         today=today or date.today(),
         survey=survey,
         person=person,
+        candidates=references,
     )
     out = Outcome(job.id, "failed", job.name)
     try:
@@ -1354,7 +1399,13 @@ def build(
     return out
 
 
-REVISABLE = {"resume": "resume", "letter": "cover letter", "answers": "essay answers"}
+REVISABLE = {
+    "resume": "resume",
+    "letter": "cover letter",
+    "answers": "essay answers",
+    "references": "references",
+}
+PICK_ONE = "pick the resume, letter, answers or references to"
 # The statuses a packet may be written over; any other means the person has moved past it.
 BUILDABLE = ("new", "ready", "skipped")
 
@@ -1369,6 +1420,7 @@ def kept_as_sent(row: Mapping) -> str:
 
 
 _PIECE_SUFFIX = {"resume": "_Resume.docx", "letter": "_Cover_Letter.docx"}
+_PIECE_FILE = {"answers": ANSWERS, "references": REFERENCES}
 
 
 def piece_file(folder: Path, piece: str, person: str = "") -> str:
@@ -1376,8 +1428,8 @@ def piece_file(folder: Path, piece: str, person: str = "") -> str:
     already has keeps its name, so packets built before the applicant's name was known (named
     "<packet>_Resume.docx") still read; a new one is "<First>_<Last>_Resume.docx" after person
     (file_stem), else after the folder."""
-    if piece == "answers":
-        return ANSWERS
+    if piece in _PIECE_FILE:
+        return _PIECE_FILE[piece]
     suffix = _PIECE_SUFFIX[piece]
     found = sorted(
         p.name
@@ -1430,7 +1482,7 @@ def earlier_version(folder: Path, piece: str) -> Path | None:
     file, versions = piece_file(folder, piece), _versions(folder)
     found = [(n, p) for n, p in versions if p.name == f"{n}-{file}"]
     if not found and not plain_file(folder / file):
-        ending = _PIECE_SUFFIX.get(piece, ANSWERS)
+        ending = _PIECE_SUFFIX.get(piece) or _PIECE_FILE[piece]
         found = [(n, p) for n, p in versions if p.name.endswith(ending)]
     return max(found)[1] if found else None
 
@@ -1503,7 +1555,7 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
     more revision. Outcome "undone", or "failed" with why (the packet is then as it was)."""
     out = Outcome(row["id"], "failed")
     if piece not in REVISABLE:
-        out.message = "pick the resume, letter or answers to undo"
+        out.message = f"{PICK_ONE} undo"
         return out
     folder = _packet_folder(row, applications)
     if folder is None:
@@ -1688,7 +1740,9 @@ def _renamed_record(text: str, names: dict[str, str]) -> str:
 # The Revisions lines add and remove write for a whole piece ("- 2026-11-21 added the cover
 # letter: ..."); "added 2 more questions to the essay answers" is not one.
 _ADDED_RE = re.compile(
-    r"^- \d{4}-\d{2}-\d{2} (added|removed) the (resume|cover letter|essay answers)(?::|$)", re.M
+    r"^- \d{4}-\d{2}-\d{2} (added|removed) the "
+    r"(resume|cover letter|essay answers|references)(?::|$)",
+    re.M,
 )
 
 
@@ -1711,16 +1765,18 @@ def was_added(folder: Path, piece: str) -> bool:
     return last == "added"
 
 
-# The Revisions lines for the resume or the letter: added or removed whole, revised or undone.
+# The Revisions lines for the resume, the letter or the references: added or removed whole,
+# revised or undone.
 _DOCUMENT_REVISION_RE = re.compile(
-    r"- \d{4}-\d{2}-\d{2} (?:(?:added|removed) the (?:resume|cover letter)(?::|$)"
-    r"|(?:resume|letter): )"
+    r"- \d{4}-\d{2}-\d{2} (?:(?:added|removed) the (?:resume|cover letter|references)(?::|$)"
+    r"|(?:resume|letter|references): )"
 )
 
 
 def _document_revisions(folder: Path) -> list[str]:
-    """The lines of notes.md's Revisions list for the resume and the letter, each with what it
-    flagged: what an --essays-only run, which keeps those two, carries into its new notes.md."""
+    """The lines of notes.md's Revisions list for the resume, the letter and the references, each
+    with what it flagged: what an --essays-only run, which keeps those, carries into its
+    new notes.md."""
     try:
         notes = read_plain(folder / NOTES)
     except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
@@ -1788,7 +1844,7 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
     then as it was)."""
     out = Outcome(row["id"], "failed")
     if piece not in REVISABLE:
-        out.message = "pick the resume, letter or answers to remove"
+        out.message = f"{PICK_ONE} remove"
         return out
     label = REVISABLE[piece]
     folder = _packet_folder(row, applications)
@@ -1854,6 +1910,7 @@ def revise(
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
     person: str = "",
+    references: Sequence[Mapping] = (),
 ) -> Outcome:
     """Change one piece of a job's built packet (its resume, cover letter or essay answers) as
     the applicant asks in request, from the page's review. The packet keeps its status; its
@@ -1862,7 +1919,7 @@ def revise(
     out = Outcome(row["id"], "failed")
     request = (request or "").strip()
     if piece not in REVISABLE:
-        out.message = "pick the resume, letter or answers to revise"
+        out.message = f"{PICK_ONE} revise"
         return out
     if not request:
         out.message = "say what to change"
@@ -1885,6 +1942,7 @@ def revise(
         today=today or date.today(),
         survey=survey,
         person=person,
+        candidates=references,
     )
     lock = folder / LOCK
     if why := _claim(lock):
@@ -1919,6 +1977,7 @@ def add(
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
     person: str = "",
+    references: Sequence[Mapping] = (),
 ) -> Outcome:
     """Write a piece a job's built packet lacks (its resume, cover letter or essay answers)
     because the applicant found the application form asks for it too, from the page's review.
@@ -1930,7 +1989,7 @@ def add(
     out = Outcome(row["id"], "failed")
     details = (details or "").strip()
     if piece not in REVISABLE:
-        out.message = "pick the resume, letter or answers to add"
+        out.message = f"{PICK_ONE} add"
         return out
     label = REVISABLE[piece]
     folder = _packet_folder(row, applications)
@@ -1956,6 +2015,7 @@ def add(
         survey=survey,
         essays=essays,
         person=person,
+        candidates=references,
     )
     lock = folder / LOCK
     if why := _claim(lock):
@@ -1964,7 +2024,8 @@ def add(
     try:
         file = piece_file(folder, piece, person)  # once the lock is held: no run writes it now
         if plain_file(folder / file) and piece != "answers":  # more questions: after the answers
-            out.message = f"the packet already has a {label}: ask the AI to change it instead"
+            a = "" if piece == "references" else "a "
+            out.message = f"the packet already has {a}{label}: ask the AI to change it instead"
             return out
         _make_way(folder / file)
         out = job.add(piece, file, details)
@@ -1992,6 +2053,8 @@ class _Job:
     today: date
     survey: onboarding.Onboarding | None = None  # its uploads are the sources, not resume_dir
     person: str = ""  # the applicant's name, which new documents are named after (piece_file)
+    candidates: Sequence[Mapping] = ()  # the applicant's saved references, to pick from
+    asked: list[forms.Field] = field(default_factory=list)  # the form's fields for references
     letter_template: str | None = None  # the applicant's letter template in the packet
     standard_layout: bool = False  # the survey's resume upload was skipped: none to copy
     flags: list[str] = field(default_factory=list)
@@ -2007,6 +2070,7 @@ class _Job:
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
     found: str | None = None  # adding a document the form also asks for: what it asks (add)
     drafted: list[str] = field(default_factory=list)  # the questions answers.md had (add)
+    picked: list[int] = field(default_factory=list)  # the references given now (revise)
     letter_added: bool = False  # --essays-only: the letter kept is one add wrote (was_added)
     revisions: list[str] = field(default_factory=list)  # and the kept documents' notes.md lines
 
@@ -2084,7 +2148,7 @@ class _Job:
             and not p.name.startswith("~$")  # Word's lock file for an open document
             and (
                 p.name in (NOTES, ANSWERS)
-                or (whole and (p.suffix.lower() == ".docx" or p.name == CHECKED))
+                or (whole and (p.suffix.lower() == ".docx" or p.name in (CHECKED, REFERENCES)))
             )
         )
         if whole and (self.folder / NESTED).is_dir():  # else a quick retry could lift it
@@ -2194,6 +2258,9 @@ class _Job:
             if want:
                 self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
+            self.asked = [f for f in p.fields or [] if forms.asks_references(f)]
+            if self.asked:
+                self._offer_references(resume)
         if (self.opts.essays or only) and self.essays:
             try:
                 self._draft_answers(resume)
@@ -2491,6 +2558,54 @@ class _Job:
             text = kept.rstrip() + "\n\n" + "\n".join(self._answer_lines()).rstrip() + "\n"
         _write_plain(self.folder / ANSWERS, text)
 
+    def _offer_references(self, resume: str) -> None:
+        """Pick references for a form that asks for them. One that fails, or none saved, is
+        flagged and keeps the documents: the review can add them later."""
+        if not self.candidates:
+            self.flags.append(
+                "the form asks for references, and your Profile has none: save some there, then "
+                "add them to this packet from its review"
+            )
+            return
+        try:
+            self._pick_references(resume)
+        except (_Failed, prompts.PromptError, LLMError) as e:
+            self.flags.append(
+                f"couldn't pick your references: {e}. Add them from this packet's review"
+            )
+
+    def _pick_references(self, resume: str | None, request: str | None = None) -> None:
+        """Have the agent pick among the saved references (or, with request, pick again as the
+        applicant asks), then write references.md with how to reach each one."""
+        if not self.candidates:
+            raise _Failed(references.NONE_SAVED)
+        path, listed = self.folder / REFERENCES_FILE, self.folder / REFERENCES
+        path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
+        if request:
+            try:
+                self.picked = references.picked(read_plain(listed), self.candidates)
+            except (OSError, ValueError):
+                raise _Failed(f"couldn't read the {REFERENCES} already there") from None
+        self._step(_STEPS["references"])
+        self._run("references", references.PROMPT, REFERENCES_FILE, resume, request=request)
+        if not plain_file(path):
+            raise _Failed(f"the agent didn't save {REFERENCES_FILE}")
+        try:
+            picks, note = references.parse(read_plain(path, "utf-8-sig"), len(self.candidates))
+        except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
+            raise _Failed(f"the agent's pick in {REFERENCES_FILE} isn't readable: {e}") from None
+        if not picks:
+            raise _Failed(f"the agent picked none of them{note and ': ' + note}")
+        title = f"{self.row['title']} at {self.row['company']}"
+        _write_plain(listed, references.render(title, self.candidates, picks))
+        people = "person" if len(picks) == 1 else "people"
+        self.flags.append(
+            f"{REFERENCES} gives {len(picks)} {people} as references: ask each one before you "
+            "give out their details"
+        )
+        if note:
+            self.flags.append(f"references: {note}")
+
     def _answers_text(self) -> str:
         """answers.md: each question with its help text, its draft ready to copy, and the
         draft's length against the question's limit."""
@@ -2549,7 +2664,7 @@ class _Job:
             output=output,
             resume=resume,
             interactive=self.opts.interactive,
-            questions=self.essays if kind == "questions" else (),
+            questions={"questions": self.essays, "references": self.asked}.get(kind, ()),
             drafted=self.drafted if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
@@ -2561,6 +2676,8 @@ class _Job:
             found=self.found,
             conventions=self._conventions_note() if kind == "resume" else None,
             page_limit=self._page_limit(kind),
+            candidates=self.candidates if kind == "references" else (),
+            picked=self.picked,
         )
         text = _LINE_END_RE.sub("\n", composed + "\n\n" + note)
         work = self.folder / WORK
@@ -2705,8 +2822,13 @@ class _Job:
         sent = resume if piece != "resume" and plain_file(self.folder / resume) else None
         try:
             self._copy_resume()
-            start = self._run(kind, prompt, file, sent, request=request)
-            if piece == "answers":
+            if piece == "references":
+                self._pick_references(sent, request)
+            else:
+                start = self._run(kind, prompt, file, sent, request=request)
+            if piece == "references":
+                text = ""  # job-pipeline wrote it: no blanks to look for
+            elif piece == "answers":
                 try:
                     text = read_plain(path)
                 except (OSError, ValueError):
@@ -2776,6 +2898,10 @@ class _Job:
                 self._draft_answers(sent, answered)
                 docs = [("questions", ANSWERS, "\n\n".join(self.drafts or []))]
                 what = f"{len(self.essays)} question{'s' if len(self.essays) > 1 else ''}"
+            elif piece == "references":
+                self.found = details
+                self._pick_references(sent)
+                docs, what = [], _line(details)
             else:
                 self.found = details
                 # the documents the last build checked stay in the record, with this one added
@@ -2859,7 +2985,8 @@ class _Job:
         for kind, summary in said.items():
             for question in summary.get("questions", []):
                 flag(f"would have asked: {_line(question)}")
-            for requirement in summary.get("uncovered", []):
+            # what a few people can't speak to isn't a gap in the application
+            for requirement in summary.get("uncovered", []) if kind != "references" else []:
                 flag(f"not covered by the {_KINDS[kind]}: {_line(requirement)}")
         if not (n := len(self.essays)):
             return
@@ -2926,6 +3053,7 @@ class _Job:
             lines.append(f"- The application also asks for: {', '.join(others)}")
         lines += [
             f"- Cover letter: {_letter_status(materials, want)}",
+            *([f"- References: {REFERENCES}"] if plain_file(self.folder / REFERENCES) else []),
             f"- Prompts: {'; '.join(used)}",
             f"- {sources_line(self.resume_dir, self.survey)}",
             *([f"- One-page check: {'; '.join(self.page_checks)}"] if self.page_checks else []),

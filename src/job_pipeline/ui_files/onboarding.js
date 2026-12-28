@@ -1439,6 +1439,122 @@
     };
   }
 
+  // The people who can vouch for the person: one card each, starting with one. Who they are and
+  // how the person knows them is what the AI picks from for a job whose form asks for references.
+  function referencesScreen(step, answer) {
+    const KEYS = ["name", "relation", "email", "phone", "role", "company", "closeness", "notes"];
+    const read = (x) => Object.fromEntries(KEYS.map((k) => [k, typeof x[k] === "string" ? x[k] : ""]));
+    const blankItem = (x) => KEYS.every((k) => !x[k].trim()); // an empty card is no reference
+    const complete = (x) => Boolean(x.name.trim() && x.relation.trim() && (x.email.trim() || x.phone.trim()));
+    const items = Array.isArray(answer) ? answer.filter((x) => x && typeof x === "object").map(read) : [];
+    if (!items.length) items.push(read({}));
+    const max = step.max || 1000;
+    const limit = step.limit || 25;
+    const box = el("div", { class: "experiences" });
+
+    function redraw(focus) {
+      draw();
+      refreshNext();
+      const target = focus && $(focus);
+      if (target) target.focus();
+    }
+
+    function card(item, i) {
+      const n = i + 1;
+      const id = (part) => `ref-${i}-${part}`;
+      const set = (key) => (e) => {
+        item[key] = e.target.value;
+        refreshNext();
+      };
+      const field = (key, label, input) =>
+        el("div", { class: "field" }, el("label", { class: "field-label", for: id(key), text: label }), input);
+      const line = (key, label, placeholder, type = "text", required = false) =>
+        field(
+          key,
+          label,
+          el("input", { type, id: id(key), maxlength: 200, required, placeholder, value: item[key], oninput: set(key) }),
+        );
+      const closeness = el(
+        "select",
+        { id: id("closeness"), onchange: set("closeness") },
+        el("option", { value: "", text: "Choose one" }),
+        (step.closeness || []).map((o) => el("option", { value: o.value, text: o.label })),
+      );
+      closeness.value = item.closeness;
+      const counter = el("span", { class: "muted small", text: `${item.notes.length} / ${max}` });
+      const notes = el("textarea", {
+        id: id("notes"),
+        rows: 4,
+        maxlength: max,
+        placeholder: "What they saw you do, what they can speak to, or when to contact them",
+        oninput: (e) => {
+          item.notes = e.target.value;
+          counter.textContent = `${item.notes.length} / ${max}`;
+          refreshNext();
+        },
+      });
+      notes.value = item.notes;
+      return el(
+        "section",
+        { class: "experience", "aria-labelledby": id("head") },
+        el(
+          "div",
+          { class: "experience-head" },
+          el("h2", { id: id("head"), text: `Reference ${n}` }),
+          el("span", { class: "spacer" }),
+          items.length > 1
+            ? el("button", {
+                type: "button",
+                class: "link",
+                text: "Remove",
+                "aria-label": `Remove reference ${n}`,
+                onclick: () => {
+                  items.splice(items.indexOf(item), 1);
+                  redraw();
+                },
+              })
+            : null,
+        ),
+        line("name", "Name", "e.g. Dana Reyes", "text", true),
+        line("relation", "How you know them", "e.g. My manager for two years, professor, or client", "text", true),
+        el("p", { class: "muted small", text: "Give an email, a phone number, or both." }),
+        line("email", "Email", "dana@example.com", "email"),
+        line("phone", "Phone", "555-555-0100", "tel"),
+        line("role", "Their role (optional)", "e.g. Engineering Manager"),
+        line("company", "Their company or organization (optional)", "e.g. Acme Robotics"),
+        field("closeness", "How well you know them (optional)", closeness),
+        field("notes", "Anything else about them (optional)", el("div", { class: "textbox" }, notes, counter)),
+      );
+    }
+
+    function draw() {
+      fill(
+        box,
+        ...items.map(card),
+        el("button", {
+          type: "button",
+          class: "add-experience",
+          text: "Add another reference",
+          disabled: items.length >= limit,
+          onclick: () => {
+            items.push(read({}));
+            redraw(`#ref-${items.length - 1}-name`);
+          },
+        }),
+      );
+    }
+
+    draw();
+    return {
+      body: box,
+      value: () =>
+        items
+          .filter((x) => !blankItem(x))
+          .map((x) => Object.fromEntries(KEYS.map((k) => [k, x[k].trim()]).filter(([, text]) => text))),
+      valid: () => items.every((x) => blankItem(x) || complete(x)),
+    };
+  }
+
   const SCREENS = {
     multi: multiScreen,
     single: singleScreen,
@@ -1448,6 +1564,7 @@
     text: textScreen,
     rank: rankScreen,
     experiences: experiencesScreen,
+    references: referencesScreen,
   };
 
   // --- the job pull, shown while ranking priorities and on the summary ---
@@ -1713,7 +1830,7 @@
     ["You", ["personal", "education", "links"]],
     ["The work", ["fields", "titles", "experience", "workplace", "location"]],
     ["Employers", ["company_types", "companies"]],
-    ["Experiences and style guides", ["experiences", "resume", "cover_letter"]],
+    ["Experiences and style guides", ["experiences", "resume", "cover_letter", "references"]],
     ["Eligibility and priorities", ["authorization", "priorities", "causes", "extra"]],
   ];
   const COMPANIES_SHOWN = 12;
@@ -1964,6 +2081,23 @@
               shown.length ? tags(shown) : null,
             );
           }),
+        );
+      }
+      case "references": {
+        const list = (Array.isArray(v) ? v : []).filter((x) => x && typeof x === "object" && x.name);
+        if (!list.length) return quiet("None added");
+        return el(
+          "div",
+          { class: "summary-experiences" },
+          list.map((x) =>
+            el(
+              "div",
+              { class: "summary-experience" },
+              el("strong", { text: x.name }),
+              el("span", { class: "muted small", text: [x.relation, x.role, x.company].filter(Boolean).join(" · ") }),
+              el("span", { class: "muted small", text: [x.email, x.phone].filter(Boolean).join(" · ") }),
+            ),
+          ),
         );
       }
       case "fields": {
