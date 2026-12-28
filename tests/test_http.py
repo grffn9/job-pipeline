@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import io
 import threading
 import urllib.error
 from http.client import InvalidURL
@@ -137,28 +138,88 @@ def test_requests_to_a_workday_site_are_spaced_and_other_hosts_never_wait(clock)
     assert asked == [0, 1.5, 1.5, 1.5]
 
 
+class Workday:
+    """Answers each request with the next of statuses, then the last one for good."""
+
+    def __init__(self, clock, monkeypatch, *statuses, retry_after=None):
+        self.statuses, self.clock, self.asked = list(statuses), clock, []
+        self.headers = {"Retry-After": retry_after} if retry_after else {}
+        monkeypatch.setattr(http, "_opener", lambda: self)
+
+    def open(self, req, timeout):
+        self.asked.append(self.clock.now)
+        status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        if status != 200:
+            raise urllib.error.HTTPError(req.full_url, status, "", self.headers, None)
+        reply = io.BytesIO(b"{}")
+        reply.headers, reply.geturl = {}, lambda: req.full_url
+        return reply
+
+    @property
+    def waits(self):
+        return [b - a for a, b in zip(self.asked, self.asked[1:], strict=False)]
+
+
 @pytest.mark.parametrize(
-    ("retry_after", "pauses"), [(None, [15, 30]), ("40", [40, 40]), ("9999", [60, 60])]
+    ("retry_after", "waits"),
+    [(None, [3, 6, 15, 30, 60]), ("40", [40, 40, 40, 40, 60]), ("9999", [60] * 5)],
 )
-def test_a_429_holds_the_whole_workday_site_before_the_next_try(
-    clock, monkeypatch, retry_after, pauses
+def test_429s_in_a_row_hold_the_whole_workday_site_longer_each_time(
+    clock, monkeypatch, retry_after, waits
 ):
-    asked = []
-
-    class Opener:
-        def open(self, req, timeout):
-            asked.append(clock.now)
-            headers = {"Retry-After": retry_after} if retry_after else {}
-            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", headers, None)
-
-    monkeypatch.setattr(http, "_opener", Opener)
+    site = Workday(clock, monkeypatch, 429, retry_after=retry_after)
     with pytest.raises(http.FetchError) as e:
         http.post_json(WORKDAY, {})
     assert e.value.status == 429
-    assert [b - a for a, b in zip(asked, asked[1:], strict=False)] == pauses
-    held = clock.now
-    http._spacing.wait(WORKDAY)  # another request there waits too
-    assert clock.now > held
+    assert site.waits == waits
+
+
+def test_a_429_holds_other_requests_to_the_site_too(clock, monkeypatch):
+    http._spacing.blocked(WORKDAY, None)
+    assert http._spacing.wait(WORKDAY)
+    assert clock.now == 103
+
+
+def test_a_lone_429_from_workday_costs_a_short_wait_each_time(clock, monkeypatch):
+    site = Workday(clock, monkeypatch, 429, 200, 429, 200)
+    for _ in range(2):
+        assert http.get_json(WORKDAY) == {}
+    assert site.waits == [3, 1.5, 3]
+
+
+def test_a_link_check_outlasts_more_429s_than_its_own_retries(clock, monkeypatch):
+    site = Workday(clock, monkeypatch, 429, 429, 429, 200)
+    assert http.get_page(WORKDAY, retries=2).html == "{}"
+    assert len(site.asked) == 4
+
+
+def test_a_workday_site_that_blocks_everything_fails_at_once_until_it_answers(clock, monkeypatch):
+    tries = http.BLOCKED_TRIES
+    site = Workday(clock, monkeypatch, *[429] * (tries + 1), 200, 429, 200)
+
+    def refused():
+        with pytest.raises(http.FetchError) as e:
+            http.get_json(WORKDAY)
+        assert e.value.status == 429
+        return len(site.asked)
+
+    assert refused() == tries
+    since = clock.now
+    assert refused() == tries  # still held: not asked, and no wait
+    assert clock.now == since
+    clock.sleep(60)
+    assert refused() == tries + 1  # one try once the hold is over
+    clock.sleep(60)
+    http.get_json(WORKDAY)
+    http.get_json(WORKDAY)  # answered since, so a 429 is tried again
+    assert len(site.asked) == tries + 4
+
+
+def test_another_hosts_429s_are_retried_as_before(clock, monkeypatch):
+    site = Workday(clock, monkeypatch, 429)
+    with pytest.raises(http.FetchError):
+        http.get_json("https://a.example/")
+    assert site.waits == [2, 4]
 
 
 def test_get_text_requests_gzip_and_returns_the_decoded_page(site):
