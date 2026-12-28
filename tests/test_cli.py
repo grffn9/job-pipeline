@@ -20,6 +20,7 @@ from job_pipeline import (
     llm,
     onboarding,
     router,
+    ui,
 )
 from job_pipeline.comp import Pay
 from job_pipeline.companies import load_sources, parse_checklist
@@ -316,7 +317,7 @@ def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monke
         "## AI\n- [x] Acme\n- [ ] Zeta\n\n## Added in Setup\n- [ ] Orbit\n"
     )
     out = capsys.readouterr().out
-    assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
+    assert "Added or updated Zeta in" in out and str(volume / "sources.yaml") in out
     assert str(volume / "companies.md") in out
 
 
@@ -1144,7 +1145,7 @@ def survey_in(folder):
     store.answer("personal", SURVEY_BASICS)
     store.answer("links", {"github": "https://github.com/ada"})
     store.answer("priorities", ["pay", "location", "benefits", "growth", "balance", "mission",
-                                "stability", "culture", "titles", "size", "fit"])  # fmt: skip
+                                "stability", "culture", "size", "fit"])  # fmt: skip
     return store
 
 
@@ -1159,7 +1160,6 @@ def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
     assert from_survey(tmp_path) == 0
     assert load_prefs(tmp_path / "prefs.yaml").rank == (
         "comp", "location", "benefits", "growth", "balance", "mission", "stability", "culture",
-        "title",
         "size",
         "fit",
         "fde",
@@ -3801,9 +3801,13 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
         acme_id = next(r["id"] for r in db.list() if r["company"] == "Acme")
         db.remove(acme_id, "2026-11-20")
     capsys.readouterr()
-    assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
+    summary = project / "scan.summary.json"
+    args = ("scan", "--db", str(db_path), "--rescan", "--summary", str(summary))
+    assert run(project, *args) == 0
     out = capsys.readouterr().out
     assert "0 new jobs, 1 removed job left out" in out
+    saved = {c["name"]: c for c in ui.scan_summary(summary)["companies"]}
+    assert (saved["Acme"]["was_removed"], saved["Zeta"]["was_removed"]) == ([acme_id], [])
     with JobDB(db_path) as db:
         assert all(r["company"] != "Acme" for r in db.list())
 

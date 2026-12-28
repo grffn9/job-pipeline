@@ -56,6 +56,14 @@ def test_a_scan_keeps_the_jobs_it_left_out_for_their_link_until_the_next(tmp_pat
     assert "left_out" not in book.entry("Acme")["scan"]
 
 
+def test_a_scan_keeps_the_removed_jobs_it_skipped_until_the_next(tmp_path):
+    book = CompanyBook(tmp_path, clock=lambda: 1.0)
+    book.record_scan("Acme", {"state": "done", "jobs": 2, "was_removed": [4, 9, 4, "x", True]})
+    assert CompanyBook(tmp_path).entry("Acme")["scan"]["was_removed"] == [4, 9]
+    book.record_scan("Acme", {"state": "done", "jobs": 1})
+    assert "was_removed" not in book.entry("Acme")["scan"]
+
+
 def test_removing_a_company_waits_for_what_is_being_saved_for_it(tmp_path):
     book = CompanyBook(tmp_path)
     book.survey.answer("companies", [{"name": "Acme"}, {"name": "Zeta"}])

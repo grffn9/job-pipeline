@@ -173,36 +173,63 @@ def _source_blocks(text: str) -> dict[str, str]:
     return {name: "".join(lines[start:end]) for name, (start, end) in _source_spans(lines).items()}
 
 
+def _board_now_read(mine: dict, theirs: dict) -> bool:
+    """Whether mine has an AI browse the careers site that theirs reads through its board."""
+    site = mine.get("careers_url")
+    return (
+        mine.get("source") == "llm"
+        and theirs.get("source") not in (None, "", "llm", "none")
+        and bool(site)
+        and site == theirs.get("careers_url")
+    )
+
+
 def merge_sources(text: str, seed: str) -> tuple[str, list[str], list[str]]:
     """The sources.yaml text with every company the seed text maps and it lacks (names compared
     ignoring case) appended, each with the comment above it in the seed; nothing already in text
-    changes, its comments included. Returns the text, the names added, and the names both map
+    changes, its comments included, but a company text has an AI browse (`source: llm`) whose
+    same careers_url the seed now reads through its board: that entry becomes the seed's.
+    Returns the text, the names added or changed so, and the names both map
     differently (text's mapping is the one kept). Raises ValueError for a text that isn't a
     mapping of companies, or a merge that wouldn't read back."""
     mine, theirs = _source_map(text, "the copy"), _source_map(seed, "the seed")
     lowered = {k.lower(): v for k, v in mine.items()}
     added = [k for k in theirs if k.lower() not in lowered]
+    now_read = {m: k for m, v in mine.items() for k, w in theirs.items()
+                if m.lower() == k.lower() and _board_now_read(v or {}, w or {})}  # fmt: skip
     conflicts = [next(m for m in mine if m.lower() == k.lower())
                  for k, v in theirs.items()
-                 if k.lower() in lowered and (lowered[k.lower()] or {}) != (v or {})]  # fmt: skip
-    if not added:
+                 if k.lower() in lowered and (lowered[k.lower()] or {}) != (v or {})
+                 and k not in now_read.values()]  # fmt: skip
+    if not added and not now_read:
         return text, [], conflicts
     blocks = _source_blocks(seed)
-    out = text
-    for name in added:
+
+    def seed_block(name: str) -> str:
         block = blocks.get(name)
         if block is None or _source_map(block, name).get(name) != theirs[name]:
             block = yaml.safe_dump({name: theirs[name]}, sort_keys=False, allow_unicode=True,
                                    width=1000)  # fmt: skip
-        block = block if block.endswith("\n") else block + "\n"
+        return block if block.endswith("\n") else block + "\n"
+
+    out = text
+    for old, name in now_read.items():
+        lines = out.splitlines(keepends=True)
+        if old not in (spans := _source_spans(lines)):
+            raise ValueError(f"can't find {old}'s entry to update")
+        start, end = spans[old]
+        lines[start:end] = [seed_block(name)]
+        out = "".join(lines)
+    for name in added:
+        block = seed_block(name)
         lead = "" if not out or out.endswith("\n\n") else ("\n" if out.endswith("\n") else "\n\n")
         out = f"{out}{lead}{block}"
     merged = _source_map(out, "the merged copy")
-    if any(merged.get(k) != v for k, v in mine.items()) or any(
-        merged.get(k) != theirs[k] for k in added
+    if any(merged.get(k) != v for k, v in mine.items() if k not in now_read) or any(
+        merged.get(k) != theirs[k] for k in [*added, *now_read.values()]
     ):  # never save a broken file
         raise ValueError("the merged sources didn't read back")
-    return out, added, conflicts
+    return out, [*added, *now_read.values()], conflicts
 
 
 def load_sources(path: Path) -> dict[str, dict]:
@@ -302,6 +329,10 @@ def company_name_from_url(url: str) -> str:
     board = parse_board(text)
     if board is not None and board.source == "amazon":
         return "Amazon"
+    if board is not None and board.source == "ibm":
+        return "IBM"
+    if board is not None and board.source == "google":
+        return "Google"
     if board is not None and (key := _BOARD_NAME_KEYS.get(board.source)):
         val = str(board.params.get(key) or "")
         label = val.split(".", 1)[0] if key == "domain" else val

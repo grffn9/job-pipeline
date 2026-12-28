@@ -35,6 +35,8 @@
 // ticks it there (for {press: "restore-selected"}), {removeLink: id}
 // presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
 // on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
+// "restore-skipped" presses the last scan summary's button for the matches it skipped as removed
+// (a company's own is {company, do: "restore-skipped"});
 // {boardLink: url} submits the Job board link dialog (opened with {company, do: "board-link"}).
 // `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
@@ -42,7 +44,8 @@
 // key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
 // (each row's touch move buttons: {id: {upLabel, downLabel, upDisabled, downDisabled}};
 // {click: "move-up" | "move-down", id} presses one).
-// Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
+// Columns: {drag: key, drop: key, half: "left" | "right"} drags one column's header onto that
+// half of another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
 // menu, {headerKey: key, hit, shift} presses the key hit (with Shift) on that column's focused sort
@@ -810,8 +813,9 @@ async function main() {
       const to = head(action.drop);
       const dataTransfer = transfer();
       from.fire("dragstart", { dataTransfer });
-      to.fire("dragover", { dataTransfer });
-      to.fire("drop", { dataTransfer });
+      const at = { clientX: action.half === "right" ? 75 : 25 };
+      to.fire("dragover", { dataTransfer, ...at });
+      to.fire("drop", { dataTransfer, ...at });
       from.fire("dragend", { dataTransfer });
     } else if (action.select) {
       querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
@@ -839,6 +843,8 @@ async function main() {
       const box = [...node("more-list").walk()].find((n) => n.tag === "input" && n.attrs["data-name"] === action.untickMore);
       box.checked = false;
       box.fire("change");
+    } else if (action === "restore-skipped") {
+      node("scan-summary").querySelector("button.restore-skipped").fire("click");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
     } else if (action.tick) {

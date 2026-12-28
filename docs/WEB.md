@@ -22,13 +22,14 @@ The page has three tabs:
   Until every question is answered or skipped it is the only tab: Jobs, Companies and Download
   my data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
-  stored property as a column (status, category, title fit, where, pay, effort, benefits,
+  stored property as a column (status, category, where, pay, effort, benefits,
   culture, growth, mission, fit, balance, job security, materials, essays, locations, variants, notes,
-  …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
+  …). Click a header to sort (Where sorts by how well the
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
   status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
-  left or right, show a hidden column again or reset the columns; or drag a header onto another to
-  swap the two. Resize the table as in a spreadsheet: drag the right edge of a column's header
+  left or right, show a hidden column again or reset the columns; or drag a header onto the left or
+  right half of another to put its column on that side; the others move over and keep their order.
+  Resize the table as in a spreadsheet: drag the right edge of a column's header
   (Apply's too) to make it narrower or wider, or double-click that edge to fit its contents; a
   column's menu has Fit to contents and Column width… as well. Drag the bottom edge of a row's
   number to change its height, and its text wraps onto the lines that fit; dragging a ticked row
@@ -88,7 +89,7 @@ company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year`)
 workplace, clearance, deadline, locations, countries, essays and the benefits, culture, growth,
 mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
 opens a checklist of documents, each with an "optional" tick. What the table works out from them
-(rank, where, effort, title fit, similar to, filtered out) follows the change, and a later scan
+(rank, where, effort, similar to, filtered out) follows the change, and a later scan
 never undoes a correction, even one you cleared. Corrected cells are marked with a corner marker
 and a "Corrected by you" tooltip; right-click one (or select it and press **Let scans update
 this again**) to clear that mark so future scans can fill or merge the field again. What identifies the job and what job-pipeline
@@ -505,8 +506,8 @@ The questions, in order:
 3. **Field or industry**: pick any number, or add your own.
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title. Then put
-   the titles you picked in order (drag them, or use the arrows), the one you want most first:
-   the job title fit priority ranks jobs by this order. An AI also drafts other ways employers
+   the titles you picked in order (drag them, or use the arrows), the one you want most first.
+   An AI also drafts other ways employers
    write each title, which scans match too: the Profile page lists them under the titles, where
    you can remove one, add your own (up to 10 a title) or have the AI draft a title's list again.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
@@ -552,11 +553,11 @@ The questions, in order:
     also rates your stored jobs' mission fit against the new causes in the background when the
     account has AI, except jobs you've started on or whose mission score you corrected.
 17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
-    job security, team and culture, job title fit, company size and fit with your experience
+    job security, team and culture, company size and fit with your experience
     into your order. A priorities answer saved before one of these was asked keeps its order,
     with the new one last.
 
-While you rank your priorities, the companies you kept are scanned in the background and their
+While you first rank your priorities, the companies you kept are scanned in the background and their
 matching postings are added to the job table; each company's row shows how many jobs it added,
 or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
@@ -565,12 +566,15 @@ the companies you kept, each through its `sources.yaml` board, never the server'
 (`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
 no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
 tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
-the reason, and how many jobs were left out for their link, and updates each company's Status
-(`scan --summary PATH` writes the same as JSON, each company's left-out jobs as `left_out`).
+the reason, and how many jobs were left out for their link, and updates each company's Status.
+It also says how many matches it skipped because you removed those jobs earlier, with a
+**Restore N jobs** button that puts them all back; each company's row has the same for its own.
+Jobs rated too far from your experience aren't counted. (`scan --summary PATH` writes the same as
+JSON, each company's left-out jobs as `left_out` and the skipped jobs' ids as `was_removed`.)
 Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
 looks for the AI/ML roles as before. Your pay, location, benefits,
-career growth, work-life balance, team and culture, mission, job security, and job title fit
-priorities
+career growth, work-life balance, team and culture, mission, job security, company size
+and fit priorities
 determine the supported ranking keys. Packets started from the page are built from your
 Profile, with your other answers as prompt context. Each resume is written from your experiences
 (the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
@@ -620,7 +624,7 @@ any answer after that, or commute tiers drafted later, updates them):
   from your job titles in your order, and `rank` from your priorities: pay is `comp`, location
   and commute is `location`, benefits is `benefits`, career growth is `growth`, work-life
   balance is `balance`, team and culture is `culture`, mission and impact is `mission`, job
-  security is `stability`, job title fit is `title`, company size is `size`, fit with your
+  security is `stability`, company size is `size`, fit with your
   experience is `fit`, in your order,
   ahead of whatever the file already ranks (`fde` by default). `company_types` gets your company
   types in your order, and `employer_types` the kind each listed company was drafted as. `filters.workplace` gets the ways of working you picked, so

@@ -191,7 +191,9 @@ survive rebuilds; instead, every start merges in what the repo added since:
 
 - A company the repo's `sources.yaml` maps and the volume's copy lacks is appended to it, with
   the comment above it in the repo. The copy's own comments and entries stay as they are.
-- A company both files map differently keeps the volume's mapping, and the start log names it
+- A company the volume's copy has an AI browse (`source: llm`), and the repo now reads through a
+  job board with the same `careers_url`, takes the repo's entry.
+- Any other company both files map differently keeps the volume's mapping, and the start log names it
   (`Kept /data/sources.yaml's own mapping for ...`). To take the repo's mapping, delete that
   company's entry from the volume's copy and restart `app`.
 - A company the repo's `companies.md` lists and the volume's checklist lacks is added unticked

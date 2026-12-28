@@ -1,5 +1,5 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-mission, fit, balance, stability, title, size), shared by scan and list. Titles and experience
+mission, fit, balance, stability, size), shared by scan and list. Titles and experience
 levels come from the person's prefs for any occupation, not just AI/ML or early-career roles."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import re
 from . import balance, benefits, culture, dedup, fit, growth, llm, location, stability
 from .comp import Pay
 from .db import norm, parse_date
-from .match import ACCEPTED_LEVELS, Target
+from .match import ACCEPTED_LEVELS
 from .models import Job, category_priority
 from .prefs import COMPANY_TYPE_LABELS, Prefs
 
@@ -23,7 +23,16 @@ _MATERIAL_EFFORT = {
     "portfolio": 1,
 }
 # Extra work the application form itself costs: long multi-page forms, or a form we never saw.
-_SOURCE_EFFORT = {"workday": 2, "oracle_hcm": 1, "amazon": 1, "llm": 1, "manual": 1}
+_SOURCE_EFFORT = {
+    "workday": 2,
+    "oracle_hcm": 1,
+    "amazon": 1,
+    "ibm": 1,
+    "phenom": 1,
+    "google": 1,
+    "llm": 1,
+    "manual": 1,
+}
 # Each required essay on a read application form costs 1, up to this much in all.
 MAX_ESSAY_EFFORT = 4
 # Where a job with no benefits signal (score 0: the posting lists none) ranks: midway between the
@@ -187,18 +196,6 @@ def _pay(rec: dict) -> Pay | None:
     return pay
 
 
-def title_fit(rec: dict, titles: tuple[str, ...]) -> int:
-    """Which of titles (most wanted first) the row fits, as its index; len(titles) for none.
-
-    A row fits the title the AI classified it as (its category names one of titles) and the
-    first title whose every word is in the posting's title, whichever is wanted more."""
-    by_name = {t.lower(): i for i, t in enumerate(titles)}
-    fits = [by_name.get(str(rec.get("category") or "").strip().lower(), len(titles))]
-    if hit := Target(titles).title_match(str(rec.get("title") or "")):
-        fits.append(titles.index(hit))
-    return min(fits)
-
-
 def level_fit(rec: dict, prefs: Prefs) -> int:
     """How well the row's classified level (intern, entry, mid, senior, lead) fits
     prefs.experience_level, lower is better: 0 a level it accepts, 1 a level not known, 2 any
@@ -252,8 +249,6 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-_balance(rec))
         elif key == "stability":  # stable first, temporary last, no signal between
             parts.append(-stability.read(rec.get("stability")))
-        elif key == "title":  # no titles: every row ties; then the level asked for, if any
-            parts.append(title_fit(rec, prefs.titles))
         elif key == "size":
             parts.append(size_fit(rec, prefs))
     if prefs.experience_level not in ("", "any"):
@@ -313,16 +308,13 @@ def similar_to(rows: list[dict]) -> dict[int, int]:
 
 
 def summary(rec: dict, prefs: Prefs) -> dict:
-    """What a listing shows: where (the winning place, or the bucket), pay, effort, the prefs
-    title the job fits ("" for none) and the employer's kind of company in short ("" when
-    unknown)."""
+    """What a listing shows: where (the winning place, or the bucket), pay, effort
+    and the employer's kind of company in short ("" when unknown)."""
     best = verdict(rec, prefs)
     pay = _pay(rec)
-    index = title_fit(rec, prefs.titles)
     return {
         "where": best.reason or best.bucket,
         "pay": f"${int(pay.annual_min / 1000 + 0.5)}K" if pay else "",
         "effort": _effort(rec),
-        "title_fit": prefs.titles[index] if index < len(prefs.titles) else "",
         "size": COMPANY_TYPE_LABELS.get(prefs.type_of(str(rec.get("company") or "")), ""),
     }

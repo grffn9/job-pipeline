@@ -14,7 +14,7 @@ import sys
 import time
 import webbrowser
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
@@ -278,7 +278,7 @@ def cmd_scan(args) -> int:
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
-                    outcomes.done(c, len(res.matches), res.link_left_out())
+                    outcomes.done(c, len(res.matches), res.link_left_out(), notes=res.notes)
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
@@ -300,7 +300,9 @@ def cmd_scan(args) -> int:
                 totals["added"] += added.added
                 totals["removed"] += added.removed
                 updated.extend(added.updated)
-                outcomes.done(c, len(res.matches), res.link_left_out())
+                outcomes.done(
+                    c, len(res.matches), res.link_left_out(), added.was_removed, res.notes
+                )
                 if not args.no_tick:
                     try:
                         tick(Path(args.companies), c.name)
@@ -340,8 +342,9 @@ class ScanOutcomes:
     """How each company of a scan went, for --summary: a JSON file of each one's outcome in
     the order they were chosen (name, state: "done" | "skipped" | "failed", jobs, message, as
     onboarding.outcome gives a pull's, without server paths, and left_out: the jobs a done
-    scan left out for their link, scan.Result.link_left_out) and how many companies were
-    scanned, skipped and failed. Nothing is written without a path."""
+    scan left out for their link, scan.Result.link_left_out, and was_removed: the ids of the
+    jobs it matched but skipped because the person removed them, db.AddResult.was_removed) and
+    how many companies were scanned, skipped and failed. Nothing is written without a path."""
 
     def __init__(self, path: str | None, names: list[str]):
         self._path = Path(path) if path else None
@@ -355,6 +358,7 @@ class ScanOutcomes:
         jobs: int | None,
         message: str,
         left_out: list[dict] | None = None,
+        was_removed: list[int] | None = None,
     ) -> None:
         self._found[company.name] = {
             "name": company.name,
@@ -363,11 +367,19 @@ class ScanOutcomes:
             "source": (company.source or None) if state != "skipped" else None,
             "message": redact.paths(message),
             "left_out": onboarding.left_out(left_out or []),
+            "was_removed": onboarding.was_removed(was_removed),
         }
 
-    def done(self, company: Company, jobs: int, left_out: list[dict] | None = None) -> None:
-        message = f"{jobs} job" if jobs == 1 else f"{jobs} jobs"
-        self._keep(company, "done", jobs, message, left_out)
+    def done(
+        self,
+        company: Company,
+        jobs: int,
+        left_out: list[dict] | None = None,
+        was_removed: list[int] | None = None,
+        notes: Iterable[str] = (),
+    ) -> None:
+        message = onboarding.scan_message(jobs, notes)
+        self._keep(company, "done", jobs, message, left_out, was_removed)
 
     def skipped(self, company: Company) -> None:
         self._keep(company, "skipped", None, "no job board on file yet")
@@ -586,7 +598,7 @@ def _merge_data_file(var: str, target: Path, seed: Path) -> None:
         _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
         return
     if added:
-        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+        _print(f"Added or updated {', '.join(added)} in {target} from {seed} ({var})")
     if conflicts:
         _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
                f"differently ({var})")  # fmt: skip
@@ -2359,9 +2371,10 @@ def _ui_workspace(
             company, backend, prefs, target=target, culture_book=book, background=background
         )
 
-    def save(matches: list) -> None:
+    def save(matches: list) -> list[int]:
+        """Save a scan's matches; the ids of the removed jobs among them, which it skipped."""
         with JobDB(paths.db, create=True, timeout=DB_TIMEOUT) as db:
-            db.add(matches, date.today().isoformat())
+            return db.add(matches, date.today().isoformat()).was_removed
 
     sources = Path(args.sources).resolve()
     own_companies = paths.onboarding / "companies.md"

@@ -181,25 +181,6 @@ def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
     assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
-def test_job_rows_rank_by_title_fit_and_show_the_title_each_job_fits(tmp_path):
-    with JobDB(tmp_path / "jobs.db") as db:
-        db.add(
-            [
-                Job("Acme", "Data Analyst", "https://a/1"),
-                Job("Beta", "AI Engineer", "https://b/1"),
-                Job("Cora", "Research Engineer II", "https://c/1"),
-            ],
-            "2026-11-14",
-        )
-        rows = db.list()
-    prefs = Prefs(rank=("title",), titles=("Research Engineer", "AI Engineer"))
-    got = ui.job_rows(rows, prefs, tmp_path)
-    assert [r["company"] for r in got] == ["Cora", "Beta", "Acme"]
-    assert [r["title_fit"] for r in got] == ["Research Engineer", "AI Engineer", ""]
-    assert [r["title_fit_sort"] for r in got] == [1, 2, None]  # the page sorts by this
-    assert ("title_fit", "Title fit") in [(c["key"], c["label"]) for c in ui.COLUMNS]
-
-
 def test_job_rows_show_each_employers_company_size_and_sort_it_by_your_company_types(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         names = ("Acme", "Beta", "Cora", "Dune", "Echo")
@@ -267,8 +248,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort",
-                 "size_sort"}  # fmt: skip
+    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "size_sort"}
     # position: the order the rows show in
     not_shown = {"can_apply", "can_open", "started", "position"}
     # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials),
@@ -1187,6 +1167,17 @@ def test_company_rows_list_the_jobs_the_last_scan_left_out_less_ones_since_added
     assert rows["Zeta"]["left_out"] == [] and rows["Other"]["left_out"] == []
 
 
+def test_company_rows_list_the_removed_matches_the_last_scan_skipped_less_ones_restored():
+    scan = {"state": "done", "jobs": 3, "message": "3 jobs", "at": 1.0, "was_removed": [4, 5, 6]}
+    book = {n: {"notes": "", "scan": scan} for n in ("acme", "off")}
+    rows = by_name(ui.company_rows(
+        [company("Acme"), company("Off", selected=False)], book, [job_row("Other")], {},
+        removed=[{"id": 4}, {"id": 6}, {"id": 99}],
+    ))  # fmt: skip
+    assert rows["Acme"]["was_removed"] == [4, 6]
+    assert rows["Off"]["was_removed"] == [] and rows["Other"]["was_removed"] == []
+
+
 def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
     rows = ui.company_rows(
         [company("Listed")],
@@ -1533,6 +1524,19 @@ def test_a_rescan_shows_the_jobs_it_left_out_until_one_is_added_anyway(site):
     body = {"company": "Acme", "title": "Robotics Researcher", "url": "https://example.com/jobs/7"}
     assert post(site, "/api/add", body)[0] == 201  # Add anyway
     assert companies_of(site)["Acme"]["left_out"] == gone[1:]
+
+
+def test_a_rescan_offers_the_removed_matches_it_skipped_until_they_are_restored(site):
+    list_companies(site)
+    ids = [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"] if j["company"] == "Acme"][:2]
+    assert post(site, "/api/jobs/remove", {"ids": ids})[0] == 200
+    site.rescan.results["Acme"] = {"state": "done", "jobs": 2, "message": "2 jobs",
+                                   "was_removed": ids}  # fmt: skip
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 202
+    assert site.ws.company_scans.wait_idle(10)
+    assert companies_of(site)["Acme"]["was_removed"] == ids
+    assert post(site, "/api/jobs/restore", {"ids": ids[:1]})[0] == 200
+    assert companies_of(site)["Acme"]["was_removed"] == ids[1:]
 
 
 def test_the_companies_api_lists_the_surveys_companies_with_their_jobs(site):
@@ -2633,7 +2637,7 @@ def test_columns_say_how_each_correctable_field_is_edited():
     assert spec["deadline"]["kind"] == "date"
     assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
     assert spec["culture"]["kind"] == "choice"
-    for key in ("rank", "id", "effort", "where", "title_fit", "size", "job_id", "source",
+    for key in ("rank", "id", "effort", "where", "size", "job_id", "source",
                 "scan_date", "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
 
@@ -2668,7 +2672,7 @@ def test_a_job_moved_to_a_survey_title_ranks_with_that_title(site):
     assert status == 200
     job = data["job"]
     assert job["category"] == "Auditor"  # as the survey spells it
-    assert job["title_fit"] == "Auditor" and job["edited"] == ["category"]
+    assert job["edited"] == ["category"]
     assert stored(site, site.ids.ready)["category"] == "Auditor"
     # An AI category is still a choice, and a name on neither list is not.
     assert post(site, "/api/update", {"id": site.ids.ready, "category": "FDE"})[0] == 200
@@ -8518,14 +8522,20 @@ def column_item(page, key: str, text: str) -> None:
     page.wait_for_selector("#column-menu", state="hidden")
 
 
-def html5_drag(page, source: str, target: str) -> None:
-    """Drag source onto target with the HTML5 drag events app.js listens for, sharing one
-    DataTransfer. Playwright's mouse drag starts a native drag instead, which never finishes
-    between two headers in headless Chrome on macOS and hung the suite there."""
+def html5_drag(page, source: str, target: str, across: float) -> None:
+    """Drag source onto target, that share of the way across it (0 to 1), with the HTML5 drag
+    events app.js listens for, sharing one DataTransfer. Playwright's mouse drag starts a native
+    drag instead, which never finishes between two headers in headless Chrome on macOS and hung
+    the suite there."""
     data = page.evaluate_handle("() => new DataTransfer()")
     page.dispatch_event(source, "dragstart", {"dataTransfer": data})
-    page.dispatch_event(target, "dragover", {"dataTransfer": data})
-    page.dispatch_event(target, "drop", {"dataTransfer": data})
+    x = page.eval_on_selector(
+        target,
+        "(t, f) => { const b = t.getBoundingClientRect(); return b.left + b.width * f; }",
+        across,
+    )
+    page.dispatch_event(target, "dragover", {"dataTransfer": data, "clientX": x})
+    page.dispatch_event(target, "drop", {"dataTransfer": data, "clientX": x})
     page.dispatch_event(source, "dragend", {"dataTransfer": data})
 
 
@@ -8534,23 +8544,23 @@ def saved_layout(site) -> dict:
     return ColumnPrefs(site.onboarding).load()
 
 
-def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
+def test_dragging_a_header_puts_its_column_between_two_others(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
     a, b = shown[1], shown[3]
     assert page.get_attribute(f"#grid th[data-key='{a}']", "draggable") == "true"
-    html5_drag(page, f"#grid th[data-key='{a}']", f"#grid th[data-key='{b}']")
-    swapped = [b if k == a else a if k == b else k for k in shown]
+    html5_drag(page, f"#grid th[data-key='{a}']", f"#grid th[data-key='{b}']", across=0.75)
+    moved = [shown[0], shown[2], b, a, *shown[4:]]
     page.wait_for_function(
         "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
         ".map(t => t.dataset.key).join() === keys.join()",
-        arg=swapped,
+        arg=moved,
     )
-    assert header_keys(page) == swapped
-    wait_for(lambda: saved_layout(site)["order"] == swapped)  # kept with the account
+    assert header_keys(page) == moved
+    wait_for(lambda: saved_layout(site)["order"] == moved)  # kept with the account
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
-    assert header_keys(page) == swapped
+    assert header_keys(page) == moved
     column_item(page, a, "Reset columns")
     assert header_keys(page) == shown
     wait_for(lambda: saved_layout(site) == {"order": [], "hidden": []})
@@ -8699,7 +8709,27 @@ def test_a_cell_of_a_resized_row_is_still_edited_in_place(site, browser):
     assert page.inner_text(cell) == "called Jane"
 
 
-def test_the_column_menus_move_right_swaps_a_column_with_its_neighbour(site, browser):
+def test_dragging_a_header_marks_the_edge_its_column_would_go_in_at(site, browser):
+    page = jobs_page(site, browser)
+    keys = header_keys(page)
+    source, target = (f"#grid th[data-key='{k}']" for k in (keys[1], keys[3]))
+    data = page.evaluate_handle("() => new DataTransfer()")
+    box = page.eval_on_selector(
+        target, "t => { const b = t.getBoundingClientRect(); return [b.left, b.right]; }"
+    )
+    marked = "() => [...document.querySelectorAll('#grid th')].flatMap(t => [...t.classList])"
+    page.dispatch_event(source, "dragstart", {"dataTransfer": data})
+    page.dispatch_event(target, "dragover", {"dataTransfer": data, "clientX": box[0] + 2})
+    assert [c for c in page.evaluate(marked) if c.startswith("drop-")] == ["drop-before"]
+    page.dispatch_event(target, "dragover", {"dataTransfer": data, "clientX": box[1] - 2})
+    assert [c for c in page.evaluate(marked) if c.startswith("drop-")] == ["drop-after"]
+    page.dispatch_event(target, "dragleave", {"dataTransfer": data})
+    page.dispatch_event(source, "dragover", {"dataTransfer": data})  # nowhere to go: no mark
+    assert [c for c in page.evaluate(marked) if c.startswith("drop-")] == []
+    page.dispatch_event(source, "dragend", {"dataTransfer": data})
+
+
+def test_the_column_menus_move_right_puts_a_column_past_its_neighbour(site, browser):
     page = jobs_page(site, browser)
     before = header_keys(page)
     column_item(page, before[1], "Move right")
@@ -8785,7 +8815,10 @@ def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     shown = header_keys(page)
     a, b = "id", "status"
     at_b = shown.index(b)
-    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    onto = page.locator(f"#grid th[data-key='{b}']")
+    box = onto.bounding_box()
+    right = {"x": box["width"] * 0.75, "y": box["height"] / 2}  # its right half: to go after it
+    page.locator(f"#grid th[data-key='{a}']").drag_to(onto, target_position=right)
     page.wait_for_function(
         "([i, k]) => document.querySelectorAll('#grid thead th[data-key]')[i].dataset.key === k",
         arg=[at_b, a],
@@ -10136,7 +10169,6 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
             "mission",
             "stability",
             "culture",
-            "title",
             "size",
             "fit",
             "fde",

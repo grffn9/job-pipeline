@@ -2,10 +2,10 @@
 
 prefs.yaml gets its home, commute tiers, rank order and job titles from the survey: the basics'
 home, the tiers drafted around it, the priorities mapped onto the rank keys (pay is comp,
-location and commute is location, benefits is benefits, mission and impact is mission, job title
-fit is title, company size is size, then whatever the file already ranks), the job titles in
-the person's order, the company types in their order and the kind each listed company was
-drafted as (company_types and employer_types, for the size key),
+location and commute is location, benefits is benefits, mission and impact is mission,
+company size is size, fit with your experience is fit, then whatever the file already ranks),
+the job titles in the person's order, the company types in their order and the kind each listed
+company was drafted as (company_types and employer_types, for the size key),
 filters.workplace from the ways of working picked, and mission from the causes the person named.
 Priorities no rank key measures yet stay in the answers and are listed
 as not used. The applicant profile gets the name, email, home (city and state, as its location),
@@ -37,7 +37,15 @@ from .onboarding import (
     skills_answered,
     unused_priorities,
 )
-from .prefs import WORKPLACES, Prefs, changing, parse_prefs, read_mapping, write_held
+from .prefs import (
+    RETIRED_RANK_KEYS,
+    WORKPLACES,
+    Prefs,
+    changing,
+    parse_prefs,
+    read_mapping,
+    write_held,
+)
 
 PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "fields",
               "experience_level", "degree", "skills", "certifications", "company_types",
@@ -331,6 +339,11 @@ def _sync(
     # Earlier versions recorded every value in the files, the person's own included, outside
     # "wrote": those records say nothing about who wrote a value, so they are left out.
     ours = store.synced().get("wrote", {})
+    if isinstance(rank := ours.get("prefs", {}).get("rank"), list):
+        # parse_prefs leaves a retired key out of the file's rank, so leave it out of ours too:
+        # else the survey's own rank would read as one the person changed.
+        kept = [k for k in rank if k not in RETIRED_RANK_KEYS]
+        ours = ours | {"prefs": ours["prefs"] | {"rank": kept}}
     result = Result(unused=unused_priorities(answers))
 
     # (file, its changes, the top-level keys to write and to take out, the check the file must

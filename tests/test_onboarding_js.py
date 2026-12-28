@@ -713,6 +713,35 @@ def test_the_setup_screens_never_mention_the_jobs_tab():
     assert "Jobs tab" not in shown["text"] and "Go to Jobs" not in shown["text"]
 
 
+PULL = "/api/onboarding/pull"
+
+
+def test_the_priorities_question_starts_the_pull_while_setting_up():
+    answers = {i: ["x"] for i in IDS if i != "priorities"}
+    shown = run_survey({"*": survey_view(answers, at="priorities"), PULL: IDLE_PULL}, [])
+    assert PULL in [p["path"] for p in shown["posted"]]
+
+
+@pytest.mark.parametrize("label", ["Priorities", "Work authorization", "Causes", "Anything else"])
+@pytest.mark.parametrize("actions", [[], ["submit"]])
+def test_editing_eligibility_or_priorities_on_the_profile_never_pulls_again(label, actions):
+    shown = run_survey(DONE, [f"click:Edit {label}", *actions])
+    assert PULL not in [p["path"] for p in shown["posted"]]
+
+
+def test_priorities_never_answered_still_start_the_pull_from_the_profile():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k != "priorities"}
+    view = survey_view(answers, at=None)
+    shown = run_survey({"*": view, PULL: IDLE_PULL}, ["click:Answer Priorities"])
+    assert PULL in [p["path"] for p in shown["posted"]]
+
+
+def test_a_finished_profile_with_no_pull_points_at_the_companies_tab():
+    shown = run_survey(DONE, [])
+    assert "while you rank your priorities" not in shown["text"]
+    assert "scan them from the Companies tab" in shown["text"]
+
+
 # --- the job pull feeding the Jobs tab as each company finishes ---
 
 
@@ -1260,24 +1289,24 @@ def test_a_newly_picked_title_joins_the_order_last_and_an_unpicked_one_leaves_it
     ]  # fmt: skip
 
 
-def test_an_older_priorities_answer_keeps_its_order_and_adds_job_title_fit_last():
-    older = [p for p, _ in onboarding.PRIORITIES if p != "titles"][::-1]
+def test_an_older_priorities_answer_keeps_its_order_and_adds_a_newer_one_last():
+    older = [p for p, _ in onboarding.PRIORITIES if p != "fit"][::-1]
     answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]} | {"priorities": older}
     shown = run_survey(
         {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL},
         ["submit"],
     )
-    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles"]}
+    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "fit"]}
 
 
-def test_an_older_priorities_answer_adds_job_title_fit_then_company_size_last():
-    older = [p for p, _ in onboarding.PRIORITIES if p not in ("titles", "size", "fit")]
+def test_an_older_priorities_answer_adds_company_size_then_fit_last():
+    older = [p for p, _ in onboarding.PRIORITIES if p not in ("size", "fit")]
     answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]} | {"priorities": older}
     shown = run_survey(
         {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL},
         ["submit"],
     )
-    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles", "size", "fit"]}
+    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "size", "fit"]}
 
 
 # --- experiences: a title, a description, and links and files that show it ---

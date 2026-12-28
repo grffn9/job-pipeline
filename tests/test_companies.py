@@ -171,6 +171,17 @@ def test_merge_sources_appends_repo_entries_the_copy_lacks_with_their_comments()
     assert data["Zeta"] == {"source": "lever", "company": "zeta"}
 
 
+def test_merge_sources_takes_a_board_the_repo_now_reads_in_place_of_ai_browsing():
+    site = "https://acme.example/careers"
+    old = f"# Browsed.\nAcme:\n  source: llm\n  careers_url: {site}\n  hint: Use the search.\n"
+    rest = "\n# Mine.\nZeta:\n  source: lever\n  site: zeta\n"
+    new = f"# Probed OK.\nAcme:\n  source: ibm\n  careers_url: {site}\n"
+    assert merge_sources(old + rest, new) == (new + rest, ["Acme"], [])
+    assert merge_sources(new + rest, new) == (new + rest, [], [])  # the next start: no change
+    elsewhere = old.replace(site, "https://jobs.acme.example")
+    assert merge_sources(elsewhere, new) == (elsewhere, [], ["Acme"])  # the owner's own site
+
+
 def test_merge_sources_with_nothing_new_leaves_the_copy_unchanged():
     assert merge_sources(VOLUME_SOURCES, VOLUME_SOURCES) == (VOLUME_SOURCES, [], [])
     assert merge_sources("", "") == ("", [], [])
@@ -279,6 +290,9 @@ def test_merge_checklist_with_nothing_new_leaves_the_copy_unchanged():
         ("https://eu.jobs.acme.co.uk/openings", "Acme"),
         ("https://jobs.uk.com", "Uk"),
         ("https://acme.bamboohr.com/careers", "Acme"),
+        ("https://careers.ibm.com/careers/JobDetail?jobId=149655", "IBM"),
+        ("https://www.ibm.com/careers/search", "IBM"),
+        ("https://www.google.com/about/careers/applications/jobs/results/", "Google"),
     ],
 )
 def test_company_name_from_a_board_url_is_the_company_not_the_board_site(url, name):

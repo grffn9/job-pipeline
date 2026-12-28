@@ -298,13 +298,15 @@ function orderColumns(columns, order) {
   return columns.map((c) => (placed.has(c.key) ? byKey.get(saved[next++]) : c));
 }
 
-// Swap two columns (shown or hidden), save the order and redraw the table.
-function swapColumns(a, b) {
-  const i = state.columns.findIndex((c) => c.key === a);
-  const j = state.columns.findIndex((c) => c.key === b);
-  if (i < 0 || j < 0 || i === j) return;
-  const cols = [...state.columns];
-  [cols[i], cols[j]] = [cols[j], cols[i]];
+// Put a column "before" or "after" another, as Excel does: the rest, hidden ones too, keep
+// their order. Saves the order and redraws the table, unless the column is already there.
+function moveColumn(key, target, how) {
+  const col = columnOf(key);
+  const cols = state.columns.filter((c) => c.key !== key);
+  const at = cols.findIndex((c) => c.key === target);
+  if (!col || at < 0) return;
+  cols.splice(how === "after" ? at + 1 : at, 0, col);
+  if (cols.every((c, i) => c === state.columns[i])) return;
   state.columns = cols;
   state.layoutOrder = cols.map((c) => c.key);
   saveLayout(state.layoutOrder, [...state.hidden]);
@@ -437,7 +439,6 @@ function sortValue(job, key) {
   if (["benefits", "growth", "mission", "fit"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
-  if (key === "title_fit") return job.title_fit_sort ?? null; // your title order, not A to Z
   if (key === "size") return job.size_sort ?? null; // your company types order; unknown last
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
@@ -959,12 +960,21 @@ function selectAllBox() {
   return box;
 }
 
-// A column's header: press it to sort, drag it onto another header to swap the two, or
-// right-click it for its column menu (hide or move it, show hidden columns).
+// A column's header: press it to sort, drag it onto the left or right half of another header to
+// put it on that side of it, or right-click it for its column menu (hide or move it, show hidden columns).
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
   const back = placed() ? "your order" : "rank order";
+  // Which side of this column the dragged one would go: the half of the header it is over.
+  const side = (e) => {
+    const box = th.getBoundingClientRect();
+    return e.clientX < box.left + box.width / 2 ? "before" : "after";
+  };
+  const mark = (how) => {
+    th.classList.remove("drop-before", "drop-after");
+    if (how) th.classList.add(`drop-${how}`);
+  };
   const th = el(
     "th",
     {
@@ -991,18 +1001,18 @@ function headerCell(col) {
         if (state.dragging === null) return; // not a column: text or a file dragged in
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
-        th.classList.add("over");
+        mark(state.dragging === col.key ? null : side(e));
       },
-      ondragleave: () => th.classList.remove("over"),
+      ondragleave: () => mark(null),
       ondrop: (e) => {
         e.preventDefault();
-        th.classList.remove("over");
+        mark(null);
         const from = state.dragging;
         state.dragging = null;
-        if (from !== null) swapColumns(from, col.key);
+        if (from !== null) moveColumn(from, col.key, side(e));
       },
     },
-    el("span", { class: "col-grip", "aria-hidden": "true", title: "Drag onto another column to swap them", text: "⠿" }),
+    el("span", { class: "col-grip", "aria-hidden": "true", title: "Drag between two columns to move this one there", text: "⠿" }),
     el("button", {
       type: "button",
       class: "sort",
@@ -1306,7 +1316,9 @@ async function restoreJobs(ids) {
       renderRemoved();
     }
     if (state.links && linksOpen()) await refreshLinks(); // a job the check listed is back
-    toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
+    // the Companies tab offers to restore the ones a scan skipped: these are back
+    if (state.companies.some((c) => skippedRemoved(c).some((id) => ids.includes(id)))) await loadCompanies();
+    toast(`Put back ${ids.length > 5 ? plural(ids.length, "job") : which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
   } catch (e) {
     showError(`Couldn't put back ${which}: ${e.message}`);
   }
@@ -1996,8 +2008,8 @@ function openColumnMenu(key, e) {
   const neighbour = shown[at + 1] || shown[at - 1]; // none when it is the only one: Hide is off
   const items = [
     item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true), neighbour?.key),
-    item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
-    item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
+    item("Move left", at <= 0, () => moveColumn(key, shown[at - 1].key, "before")),
+    item("Move right", at < 0 || at >= shown.length - 1, () => moveColumn(key, shown[at + 1].key, "after")),
     item("Fit to contents", at < 0, () => fitColumn(key)),
     item("Column width…", at < 0, () => askWidth(key, col.label)),
   ];
@@ -3646,6 +3658,43 @@ function scanCounts(summary) {
   return parts.join(", ");
 }
 
+// The jobs a scan matched but skipped because the person removed them: c is a company of the
+// Companies tab (the ones still removed) or of a scan's summary (all it skipped).
+function skippedRemoved(c) {
+  return Array.isArray(c.was_removed) ? c.was_removed : [];
+}
+
+function skippedInScan(summary) {
+  return [...new Set((summary.companies || []).flatMap(skippedRemoved))];
+}
+
+function restoreSkippedButton(ids, attrs = {}) {
+  const button = el("button", {
+    type: "button",
+    class: "restore restore-skipped",
+    title: "Put them back on your table as they were",
+    text: `Restore ${plural(ids.length, "job")}`,
+    ...attrs,
+    onclick: async () => {
+      button.disabled = true;
+      await restoreJobs(ids);
+      button.disabled = false; // still there only when it failed
+    },
+  });
+  return button;
+}
+
+// The last scan's line on the matches it skipped as removed, with a button for those still
+// removed (the Companies tab's rows say which). Nothing when it skipped none.
+function skippedInScanLine(summary) {
+  const all = skippedInScan(summary);
+  if (!all.length) return null;
+  const still = new Set(state.companies.flatMap(skippedRemoved));
+  const ids = all.filter((id) => still.has(id));
+  const text = `${plural(all.length, "match was", "matches were")} skipped because you removed ${all.length === 1 ? "it" : "them"} earlier.`;
+  return el("p", {}, el("span", { text: `${text} ` }), ids.length ? restoreSkippedButton(ids) : null);
+}
+
 // What a finished scan's toast says. A scan that saved some companies while others failed or had
 // no board finished with problems: trying it again won't help, so the summary says which.
 function scanMessage(scan) {
@@ -3654,10 +3703,14 @@ function scanMessage(scan) {
     return scan.state === "done" ? "Scan complete: jobs are ranked below" : "Scan couldn't run; try it again";
   }
   if (scan.state === "failed") return "Scan failed: no company could be scanned (see why on the Companies tab)";
+  const n = skippedInScan(summary).length;
+  const skipped = n
+    ? `; ${plural(n, "match", "matches")} skipped because you removed ${n === 1 ? "it" : "them"} earlier (restore on the Companies tab)`
+    : "";
   if (summary.skipped || summary.failed) {
-    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)`;
+    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)${skipped}`;
   }
-  return `Scan complete: ${scanCounts(summary)}; jobs are ranked below`;
+  return `Scan complete: ${scanCounts(summary)}${skipped || "; jobs are ranked below"}`;
 }
 
 // The Companies tab's note on the last scan: its counts, then each company it skipped or that
@@ -3671,15 +3724,17 @@ function renderScanSummary() {
   if (!summary) return;
   const problems = (summary.companies || []).filter((c) => c.state !== "done");
   const leftOut = (summary.companies || []).reduce((n, c) => n + (Array.isArray(c.left_out) ? c.left_out.length : 0), 0);
-  box.replaceChildren(
+  const lines = [
     el("p", { text: `Last scan: ${scanCounts(summary)}.` }),
     leftOut
       ? el("p", { text: `${plural(leftOut, "job was", "jobs were")} left out for their link: see which under each company's status.` })
       : null,
+    skippedInScanLine(summary),
     problems.length
       ? el("ul", {}, problems.map((c) => el("li", { class: c.state, text: `${c.name}: ${c.message}` })))
       : null,
-  );
+  ];
+  box.replaceChildren(...lines.filter(Boolean)); // it would show a null as text
 }
 
 async function refreshScan() {
@@ -4736,6 +4791,7 @@ function companyRow(c) {
       detail ? el("span", { class: "muted small", text: ` ${detail}` }) : null,
       boardLine(c),
       leftOutLine(c),
+      skippedLine(c),
     ),
     el("td", { class: "num", title: c.jobs ? `${c.new_jobs} new` : undefined, text: String(c.jobs) }),
     el("td", { text: c.type || "" }),
@@ -4824,6 +4880,22 @@ function leftOutLine(c) {
   );
 }
 
+// The row's line on the matches its last scan skipped because the person removed them, with a
+// button that puts them back. Nothing once none of them is removed any more.
+function skippedLine(c) {
+  const ids = skippedRemoved(c);
+  if (!ids.length) return null;
+  return el(
+    "div",
+    { class: "left-out small" },
+    el("span", {
+      class: "muted",
+      text: `${plural(ids.length, "match", "matches")} skipped because you removed ${ids.length === 1 ? "it" : "them"} `,
+    }),
+    restoreSkippedButton(ids, { "aria-label": `Restore ${plural(ids.length, "skipped job")} at ${c.name}` }),
+  );
+}
+
 // Why a reason's jobs may still be worth a look, where the reason says so.
 const LEFT_OUT_NOTES = {
   "link couldn't be checked":
@@ -4867,7 +4939,7 @@ function openLeftOut(c) {
       el("h3", { text: `${reason[0].toUpperCase()}${reason.slice(1)} (${list.length})` }),
       LEFT_OUT_NOTES[reason] ? el("p", { class: "muted small", text: LEFT_OUT_NOTES[reason] }) : null,
       el("ul", { class: "removed-list" }, list.map((j) => leftOutItem(c, j))),
-    ]),
+    ].filter(Boolean)),
   );
   openDialog($("#left-out-dialog"));
 }
@@ -5109,6 +5181,7 @@ function showCompanies(companies) {
   const wasBusy = new Set(state.companies.filter((c) => COMPANY_BUSY.has(c.status)).map((c) => companyKey(c.name)));
   state.companies = companies;
   renderCompanies();
+  renderScanSummary(); // its restore button is for the jobs still removed
   return companies.some((c) => wasBusy.has(companyKey(c.name)) && !COMPANY_BUSY.has(c.status));
 }
 

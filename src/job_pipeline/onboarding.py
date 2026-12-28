@@ -24,7 +24,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -257,7 +257,6 @@ PRIORITIES = (
     ("mission", "Mission and impact"),
     ("stability", "Job security"),
     ("culture", "Team and culture"),
-    ("titles", "Job title fit"),
     ("size", "Company size"),
     ("fit", "Fit with your experience"),
 )
@@ -272,13 +271,15 @@ PRIORITY_RANK = {
     "culture": "culture",
     "mission": "mission",
     "stability": "stability",
-    "titles": "title",
     "size": "size",
     "fit": "fit",
 }
 # Priorities asked since the survey first shipped: a priorities answer saved before one was
 # asked ranks it after the ones it ordered, where the survey now shows it.
-NEWER_PRIORITIES = ("titles", "size", "fit")
+NEWER_PRIORITIES = ("size", "fit")
+# Priorities the survey no longer asks (job title fit, which fit now covers): one in an answer
+# saved before is left out as the answers are read.
+RETIRED_PRIORITIES = ("titles",)
 
 
 # The kinds of company the person ranks before the AI drafts their company list (the values
@@ -423,8 +424,7 @@ STEPS: list[dict] = [
         "question": "Which job titles are you looking for?",
         "help": "Suggestions follow the fields you picked; an AI drafts them for a field you "
         "added yourself. Add any title you like, then put the ones you picked in order, the one "
-        "you want most first: with job title fit among your priorities, jobs with the titles at "
-        "the top rank first.",
+        "you want most first.",
         "options": _general_titles(),
         "suggestions": TITLE_SUGGESTIONS,
         "custom": True,
@@ -1332,8 +1332,12 @@ class Onboarding:
             # a draft that failed on an earlier version may still name a path or an AI key
             commute = commute | {"error": redact.saved(redact.paths(commute["error"]))}
         synced, variants = data.get("synced"), data.get("title_variants")
+        answers = data["answers"]
+        if isinstance(ranked := answers.get("priorities"), list):
+            kept = [p for p in ranked if p not in RETIRED_PRIORITIES]
+            answers = answers | {"priorities": kept}
         return {
-            "answers": data["answers"],
+            "answers": answers,
             "suggested": _counted(data.get("suggested")),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
@@ -1898,15 +1902,15 @@ def prefs_for_answers(
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model. Pay, location, benefits,
-    career growth, work-life balance, team and culture, mission, job security, job title fit and
-    company size map to the ranker's comp, location, benefits, growth, balance, culture,
-    mission, stability, title and size keys (PRIORITY_RANK), and the causes answer becomes the
+    career growth, work-life balance, team and culture, mission, job security, company size
+    and fit map to the ranker's comp, location, benefits, growth, balance, culture,
+    mission, stability, size and fit keys (PRIORITY_RANK), and the causes answer becomes the
     mission prefs the AI judges jobs against (a blank one keeps base's own); the established
     preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
     priorities answer saved before a priority was asked ranks it after the ones it ordered, as
-    the survey shows it. The job titles, in the person's order, are what the title key ranks
-    by. A home in the basics that isn't base's own brings its commute tiers: those drafted
-    around it (commute), else just the home.
+    the survey shows it. The job titles are kept in the person's order.
+    A home in the basics that isn't base's own brings its commute tiers: those drafted around
+    it (commute), else just the home.
     The ways of working picked (workplace) become the workplace filter. The company types, in
     the person's order, and the kind each listed company was drafted as are what the size key
     ranks by.
@@ -1986,7 +1990,8 @@ def skills_answered(answers: dict) -> list[str]:
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---
 
-# company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out"
+# company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out",
+# and, when it skipped any the person had removed, "was_removed"
 Fetch = Callable[[str], dict]
 PULL_STATES = ("done", "skipped", "failed")
 PULL_FILE = "pull.json"  # an unfinished pull, in the account's folder (Pull's saved)
@@ -1994,6 +1999,7 @@ PULL_FILE = "pull.json"  # an unfinished pull, in the account's folder (Pull's s
 # per company, each title, link and reason cut to these lengths (an Add job's own limits).
 LEFT_OUT_LIMIT = 100
 LEFT_OUT_TEXT = {"title": 300, "url": 2000, "reason": 100}
+WAS_REMOVED_LIMIT = 500  # job ids per company, more than a scan classifies (scan.MAX_CANDIDATES)
 
 
 def left_out(value: object) -> list[dict]:
@@ -2013,6 +2019,18 @@ def left_out(value: object) -> list[dict]:
         if len(out) == LEFT_OUT_LIMIT:
             break
     return out
+
+
+def was_removed(value: object) -> list[int]:
+    """The ids of the jobs a scan matched but skipped because the person removed them
+    (db.AddResult.was_removed), once each and at most WAS_REMOVED_LIMIT; anything that isn't a
+    job id (a hand-edited file's) is left out."""
+    ids = (
+        i
+        for i in (value if isinstance(value, list) else ())
+        if isinstance(i, int) and not isinstance(i, bool) and i > 0
+    )
+    return list(dict.fromkeys(ids))[:WAS_REMOVED_LIMIT]
 
 
 def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
@@ -2035,6 +2053,13 @@ def _jobs(n: int) -> str:
     return f"{n} job" if n == 1 else f"{n} jobs"
 
 
+def scan_message(jobs: int, notes: Iterable[str] = ()) -> str:
+    """What a company's row says of its scan: the jobs found, then the scan's own notes on how
+    far it got ("0 jobs (the AI found no postings on its careers site)")."""
+    said = "; ".join(notes)
+    return f"{_jobs(jobs)} ({said})" if said else _jobs(jobs)
+
+
 def board_scanner(
     sources: Mapping[str, Mapping] | Callable[[], Mapping[str, Mapping]],
     scan: Callable[[Company], object],
@@ -2045,12 +2070,14 @@ def board_scanner(
     """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
     either skipping a company with none), scan it (scan(company) answers like
     scan.scan_company: .matches, .error and .link_left_out(), the jobs its link kept out, which
-    the outcome's left_out lists), and save the matches. sources may be a function that reads
-    sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the row then
-    says what was found. The company keeps its sources.yaml name, as a scan of the checklist
-    would. A scan's error is that company's failure; one that raises fails too. The matches are
-    saved within saving(company) (CompanyBook.saving), and not at all when it gives False: the
-    company was removed while it was scanned."""
+    the outcome's left_out lists), and save the matches (save may answer with the ids of the
+    ones it skipped because the person removed them, the outcome's was_removed). sources may be
+    a function that reads sources.yaml afresh, so a board find just added (boards.Finder) is
+    scanned; the row then says what was found. The company keeps its sources.yaml name, as
+    a scan of the checklist would. A scan's error is that company's failure;
+    one that raises fails too. The matches are saved within saving(company)
+    (CompanyBook.saving), and not at all when it gives False: the company was removed while it
+    was scanned."""
 
     def on_file() -> Mapping[str, Mapping]:
         return sources() if callable(sources) else sources
@@ -2075,8 +2102,9 @@ def board_scanner(
             if not listed:
                 return {"state": "skipped", "source": found["source"], "jobs": None,
                         "message": "no longer on your list"}  # fmt: skip
-            save([*matches, *(getattr(result, "far", None) or [])])  # far ones: only rated
-        message = _jobs(len(matches))
+            # far ones: only rated
+            skipped = was_removed(save([*matches, *(getattr(result, "far", None) or [])]))
+        message = scan_message(len(matches), getattr(result, "notes", None) or [])
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
         done = {"state": "done", "source": found["source"], "jobs": len(matches),
@@ -2084,6 +2112,8 @@ def board_scanner(
         dropped = getattr(result, "link_left_out", None)
         if kept_out := left_out(dropped() if callable(dropped) else []):
             done["left_out"] = kept_out
+        if skipped:
+            done["was_removed"] = skipped
         return done
 
     return pull
@@ -2091,7 +2121,8 @@ def board_scanner(
 
 def outcome(result: object) -> dict:
     """A fetch's answer in the shape the page shows, with left_out only when it left jobs out
-    for their link; anything else is the fetch failing."""
+    for their link and was_removed only when it skipped jobs the person removed; anything else
+    is the fetch failing."""
     if not isinstance(result, dict):
         return {"state": "failed", "message": "the pull returned nothing usable"}
     state = result.get("state", "done")
@@ -2104,6 +2135,8 @@ def outcome(result: object) -> dict:
     }
     if kept_out := left_out(result.get("left_out")):
         out["left_out"] = kept_out
+    if skipped := was_removed(result.get("was_removed")):
+        out["was_removed"] = skipped
     return out
 
 
