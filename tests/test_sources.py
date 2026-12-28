@@ -12,14 +12,17 @@ from job_pipeline.location import judge
 from job_pipeline.match import clearance_status
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
+from job_pipeline.qualify import NEEDS_YEARS, unmet
 from job_pipeline.sources import (
     amazon,
     ashby,
     eightfold,
+    google,
     greenhouse,
     ibm,
     lever,
     oracle_hcm,
+    parse_board,
     parse_link,
     smartrecruiters,
     workable,
@@ -661,6 +664,157 @@ def test_amazon_workplace_only_when_every_location_agrees(monkeypatch, kinds, wo
     [job] = amazon.fetch({}, ["ml"])
     assert job.workplace == workplace
     assert job.countries == ["CZ"]
+
+
+# ---------------------------------------------------------------- google
+
+GOOGLE_LINK = "https://www.google.com/about/careers/applications/jobs/results/"
+
+
+def google_row(number=700077, **kw):
+    """A posting's row; a field given as text goes in as the [null, html] the site uses."""
+    row = [None] * 20
+    fields = {
+        0: str(number),
+        1: "ML Engineer,  Maps",
+        3: "<ul><li>Build models.</li></ul>",
+        4: "<h3>Minimum qualifications:</h3><ul><li>2 years of experience.</li></ul>"
+        "<h3>Preferred qualifications:</h3><ul><li>PhD, and 9 years of experience.</li></ul>",
+        9: [
+            ["Ashford, ME, USA", ["1 Main St"], "Ashford", "04000", "ME", "US"],
+            ["Tokyo, Japan", [], "Tokyo", None, None, "JP"],
+        ],
+        10: "<p>About us.</p>The US base salary range is below.<br>"
+        "US: $100000 - $150000 (USD) + bonus",
+    }
+    for i, v in (fields | {int(k[1:]): v for k, v in kw.items()}).items():
+        row[i] = [None, v] if isinstance(v, str) and i > 1 else v
+    return row
+
+
+def google_page(rows=(), total=None, posting=()):
+    """A page of the site: a posting's own (posting) also carries a list of others."""
+    listed = [list(rows) or None, None, len(rows) if total is None else total, 20]
+    hrefs = "".join(f'<a href="jobs/results/{r[0]}-ml-engineer-maps?q=x">' for r in rows)
+    return hrefs + "".join(
+        f"<script>AF_initDataCallback({{key: '{key}', hash: '1', data:{json.dumps(data)}, "
+        "sideChannel: {}});</script>"
+        for key, data in (("ds:0", list(posting)), ("ds:1", listed))
+    )
+
+
+def google_site(monkeypatch, answer):
+    """Stands in for the site: answer(search) gives each page. Returns the searches made."""
+    asked = []
+
+    def get_text(url, params=None):
+        assert url == GOOGLE_LINK and "page" not in params  # robots.txt rules those pages out
+        asked.append(params)
+        return answer(params)
+
+    monkeypatch.setattr(google, "get_text", get_text)
+    return asked
+
+
+def test_google_reads_a_posting_from_the_search_page(monkeypatch):
+    asked = google_site(monkeypatch, lambda s: google_page([google_row()]))
+    [job] = google.fetch({}, ["ml engineer"])
+    assert asked == [{"location": "United States", "q": "ml engineer"}]  # one page had it all
+    assert (job.title, job.job_id) == ("ML Engineer, Maps", "google:700077")
+    assert job.url == GOOGLE_LINK + "700077-ml-engineer-maps"
+    assert (job.location, job.extra_locations) == ("Ashford, ME, USA", ["Tokyo, Japan"])
+    assert job.countries == ["US", "JP"]
+    assert job.pays == [Pay(100000, 150000, "USD", "year", location="US")]
+    assert "Responsibilities:\nBuild models." in job.description
+    # Only the minimum counts against the person, never the preferred PhD and 9 years.
+    assert unmet(job.description, "entry", "BS") == ""
+    strict = google_row(_4="<h3>Minimum qualifications:</h3>8 years of experience.")
+    google_site(monkeypatch, lambda s: google_page([strict]))
+    [job] = google.fetch({}, ["x"])
+    assert unmet(job.description, "entry", "BS") == NEEDS_YEARS
+
+
+def test_google_asks_a_broad_search_again_by_level_and_date(monkeypatch):
+    def answer(s):
+        level = s.get("target_level", "")
+        number = {"": 1, "MID": 2, "EARLY": 3, "ADVANCED": 4}[level] + 10 * ("sort_by" in s)
+        return google_page([google_row(number)], total=1 if level == "EARLY" else 50)
+
+    asked = google_site(monkeypatch, answer)
+    jobs = google.fetch({"location": ""}, ["ml"])
+    assert not any("location" in s for s in asked)  # blank: anywhere
+    # By level, then by date where a level had more than its page showed (EARLY hadn't).
+    assert sorted(j.job_id for j in jobs) == sorted(f"google:{n}" for n in (1, 2, 3, 4, 11, 12, 14))
+    assert len(asked) == 7
+
+
+def test_google_stops_at_its_limit_with_every_query_asked_once_first(monkeypatch):
+    asked = google_site(monkeypatch, lambda s: google_page([google_row()], total=50))
+    google.fetch({}, [f"q{n}" for n in range(25)])
+    assert len(asked) == google.MAX_REQUESTS
+    assert {s["q"] for s in asked[:25]} == {f"q{n}" for n in range(25)}
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<title>Something else</title>",
+        google_page([["no id"]]),
+        google_page([], total=7),
+        google_page([google_row(_9=None)]),
+        google_page([google_row(_3=None, _4=None, _10=None)]),
+    ],
+)
+def test_google_reports_a_changed_page_rather_than_no_jobs(monkeypatch, page):
+    google_site(monkeypatch, lambda s: page)
+    with pytest.raises(FetchError):
+        google.fetch({}, ["ml"])
+
+
+def test_google_finding_nothing_is_no_error(monkeypatch):
+    google_site(monkeypatch, lambda s: google_page())
+    assert google.fetch({}, ["ml"]) == []
+
+
+def test_google_tells_a_closed_posting_from_a_changed_page(monkeypatch):
+    job = Job("Google", "", "", source="google", job_id="google:700077")
+    others = [google_row(5)]
+    fake = FakeHTTP(google_page(others, posting=[google_row()]))
+    monkeypatch.setattr(google, "get_text", fake)
+    found, fields = google.read_one(job, {}, True)
+    assert (found.job_id, found.title, fields) == ("google:700077", "ML Engineer, Maps", None)
+    assert fake.calls == [(GOOGLE_LINK + "700077", None)]
+    # A closed posting's page is a 200 with the search in it.
+    for gone in (google_page(others), FetchError("HTTP 404", 404)):
+        monkeypatch.setattr(google, "get_text", FakeHTTP(gone))
+        assert google.read_one(job, {}, False) == (None, None)
+    for odd in ("<html>", google_page(posting=[google_row(5)]), FetchError("HTTP 503", 503)):
+        monkeypatch.setattr(google, "get_text", FakeHTTP(odd))
+        with pytest.raises(FetchError):
+            google.read_one(job, {}, False)
+
+
+@pytest.mark.parametrize(
+    "url, job_id",
+    [
+        (GOOGLE_LINK + "700077-ml-engineer-maps?q=ml", "google:700077"),
+        (GOOGLE_LINK + "700077", "google:700077"),
+        ("https://www.google.com/about/careers/jobs/results/700077-x", "google:700077"),
+        ("https://careers.google.com/jobs/results/700077-x/", "google:700077"),
+        (GOOGLE_LINK + "?q=ml", None),
+        (GOOGLE_LINK + "x700077", None),
+        ("https://www.google.com/jobs/results/700077", None),
+        ("https://careers.google.com.evil.example/jobs/results/700077", None),
+    ],
+)
+def test_google_links(url, job_id):
+    found = parse_link(url)
+    assert (found and (found.source, found.job_id)) == (job_id and ("google", job_id))
+
+
+def test_only_googles_careers_pages_are_its_board():
+    assert parse_board(GOOGLE_LINK + "?q=ml").source == "google"
+    assert parse_board("https://www.google.com/search?q=careers") is None
 
 
 # ---------------------------------------------------------------- ibm
@@ -1511,4 +1665,12 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
     from job_pipeline.sources import registry
 
     without = {name for name, src in registry().items() if src.apply_page is None}
-    assert without == {"workday", "smartrecruiters", "eightfold", "oracle_hcm", "amazon", "ibm"}
+    assert without == {
+        "workday",
+        "smartrecruiters",
+        "eightfold",
+        "oracle_hcm",
+        "amazon",
+        "ibm",
+        "google",
+    }

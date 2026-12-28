@@ -419,6 +419,7 @@ BOARDS = {
     "amazon": ({}, "amazon:700077"),
     "ashby": ({"org": "acme"}, "ashby:acme:700077"),
     "eightfold": ({"base": "https://acme.example", "domain": "acme.com"}, "ef:acme.com:700077"),
+    "google": ({}, "google:700077"),
     "greenhouse": ({"board": "acme"}, "gh:acme:700077"),
     "ibm": ({}, "ibm:700077"),
     "lever": ({"site": "acme"}, "lever:acme:700077"),

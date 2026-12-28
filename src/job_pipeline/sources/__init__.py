@@ -127,6 +127,7 @@ def registry() -> dict[str, Source]:
         amazon,
         ashby,
         eightfold,
+        google,
         greenhouse,
         ibm,
         lever,
@@ -147,6 +148,7 @@ def registry() -> dict[str, Source]:
         oracle_hcm.SOURCE,
         amazon.SOURCE,
         ibm.SOURCE,
+        google.SOURCE,
     ]
     return {s.name: s for s in sources}
 

@@ -257,11 +257,12 @@ Microsoft:
   careers_url: https://apply.careers.microsoft.com/careers?query=machine%20learning
   hint: Microsoft moved to Eightfold PCSX (apply.careers.microsoft.com; the old jobs.careers.microsoft.com redirects there). Listings render client-side. The legacy /api/apply/v2/jobs returns 403 'Not authorized for PCSX'. The JSON endpoint /api/pcsx/search?domain=microsoft.com&query=<kw>&start=0 exists but rate-limited (429) to curl. Use WebSearch for 'site:apply.careers.microsoft.com machine learning engineer' as a fallback.
 
-# Confirmed with curl that the search URL returns real listings server-side (e.g. Machine Learning Engineer, Cloud AI Engineer). Total count not determined.
+# Google's own careers site (also YouTube and DeepMind), read from its public search pages. Probed OK: 154 postings from the probe's own queries, 13 passing the AI/ML title filter.
+# Set location to search other places than the United States (a place, a list of them, or '' for anywhere).
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 Google:
-  source: llm
+  source: google
   careers_url: https://www.google.com/about/careers/applications/jobs/results/?q=%22machine%20learning%22
-  hint: 'Custom Google Careers site. Results render server-side: titles are in <h3 class="QJPWVe"> and links are jobs/results/<id>-<slug>. Change the q= parameter (e.g. ''AI engineer'', ''forward deployed'', ''applied AI'') and use &page=N to paginate.'
 
 # Amazon's own amazon.jobs search API. Probe with --query engineer gave OK 300 postings (capped), 29 passing the AI/ML title filter; a machine learning query also returned ML Engineer roles.
 Amazon:
