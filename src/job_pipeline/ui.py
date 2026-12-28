@@ -162,6 +162,7 @@ COLUMNS = [
         ("form_read", "Form read"),
         ("level", "Level"),
         ("url", "Link"),
+        ("apply_url", "Apply link"),
         ("packet", "Packet"),
         ("ai_rule", "AI rule"),
         ("submitted", "Submitted"),
@@ -406,9 +407,25 @@ class BrowserForms:
     def path(self, job_id: int) -> Path:
         return Path(self.folder) / f"{int(job_id)}.json"
 
-    def fields(self, job_id: int) -> list[forms.Field] | None:
-        """The job's last browser read, None when there is none (or it can't be read back)."""
+    def fields(self, job_id: int, url: str = "") -> list[forms.Field] | None:
+        """The job's last browser read, None when there is none (or it can't be read back), or
+        when it was of another page than url, if given."""
+        if url and agent_fill.read_url(self.path(job_id)) != url:
+            return None
         return agent_fill.load_form(self.path(job_id))
+
+    def recent(self, job_id: int, url: str) -> agent_fill.SavedRead | None:
+        """The job's browser read of the form at url, if it is one a build uses (saved_read)."""
+        return agent_fill.saved_read(self.path(job_id), url)
+
+    def forget(self, job_id: int) -> None:
+        """Drop the job's read: it is applied to through another link now."""
+        self.path(job_id).unlink(missing_ok=True)
+
+    def read_args(self, job_id: int) -> list[str]:
+        """The command that reads the job's form and keeps it here."""
+        out = str(self.path(job_id))
+        return ["read-form", str(job_id), "--out", out, "--headless", *self.args]
 
 
 def _one_line(text: str) -> str:
@@ -994,9 +1011,17 @@ class Runs:
         self._queue: queue.Queue[dict] = queue.Queue()
         self._worker: threading.Thread | None = None
 
-    def submit(self, ids: list[int], args: list[str], what: str = "apply") -> dict:
+    def submit(
+        self,
+        ids: list[int],
+        args: list[str],
+        what: str = "apply",
+        first: Sequence[list[str]] = (),
+    ) -> dict:
         """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
         build, which counts toward the daily cap), "revise" or "form" (a browser read).
+        first: commands the same run goes through before that one, whatever becomes of them
+        (the browser reads of the forms a build then prepares for).
         Conflict when one of them is queued or building already; OverLimit when they would
         pass the account's daily cap, or an apply or revise run while its own AI key is over
         its spending cap (over_cap)."""
@@ -1022,6 +1047,9 @@ class Runs:
                 "ids": list(ids),
                 "what": what,
                 "args": list(args),
+                "first": [list(a) for a in first],
+                "reading": False,  # whether it is on one of those
+                "unread": {},  # job id -> why its form couldn't be read, from the first ones
                 "state": "queued",  # queued | running | done | failed
                 "code": None,
                 "error": "",
@@ -1086,6 +1114,8 @@ class Runs:
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             lent = _Lent(self.slots, folder, self.poll, self.beat)
+            for n, args in enumerate(run["first"], start=1):
+                self._read_first(run, args, self._log_dir / f"{stamp}-form{n}")
             code = self._launch([*run["args"], "--progress", str(folder)], log)
         except central_ai.ProfileUnreachable as e:  # nothing started: not on the server's AI
             error = str(e)
@@ -1105,6 +1135,30 @@ class Runs:
             self._lock.notify_all()
         if state == "done" and what in BUILDS and self.after_build is not None:
             _in_thread(lambda: self._after(self.after_build, list(run["ids"])))
+
+    def _read_first(self, run: dict, args: list[str], folder: Path) -> None:
+        """One of the run's first commands, which reports to a folder of its own: its step
+        shows as the run's, but its result isn't the job's, so only a failure is kept
+        (unread). The build after it goes ahead either way."""
+        after = run["progress"]
+        with self._lock:
+            run |= {"progress": folder, "reading": True}
+        try:
+            code = self._launch([*args, "--progress", str(folder)], folder.with_suffix(".log"))
+        finally:
+            results = progress.read(folder).get("results")
+            with self._lock:
+                run |= {"progress": after, "reading": False, "status": {}}
+        if code == 0:
+            return
+        results = results if isinstance(results, dict) else {}
+        why = {
+            k: str(v.get("message") or "")
+            for k, v in results.items()
+            if isinstance(v, dict) and v.get("state") == "failed"
+        }
+        with self._lock:
+            run["unread"] |= why or {args[1]: "the browser agent stopped before it finished"}
 
     @staticmethod
     def _after(hook: Callable[[list[int]], None], ids: list[int]) -> None:
@@ -1136,7 +1190,7 @@ class Runs:
         waiting = status.get("state") == "waiting"
         if waiting:
             view["state"] = "waiting"
-        results = found.get("results")
+        results = None if run["reading"] else found.get("results")
         job = status.get("job")
         view |= {
             "job": job if isinstance(job, int) and not isinstance(job, bool) else None,
@@ -1153,6 +1207,8 @@ class Runs:
                 if isinstance(v, dict)
             },
         }
+        if run["unread"]:  # why a job's packet was built without a read of its form
+            view["unread"] = {k: redact.paths(v) for k, v in run["unread"].items()}
         return view
 
 
@@ -2894,7 +2950,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._add_manual(body, clean_url=clean_url), HTTPStatus.CREATED)
             return
         if path == "/api/apply":
-            self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
+            self._json(self._apply(body), HTTPStatus.ACCEPTED)
         elif path == "/api/open":
             self._json(self._open(body))
         elif path == "/api/runs/answer":
@@ -4179,13 +4235,19 @@ class Handler(BaseHTTPRequestHandler):
         moving to old-N/); with "essays_only": true, only a ready packet's essays are drafted
         again (--essays-only, keeping its resume and letter). "optional_letters" and "essays"
         (true or false) turn those switches on or off for this run, else it gets the server's
-        own; no other option is taken."""
+        own; no other option is taken. With one job, "apply_url" first saves the link where it
+        is applied to ("" clears it). {"run"}, plus for jobs with such a link "form": how its
+        form is read (_forms_first)."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
         modes = ("rebuild", "essays_only")
-        unknown = set(body) - {"ids", *modes, *APPLY_SWITCHES}
-        if unknown or not all(isinstance(body[k], bool) for k in set(body) - {"ids"}):
+        link = body.get("apply_url")
+        if "apply_url" in body and (not isinstance(link, str) or len(set(ids)) != 1):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "send apply_url as text, with one job's id")
+        unknown = set(body) - {"ids", "apply_url", *modes, *APPLY_SWITCHES}
+        switches = set(body) - {"ids", "apply_url"}
+        if unknown or not all(isinstance(body[k], bool) for k in switches):
             known = ", ".join(f'"{k}"' for k in (*modes, *APPLY_SWITCHES))
             raise _Refused(HTTPStatus.BAD_REQUEST, f"apply takes only {known}, each true or false")
         rebuild, essays_only = (body.get(k, False) for k in modes)
@@ -4203,9 +4265,11 @@ class Handler(BaseHTTPRequestHandler):
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
         self._need_agent("Building an application packet", setup_required=True)
+        rows = []
         with ws.open_db() as db:
             for job_id in ids:
                 row = self._row(db, job_id)
+                rows.append(row)
                 status = row["status"]
                 if row["removed"]:
                     raise _Refused(HTTPStatus.CONFLICT, removed_message(job_id))
@@ -4213,6 +4277,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise _Refused(
                         HTTPStatus.CONFLICT, f"#{job_id} is {status}, not {need}: {only} here"
                     )
+        if link is not None:
+            self._not_working(ids[0])
+            with self._edit_db() as db:
+                rows = [self._save_fields(db, ids[0], {"apply_url": link})]
+        first, form = self._forms_first(rows)
         flags = list(ws.apply_args)
         for key, flag in APPLY_SWITCHES.items():
             if key in body:
@@ -4220,11 +4289,49 @@ class Handler(BaseHTTPRequestHandler):
         mode = ["--rebuild"] if rebuild else ["--essays-only"] if essays_only else []
         args = ["apply", *map(str, ids), *mode, *flags]
         try:
-            return ws.runs.submit(ids, args)
+            run = ws.runs.submit(ids, args, first=first)
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
         except OverLimit as e:
             raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
+        return {"run": run} | ({"form": form} if form else {})
+
+    def _forms_first(self, rows: list[dict]) -> tuple[list[list[str]], str]:
+        """What a build of rows goes through first to read the forms at their apply links, and
+        how those are read, for the page to say: "browser" (the browser agent reads one, the
+        commands returned), "read" (it did in the last day), "board" (the link's own job board
+        serves it), "unread" (this server or account can't read one: the build says so in its
+        notes) or "" when no job has such a link."""
+        ws = self._ws()
+        first, how = [], set()
+        for row in rows:
+            url = posting.apply_link(row)
+            if not url:
+                continue
+            entry = posting.lookup(ws.effective_sources(), row.get("company") or "")
+            if posting.form_on_board(row, entry):
+                how.add("board")
+            elif ws.browser_forms is None:
+                how.add("unread")
+            elif ws.browser_forms.recent(row["id"], url) is not None:
+                how.add("read")
+            elif ws.may_read_in_browser():
+                how.add("browser")
+                first.append(ws.browser_forms.read_args(row["id"]))
+            else:
+                how.add("unread")
+        return first, next((h for h in ("unread", "browser", "read", "board") if h in how), "")
+
+    def _save_fields(self, db: JobDB, job_id: int, fields: dict) -> dict:
+        """Save the person's edit of a job's fields and return its row. A browser read of the
+        form at an apply link they changed is dropped, so it is never taken for the new one's."""
+        before = db.get(job_id)["apply_url"]
+        db.edit(job_id, date.today().isoformat(), titles=self._survey_titles(), **fields)
+        row = db.get(job_id)
+        kept = self._ws().browser_forms
+        if kept is not None and row["apply_url"] != before:
+            kept.forget(job_id)
+        return row
 
     def _answer(self, body) -> dict:
         """POST /api/runs/answer {"run", "ask", "answers": [text, ...]} (or "skip": true): the
@@ -4320,7 +4427,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         for piece in pieces:
             piece["version"] = previews.version(folder / piece["file"]) if piece["pdf"] else ""
-        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        url, skipped = apply.browser_link(apply.apply_page(row))
         self._json(
             {
                 "id": row["id"],
@@ -4511,7 +4618,7 @@ class Handler(BaseHTTPRequestHandler):
                 logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
             source = "board" if fields is not None else ""
         if fields is None and ws.browser_forms is not None:
-            fields = ws.browser_forms.fields(job_id)
+            fields = ws.browser_forms.fields(job_id, posting.apply_link(row))
             source = "browser" if fields is not None else ""
         browser = source != "board" and ws.browser_forms is not None and ws.may_read_in_browser()
         check = form_check(fields, pieces, row.get("ai_rule"))
@@ -4520,12 +4627,18 @@ class Handler(BaseHTTPRequestHandler):
                 check["message"] = FORM_UNREAD_BROWSER
             elif ws.read_form is None:
                 check["message"] = NO_FORM_READER
-        if check["rule"] and not row.get("ai_rule"):
+        new_rule = check["rule"] and not row.get("ai_rule")
+        elsewhere = fields is not None and posting.apply_link(row)  # a form no scan reads
+        if new_rule or elsewhere:
             try:
                 with self._write_db() as db:
-                    db.set_ai_rule(job_id, check["rule"])
+                    if new_rule:
+                        db.set_ai_rule(job_id, check["rule"])
+                    if elsewhere:
+                        asked = forms.summarize(fields)
+                        db.set_form(job_id, asked.materials, asked.essays)
             except DBError as e:
-                logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
+                logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
         addable = addable_pieces(pieces, check["rule"] or row.get("ai_rule"))
         return {**check, "source": source, "browser": browser, "addable": addable}
 
@@ -4548,8 +4661,7 @@ class Handler(BaseHTTPRequestHandler):
                 "in " + self._ai_place(),
             )
         self._packet(job_id)
-        out = ws.browser_forms.path(job_id)
-        args = ["read-form", str(job_id), "--out", str(out), "--headless", *ws.browser_forms.args]
+        args = ws.browser_forms.read_args(job_id)
         try:
             return ws.runs.submit([job_id], args, what="form")
         except Conflict as e:
@@ -4615,7 +4727,7 @@ class Handler(BaseHTTPRequestHandler):
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
-        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        url, skipped = apply.browser_link(apply.apply_page(row))
         return {"ok": True, "url": url, "skipped": skipped, "files": packet_files(folder)}
 
     def _packet(self, job_id: int) -> tuple[dict, Path]:
@@ -4740,8 +4852,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
         with self._edit_db() as db:
-            db.edit(job_id, date.today().isoformat(), titles=self._survey_titles(), **fields)
-            row = db.get(job_id)
+            row = self._save_fields(db, job_id, fields)
             rows = db.list()
         job, table = self._job_and_table(row, rows)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}

@@ -516,6 +516,7 @@ EXPORT_COLUMNS = [
     ("Company", "company"),
     ("Company Size", "size"),  # the employer's kind of company (prefs); blank = unknown
     ("Link to Application", "url"),
+    ("Where You Apply", "apply_url"),  # the person's own link, when that isn't the posting
     ("How did you learn about this position?", "learned_via"),
     ("Deadline", "deadline"),
     ("Materials Needed to apply", "materials"),
@@ -688,7 +689,7 @@ def _write_xlsx(rows: list[dict], path: Path, prefs: Prefs) -> None:
             cell.value = value
             if isinstance(value, str) and value.startswith("="):
                 cell.data_type = "s"  # scraped text, never a formula
-            if field == "url" and _URL.match(str(value)):
+            if field in ("url", "apply_url") and _URL.match(str(value)):
                 cell.hyperlink = value  # web links only: no file:// or UNC paths
     if long:
         full = wb.create_sheet(FULL_TEXT)

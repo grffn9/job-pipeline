@@ -34,6 +34,7 @@ from . import (
     discovery,
     edits,
     fill,
+    forms,
     from_survey,
     gemini_agent,
     link_check,
@@ -1176,6 +1177,9 @@ def cmd_read_form(args) -> int:
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields]) or ""
         if rule and not row.get("ai_rule"):
             db.set_ai_rule(args.id, rule)
+        if posting.apply_link(row):  # no scan reads that form
+            asked = forms.summarize(fields)
+            db.set_form(args.id, asked.materials, asked.essays)
     if args.out:
         agent_fill.save_form(Path(args.out), fields, url=url, rule=rule, text=page_text)
     else:
@@ -1559,7 +1563,7 @@ def _fill_tab(
     """The job's hosted form and what to fill into it from its packet, or None (said why) when
     it can't be filled: another board, or no resume in the packet."""
     label = _label(row)
-    b = posting.board(row, entry)
+    b = posting.form_board(row, entry)
     if b is None or b.source.apply_page is None:
         on = (b.source.name if b else row.get("source")) or "an unknown board"
         _print(
@@ -1922,7 +1926,7 @@ def _outcome_line(row: dict, out: apply.Outcome) -> str:
 def _open_packet(row: dict, folder: Path) -> None:
     """Open the apply page and packet folder; a desktop that can't is no reason to stop."""
     try:
-        skipped = apply.open_packet(row["url"], folder)
+        skipped = apply.open_packet(apply.apply_page(row), folder)
     except OSError as e:
         _print(f"    couldn't open {folder}: {e}")
         return
@@ -3067,6 +3071,8 @@ TRACKED_FLAGS = ("status", "submitted", "network", "interview", "notes")  # spel
 
 def _correction_help(key: str, field: edits.Field) -> str:
     """Help for an `update` flag that corrects a scanned field (edits.read reads its value)."""
+    if key == "apply_url":
+        return "the link where you apply, when it isn't the posting's page; '' clears it"
     spec = edits.spec(key) or {}
     if field.kind in ("choice", "multi"):
         hint = "one of: " + ", ".join(o for o in spec["options"] if o)

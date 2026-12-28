@@ -4012,3 +4012,57 @@ def test_a_missing_resume_folder_fails_the_build_when_links_are_left_out(env):
     env.resume.rename(env.tmp / "gone")
     out, _ = env.build(resume_links=False)
     assert out.status == "failed" and "couldn't copy the resume sources" in out.message
+
+
+# --- a job applied to somewhere other than its posting's page (its apply link) ---
+
+APPLY_LINK = "https://forms.example.com/apply/1"
+LINK_FORM = [
+    Field("CV", "file", True, "cv"),
+    Field("Cover letter", "file", True, "cover"),
+    Field("Why this program?", "long", True, "why"),
+]
+
+
+def link_job(env):
+    with JobDB(env.db_path) as db:
+        db.update(1, apply_url=APPLY_LINK)
+
+
+def test_a_build_prepares_what_the_apply_links_form_asks_for(env):
+    link_job(env)
+    env.posting = Posting(POSTING, None, "describe")
+    folder = saved_read(env, *LINK_FORM, url=APPLY_LINK, text="Form notes. " * 400)
+    out, runner = env.build(essays=True, browser_forms=folder)  # no --agent-fill
+    assert out.status == "built", out.message
+    assert len(out.files) == 2  # the letter that form requires too
+    assert "## 1. Why this program?" in (env.folder() / apply.ANSWERS).read_text(encoding="utf-8")
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert f"- Apply: {APPLY_LINK}" in notes and "form wasn't read" not in notes
+    # the posting is still what it is tailored to, not the form's page
+    assert POSTING in (env.folder() / "job_description.md").read_text(encoding="utf-8")
+    row = env.row()
+    assert (row["materials"], row["essays"], row["form_read"]) == ("Resume, Cover Letter", 1, True)
+
+
+def test_a_build_without_a_read_of_the_apply_links_form_says_where_to_check(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: pytest.fail("not asked to"))
+    link_job(env)
+    env.posting = Posting(POSTING, None, "describe")
+    out, _ = env.build(browser_forms=saved_read(env, *LINK_FORM))  # a read of the board's page
+    assert out.status == "built" and len(out.files) == 1
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+    assert env.row()["form_read"] is False
+
+
+def test_a_rule_on_the_apply_links_page_stops_the_build(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    link_job(env)
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: (LINK_FORM, BAN, None))
+    env.posting = Posting(POSTING, None, "describe")
+    out, runner = env.build(agent_fill=True)
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []

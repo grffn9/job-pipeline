@@ -11680,3 +11680,155 @@ def test_saved_pay_shows_without_its_boards_wording():
     assert ui.pay_text(ui._pay(saved)) == "$500,000–$850,000 USD/year"
     weekly = {"min": 3850, "max": 3850, "interval": "week"}
     assert ui.pay_text(ui._pay(weekly)) == "$3,850 USD/week"
+
+
+# --- a job applied to somewhere other than its posting's page (its apply link) ---
+
+APPLY_LINK = "https://forms.example.com/apply/1"
+
+
+def test_apply_with_a_link_saves_it_reads_its_form_and_builds(site):
+    kept = browser_forms(site)
+    body = {"ids": [site.ids.ml], "apply_url": f" {APPLY_LINK} ", "essays": True}
+    status, _, data = post(site, "/api/apply", body)
+    assert status == 202 and data["form"] == "browser"
+    assert site.ws.runs.wait_idle(10)
+    ml, out = str(site.ids.ml), str(kept.path(site.ids.ml))
+    tail = ["--db", str(site.db_path), "--llm", "claude", "--essays"]
+    assert site.launch.calls == [
+        ["read-form", ml, "--out", out, "--headless", "--db", "jobs.db"],
+        ["apply", ml, *tail],
+    ]
+    assert stored(site, site.ids.ml)["apply_url"] == APPLY_LINK
+    assert data["run"]["what"] == "apply"
+
+
+def test_a_job_with_a_saved_link_has_its_form_read_first_too(site):
+    browser_forms(site)
+    with JobDB(site.db_path) as db:
+        db.update(site.ids.ready, apply_url=APPLY_LINK)
+    assert post(site, "/api/apply", {"ids": [site.ids.ready], "rebuild": True})[0] == 202
+    assert site.ws.runs.wait_idle(10)
+    assert [c[0] for c in site.launch.calls] == ["read-form", "apply"]
+
+
+def test_a_link_on_a_known_board_or_already_read_needs_no_browser(site):
+    from job_pipeline import agent_fill
+
+    kept = browser_forms(site)
+    board = "https://job-boards.greenhouse.io/acme/jobs/123"
+    data = post(site, "/api/apply", {"ids": [site.ids.ml], "apply_url": board})[2]
+    assert data["form"] == "board"
+    with JobDB(site.db_path) as db:
+        db.update(site.ids.fde, apply_url=APPLY_LINK)
+    agent_fill.save_form(kept.path(site.ids.fde), FORM, url=APPLY_LINK)
+    assert post(site, "/api/apply", {"ids": [site.ids.fde]})[2]["form"] == "read"
+    assert site.ws.runs.wait_idle(10)
+    assert [c[0] for c in site.launch.calls] == ["apply", "apply"]
+
+
+def test_a_server_that_cant_read_the_links_form_says_so_and_still_builds(site):
+    body = {"ids": [site.ids.ml], "apply_url": APPLY_LINK}
+    status, _, data = post(site, "/api/apply", body)
+    assert status == 202 and data["form"] == "unread"
+    assert site.ws.runs.wait_idle(10)
+    assert [c[0] for c in site.launch.calls] == ["apply"]
+
+
+@pytest.mark.parametrize(
+    "link", ["forms.example.com", "https://www.linkedin.com/jobs/view/1", 5, None]
+)
+def test_a_bad_apply_link_starts_and_saves_nothing(site, link):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml], "apply_url": link})
+    assert status == 400 and data["error"]
+    assert site.launch.calls == [] and stored(site, site.ids.ml)["apply_url"] == ""
+
+
+def test_an_apply_link_is_for_one_job(site):
+    body = {"ids": [site.ids.ml, site.ids.fde], "apply_url": APPLY_LINK}
+    assert post(site, "/api/apply", body)[0] == 400
+    assert site.launch.calls == []
+
+
+def test_a_form_read_that_fails_still_builds_and_the_run_says_why(tmp_path):
+    from job_pipeline import progress
+
+    seen = []
+
+    def during(folder):
+        first = not seen
+        files = progress.FileProgress(folder)
+        files.step(3, "Reading" if first else "Tailoring")
+        files.finished(3, "failed" if first else "built", "stopped at a sign-in" if first else "")
+        seen.append(runs.snapshot()[0])
+
+    launch = FakeLaunch(1, 0, during=during)
+    runs = ui.Runs(launch, tmp_path / "logs")
+    runs.submit([3], ["apply", "3"], first=[["read-form", "3"]])
+    assert runs.wait_idle(10)
+    assert launch.calls == [["read-form", "3"], ["apply", "3"]]
+    # While the form is read the job isn't finished, whatever that step reports.
+    assert (seen[0]["step"], seen[0]["results"]) == ("Reading", {})
+    view = runs.snapshot()[0]
+    assert (view["state"], view["results"]["3"]["state"]) == ("done", "built")
+    assert view["unread"] == {"3": "stopped at a sign-in"}
+    assert len(list((tmp_path / "logs").glob("*.log"))) == 2
+
+
+def test_the_review_opens_the_apply_link(site):
+    packet(site)
+    with JobDB(site.db_path) as db:
+        db.update(site.ids.ready, apply_url=APPLY_LINK)
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["url"] == APPLY_LINK
+    assert post(site, "/api/open", {"id": site.ids.ready})[2]["url"] == APPLY_LINK
+
+
+def test_the_form_check_uses_only_a_read_of_the_apply_link_and_records_it(site):
+    from job_pipeline import agent_fill
+
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = FakeForm(None)
+    kept = browser_forms(site).path(site.ids.ready)
+    agent_fill.save_form(kept, FORM, url="https://boards.example.com/old")
+    with JobDB(site.db_path) as db:
+        db.update(site.ids.ready, apply_url=APPLY_LINK)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["browser"] is True
+    agent_fill.save_form(kept, FORM, url=APPLY_LINK)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert [m["piece"] for m in data["missing"]] == ["letter", "answers"]
+    row = stored(site, site.ids.ready)
+    assert row["form_read"] is True and "Cover Letter" in row["materials"] and row["essays"] == 2
+
+
+def test_changing_the_apply_link_drops_the_last_links_read(site):
+    from job_pipeline import agent_fill
+
+    kept = browser_forms(site).path(site.ids.ml)
+    assert post(site, "/api/update", {"id": site.ids.ml, "apply_url": APPLY_LINK})[0] == 200
+    agent_fill.save_form(kept, FORM, url=APPLY_LINK)
+    assert post(site, "/api/update", {"id": site.ids.ml, "notes": "hi"})[0] == 200
+    assert kept.is_file()
+    assert post(site, "/api/update", {"id": site.ids.ml, "apply_url": ""})[0] == 200
+    assert not kept.exists()
+
+
+def test_a_link_pasted_in_the_apply_dialog_is_saved_and_its_form_read_first(site, browser):
+    browser_forms(site)
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ml}'] button.apply")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert not page.is_checked("#apply-essays")
+    page.fill("#apply-link", APPLY_LINK)
+    assert page.is_checked("#apply-essays")  # what that form asks for, essays included
+    page.click("#apply-go")
+    wait_for(lambda: len(site.launch.calls) == 2)
+    assert [c[0] for c in site.launch.calls] == ["read-form", "apply"]
+    link = f"#grid tr[data-id='{site.ids.ml}'] a[href='{APPLY_LINK}']"
+    page.wait_for_selector(link, state="attached")
+    # Several jobs have a link each, so the dialog for them doesn't ask for one.
+    page.check(f"#grid input[data-id='{site.ids.fde}']")
+    page.check(f"#grid input[data-id='{site.ids.fde2}']")
+    page.click("#apply-selected")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.is_hidden("#apply-link")

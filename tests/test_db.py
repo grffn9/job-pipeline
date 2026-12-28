@@ -21,6 +21,7 @@ from job_pipeline.db import (
     NoDatabase,
     parse_date,
     started,
+    untouched,
 )
 from job_pipeline.models import STATUSES, Job, category_priority
 from job_pipeline.prefs import Prefs
@@ -420,6 +421,7 @@ NEW_COLUMNS = V2_ONLY | {
     "original_url",
     "fit",
     "fit_profile",
+    "apply_url",
 }
 
 
@@ -2405,3 +2407,62 @@ def test_parse_date_reads_english_months_whatever_the_machine_s_locale():
         assert parse_date("Oct. 1st, 2026") == date(2026, 10, 1)
     finally:
         locale.setlocale(locale.LC_TIME, before)
+
+
+# --- the link to where a job is applied to, when it isn't its posting's page ---
+
+APPLY_LINK = "https://forms.example.com/apply/1"
+
+
+def test_a_v22_database_gains_the_apply_link_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE jobs DROP COLUMN apply_url")
+    conn.execute("UPDATE schema_version SET version = 22")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.get(1)["apply_url"] == ""
+        db.update(1, apply_url=APPLY_LINK)
+        assert db.get(1)["apply_url"] == APPLY_LINK
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert list(tmp_path.glob("jobs-*-v22.db"))
+
+
+def test_an_apply_link_is_the_persons_own_and_forgets_the_boards_form(tmp_path):
+    scanned = make("ML Engineer", url=BOARD_LINK, form_read=True, essays=2, materials=["Resume"])
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([scanned], "2026-11-14")
+        assert untouched(db.get(1))
+        db.update(1, apply_url=APPLY_LINK)
+        row = db.get(1)
+        assert (row["form_read"], row["essays"], row["edited"]) == (False, 0, [])
+        assert row["url"] == BOARD_LINK and row["original_url"] == ""
+        assert not started(row) and not untouched(row)
+        # The board's form isn't the one applied through, so a scan never brings it back.
+        db.add([scanned], "2026-11-15")
+        row = db.get(1)
+        assert (row["form_read"], row["essays"], row["apply_url"]) == (False, 0, APPLY_LINK)
+        # The same link again changes nothing; clearing it lets the board's form count again.
+        db.set_form(1, ["Resume", "Cover Letter"], 1)
+        db.update(1, apply_url=APPLY_LINK)
+        assert db.get(1)["form_read"] is True
+        db.update(1, apply_url="")
+        assert db.get(1)["form_read"] is False
+        db.add([scanned], "2026-11-16")
+        assert (db.get(1)["form_read"], db.get(1)["essays"]) == (True, 2)
+
+
+def test_set_form_records_what_the_form_asks_but_never_over_a_correction(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        db.set_form(1, ["Resume", "Transcript"], 3)
+        row = db.get(1)
+        assert row["materials"] == "Resume, Transcript"
+        assert (row["essays"], row["form_read"]) == (3, True)
+        assert row["edited"] == []
+        db.update(1, materials="Portfolio")
+        db.set_form(1, ["Resume"], 1)
+        assert (db.get(1)["materials"], db.get(1)["essays"]) == ("Portfolio", 1)
