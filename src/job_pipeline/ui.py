@@ -1171,8 +1171,9 @@ def scan_summary(path: Path) -> dict | None:
     """What a scan's --summary file says, as the page shows it: how many companies were
     scanned, skipped (no job board) and failed, and each one's outcome (name, state, jobs,
     source, message without server paths, left_out: the jobs it left out for their link, as
-    survey.left_out keeps them) in the order scanned. None when the file is missing
-    or can't be read; a company row that isn't one is left out."""
+    survey.left_out keeps them, was_removed: the ids of the matches it skipped because the
+    person removed them) in the order scanned. None when the file is missing or can't be read;
+    a company row that isn't one is left out."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1193,6 +1194,7 @@ def scan_summary(path: Path) -> dict | None:
             "source": str(row["source"]) if row.get("source") else None,
             "message": redact.paths(str(row.get("message") or "")),
             "left_out": survey.left_out(row.get("left_out")),
+            "was_removed": survey.was_removed(row.get("was_removed")),
         })  # fmt: skip
     states = Counter(c["state"] for c in companies)
     return {"scanned": states["done"], "skipped": states["skipped"], "failed": states["failed"],
@@ -1722,7 +1724,11 @@ def _job_counts(jobs: list[dict]) -> dict:
 
 
 def company_rows(
-    companies: list[dict], book: dict[str, dict], rows: list[dict], busy: dict[str, str]
+    companies: list[dict],
+    book: dict[str, dict],
+    rows: list[dict],
+    busy: dict[str, str],
+    removed: Iterable[dict] = (),
 ) -> list[dict]:
     """The survey's companies, in its list's order, as the Companies tab shows them: what the
     survey has (name, selected, custom, type, why, careers), the person's notes, the company's
@@ -1730,8 +1736,10 @@ def company_rows(
     latest day one was found) and how it stands:
     status, one of COMPANY_STATES, with the last scan's message, source and scanned_at, and
     left_out: the jobs that scan left out for their link (title, url, reason), less any whose
-    link is a stored job's now, as one added through Add job is. book is
-    CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
+    link is a stored job's now, as one added through Add job is, and was_removed: the ids of
+    the matches that scan skipped because the person removed them, less any restored since
+    (none for an unticked company, whose jobs don't show). book is CompanyBook.entries(), rows
+    the account's stored jobs, removed the ones the person removed, busy the companies queued or
     scanning ("queued" | "running"), each keyed by db.norm of the name. Companies that have
     stored jobs but aren't on the list follow the listed ones, by name, with listed False and
     status "unlisted": their jobs show on Jobs, and the page offers to add them."""
@@ -1739,6 +1747,7 @@ def company_rows(
     for row in rows:
         found.setdefault(norm(row.get("company")), []).append(row)
     saved = {str(r.get("url") or "").strip() for r in rows} - {""}
+    gone = {r["id"] for r in removed}
     out = []
     for c in companies:
         key = norm(c.get("name"))
@@ -1770,6 +1779,11 @@ def company_rows(
                 "left_out": [
                     j for j in survey.left_out(scan.get("left_out")) if j["url"] not in saved
                 ],
+                "was_removed": [
+                    i
+                    for i in survey.was_removed(scan.get("was_removed"))
+                    if i in gone and c.get("selected")
+                ],
             }
             | _job_counts(jobs)
         )
@@ -1795,6 +1809,7 @@ def company_rows(
                 "source": None,
                 "scanned_at": None,
                 "left_out": [],
+                "was_removed": [],
             }
             | _job_counts(found[key])
         )
@@ -3817,8 +3832,9 @@ class Handler(BaseHTTPRequestHandler):
         if ws.company_scans is not None:
             busy |= ws.company_scans.states()
         rows, _ = self._stored()
+        removed, _ = self._stored(removed=True)
         return {
-            "companies": company_rows(companies, ws.book.entries(), rows, busy),
+            "companies": company_rows(companies, ws.book.entries(), rows, busy, removed),
             "can_rescan": ws.company_scans is not None,
         }
 
@@ -4774,7 +4790,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _restore_jobs(self, body) -> dict:
         """Put removed jobs back as they were: {"ids": [job id, ...]} (or {"id": job id}), as
-        the toast's Undo and the Removed jobs list do (JobDB.restore_jobs). One that isn't
+        the toast's Undo, the Removed jobs list and the Companies tab's restore of the matches
+        a scan skipped do (JobDB.restore_jobs). One that isn't
         there (404) restores none."""
         ids = _job_ids(body)
         return self._removed_or_restored(ids, lambda db: db.restore_jobs(ids))

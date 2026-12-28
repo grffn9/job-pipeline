@@ -35,6 +35,8 @@
 // ticks it there (for {press: "restore-selected"}), {removeLink: id}
 // presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
 // on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
+// "restore-skipped" presses the last scan summary's button for the matches it skipped as removed
+// (a company's own is {company, do: "restore-skipped"});
 // `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
@@ -838,6 +840,8 @@ async function main() {
       const box = [...node("more-list").walk()].find((n) => n.tag === "input" && n.attrs["data-name"] === action.untickMore);
       box.checked = false;
       box.fire("change");
+    } else if (action === "restore-skipped") {
+      node("scan-summary").querySelector("button.restore-skipped").fire("click");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
     } else if (action.tick) {

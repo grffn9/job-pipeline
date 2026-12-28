@@ -2794,6 +2794,44 @@ def test_the_last_scans_summary_says_how_many_jobs_were_left_out_for_their_link(
     assert not any("left out" in s for s in clean["text"])
 
 
+def test_a_scan_says_how_many_removed_matches_it_skipped_and_restores_the_ones_still_removed():
+    scan = scan_done(("Acme", "done", "2 jobs"), ("Zeta", "done", "1 job"))
+    scan["summary"]["companies"][0]["was_removed"] = [7, 8]
+    scan["summary"]["companies"][1]["was_removed"] = [9]
+    before = [firm("Acme", was_removed=[7, 8]), firm("Zeta")]  # 9 was restored since
+    after = [firm("Acme", was_removed=[]), firm("Zeta")]
+    page = company_views(before) | {
+        "/api/scan": scan,
+        "/api/companies": [{"companies": c, "can_rescan": True} for c in (before, after)],
+        "/api/jobs/restore": {"ok": True, "ids": [7, 8], "jobs": [job(1), job(7)], "removed": 0},
+    }
+    shown = run_page(page)
+    line = "3 matches were skipped because you removed them earlier. "
+    assert line in shown["text"]
+    assert "2 matches skipped because you removed them " in shown["text"]  # Acme's row
+    assert shown["text"].count("Restore 2 jobs") == 2
+    assert "null" not in shown["text"]  # a line with nothing to say is left out, not drawn
+    for press in ("restore-skipped", {"company": "Acme", "do": "restore-skipped"}):
+        put_back = run_page(page, actions=[press])
+        sent = [c["body"] for c in put_back["calls"] if c["path"] == "/api/jobs/restore"]
+        assert sent == [{"ids": [7, 8]}]
+        assert put_back["rows"] == [1, 7]
+        assert line in put_back["text"] and "Restore 2 jobs" not in put_back["text"]
+        assert_no_cli_details(put_back["text"])
+
+
+def test_a_scan_that_skipped_no_removed_match_says_nothing_of_them():
+    shown = run_page(company_views([firm("Acme")]) | {"/api/scan": scan_done(("Acme", "done", ""))})
+    assert not any("because you removed" in s or s.startswith("Restore ") for s in shown["text"])
+
+
+@pytest.mark.parametrize("other", ["done", "failed"])
+def test_a_finished_scans_toast_counts_the_removed_matches_it_skipped(other):
+    done = scan_done(("Acme", "done", "1 job"), ("Zeta", other, "board is down"))
+    done["summary"]["companies"][0]["was_removed"] = [7]
+    assert "1 match skipped because you removed it earlier" in finished_scan(done)["toast"]
+
+
 def test_the_page_has_the_left_out_dialog():
     page = INDEX.read_text(encoding="utf-8")
     assert 'id="left-out-dialog"' in page and 'id="left-out-groups"' in page

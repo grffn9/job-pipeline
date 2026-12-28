@@ -29,6 +29,7 @@ from .onboarding import (
     _write_atomic,
 )
 from .onboarding import left_out as onboarding_left_out
+from .onboarding import was_removed as onboarding_was_removed
 from .sources import registry
 
 BOOK_FILE = "companies.json"
@@ -216,11 +217,14 @@ class CompanyBook:
 
     def record_scan(self, name: str, outcome: Mapping) -> None:
         """Keep how a company's last scan went (a pull's outcome) and when it ended, with the
-        jobs it left out for their link (left_out, kept only when there are some). Nothing is
-        kept for a company taken off the list while it was scanned."""
+        jobs it left out for their link (left_out) and the ids of those it skipped because the
+        person removed them (was_removed), each kept only when there are some. Nothing is kept
+        for a company taken off the list while it was scanned."""
         scan = {k: outcome.get(k) for k in SCAN_KEYS} | {"at": self.clock()}
         if left_out := onboarding_left_out(outcome.get("left_out")):
             scan["left_out"] = left_out
+        if was_removed := onboarding_was_removed(outcome.get("was_removed")):
+            scan["was_removed"] = was_removed
         with self._changing():  # a removal forgets the company after this, or was seen here
             if self._taken_off(name):
                 return

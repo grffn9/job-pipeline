@@ -380,6 +380,9 @@ class AddResult:
     added: int = 0
     updated: list[int] = field(default_factory=list)  # ids of existing rows that changed
     removed: int = 0  # postings left out because the person removed their job
+    # ids of the removed jobs those postings matched, once each, for offering to restore them;
+    # one the scan rates too far from the person's experience is no match, so it isn't here.
+    was_removed: list[int] = field(default_factory=list)
 
 
 def started(rec: dict) -> bool:
@@ -857,8 +860,8 @@ class JobDB:
         rated too far from their experience (fit.too_far) gets no row, but its score goes on
         the row it already has.
 
-        Returns how many rows were added, the ids of existing rows that changed, and how many
-        postings were left out as removed.
+        Returns how many rows were added, the ids of existing rows that changed, how many
+        postings were left out as removed, and the ids of the removed jobs they matched.
         """
         result = AddResult()
         with self.write():
@@ -866,6 +869,8 @@ class JobDB:
                 cur = self.find(job)
                 if cur is not None and cur["removed"]:
                     result.removed += 1
+                    if not fit.too_far(job.fit) and cur["id"] not in result.was_removed:
+                        result.was_removed.append(cur["id"])
                     continue
                 if cur is not None:
                     if changes := _merge(cur, job):

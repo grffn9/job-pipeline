@@ -1986,7 +1986,8 @@ def skills_answered(answers: dict) -> list[str]:
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---
 
-# company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out"
+# company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out",
+# and, when it skipped any the person had removed, "was_removed"
 Fetch = Callable[[str], dict]
 PULL_STATES = ("done", "skipped", "failed")
 PULL_FILE = "pull.json"  # an unfinished pull, in the account's folder (Pull's saved)
@@ -1994,6 +1995,7 @@ PULL_FILE = "pull.json"  # an unfinished pull, in the account's folder (Pull's s
 # per company, each title, link and reason cut to these lengths (an Add job's own limits).
 LEFT_OUT_LIMIT = 100
 LEFT_OUT_TEXT = {"title": 300, "url": 2000, "reason": 100}
+WAS_REMOVED_LIMIT = 500  # job ids per company, more than a scan classifies (scan.MAX_CANDIDATES)
 
 
 def left_out(value: object) -> list[dict]:
@@ -2013,6 +2015,18 @@ def left_out(value: object) -> list[dict]:
         if len(out) == LEFT_OUT_LIMIT:
             break
     return out
+
+
+def was_removed(value: object) -> list[int]:
+    """The ids of the jobs a scan matched but skipped because the person removed them
+    (db.AddResult.was_removed), once each and at most WAS_REMOVED_LIMIT; anything that isn't a
+    job id (a hand-edited file's) is left out."""
+    ids = (
+        i
+        for i in (value if isinstance(value, list) else ())
+        if isinstance(i, int) and not isinstance(i, bool) and i > 0
+    )
+    return list(dict.fromkeys(ids))[:WAS_REMOVED_LIMIT]
 
 
 def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
@@ -2045,12 +2059,14 @@ def board_scanner(
     """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
     either skipping a company with none), scan it (scan(company) answers like
     scan.scan_company: .matches, .error and .link_left_out(), the jobs its link kept out, which
-    the outcome's left_out lists), and save the matches. sources may be a function that reads
-    sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the row then
-    says what was found. The company keeps its sources.yaml name, as a scan of the checklist
-    would. A scan's error is that company's failure; one that raises fails too. The matches are
-    saved within saving(company) (CompanyBook.saving), and not at all when it gives False: the
-    company was removed while it was scanned."""
+    the outcome's left_out lists), and save the matches (save may answer with the ids of the
+    ones it skipped because the person removed them, the outcome's was_removed). sources may be
+    a function that reads sources.yaml afresh, so a board find just added (boards.Finder) is
+    scanned; the row then says what was found. The company keeps its sources.yaml name, as
+    a scan of the checklist would. A scan's error is that company's failure;
+    one that raises fails too. The matches are saved within saving(company)
+    (CompanyBook.saving), and not at all when it gives False: the company was removed while it
+    was scanned."""
 
     def on_file() -> Mapping[str, Mapping]:
         return sources() if callable(sources) else sources
@@ -2075,7 +2091,8 @@ def board_scanner(
             if not listed:
                 return {"state": "skipped", "source": found["source"], "jobs": None,
                         "message": "no longer on your list"}  # fmt: skip
-            save([*matches, *(getattr(result, "far", None) or [])])  # far ones: only rated
+            # far ones: only rated
+            skipped = was_removed(save([*matches, *(getattr(result, "far", None) or [])]))
         message = _jobs(len(matches))
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
@@ -2084,6 +2101,8 @@ def board_scanner(
         dropped = getattr(result, "link_left_out", None)
         if kept_out := left_out(dropped() if callable(dropped) else []):
             done["left_out"] = kept_out
+        if skipped:
+            done["was_removed"] = skipped
         return done
 
     return pull
@@ -2091,7 +2110,8 @@ def board_scanner(
 
 def outcome(result: object) -> dict:
     """A fetch's answer in the shape the page shows, with left_out only when it left jobs out
-    for their link; anything else is the fetch failing."""
+    for their link and was_removed only when it skipped jobs the person removed; anything else
+    is the fetch failing."""
     if not isinstance(result, dict):
         return {"state": "failed", "message": "the pull returned nothing usable"}
     state = result.get("state", "done")
@@ -2104,6 +2124,8 @@ def outcome(result: object) -> dict:
     }
     if kept_out := left_out(result.get("left_out")):
         out["left_out"] = kept_out
+    if skipped := was_removed(result.get("was_removed")):
+        out["was_removed"] = skipped
     return out
 
 

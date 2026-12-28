@@ -1773,6 +1773,15 @@ def test_the_pull_says_which_jobs_the_scan_left_out_for_their_link():
     assert onboarding.outcome(result)["left_out"] == gone  # as a pull and a rescan report it
 
 
+def test_the_pull_says_which_removed_jobs_it_skipped():
+    scanned = FakeScan({"Fidelity": ([Job("Fidelity", "Financial Analyst", "u1")], "")})
+    result = onboarding.board_scanner(SOURCES, scanned, lambda jobs: [5, 5, 2])("Fidelity")
+    assert result["was_removed"] == [5, 2]
+    assert onboarding.outcome(result)["was_removed"] == [5, 2]
+    assert "was_removed" not in onboarding.outcome({"state": "done", "was_removed": "nope"})
+    assert onboarding.was_removed([0, -1, "3", None, 3]) == [3]
+
+
 def test_the_jobs_left_out_are_kept_only_as_short_text():
     long = {"title": "T" * 400, "url": "https://x/" + "a" * 3000, "reason": "link leads nowhere"}
     kept = onboarding.left_out([

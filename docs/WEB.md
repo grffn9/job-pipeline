@@ -555,8 +555,11 @@ the companies you kept, each through its `sources.yaml` board, never the server'
 (`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
 no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
 tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
-the reason, and how many jobs were left out for their link, and updates each company's Status
-(`scan --summary PATH` writes the same as JSON, each company's left-out jobs as `left_out`).
+the reason, and how many jobs were left out for their link, and updates each company's Status.
+It also says how many matches it skipped because you removed those jobs earlier, with a
+**Restore N jobs** button that puts them all back; each company's row has the same for its own.
+Jobs rated too far from your experience aren't counted. (`scan --summary PATH` writes the same as
+JSON, each company's left-out jobs as `left_out` and the skipped jobs' ids as `was_removed`.)
 Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
