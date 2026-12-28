@@ -400,6 +400,7 @@ BOARDS = {
     "ashby": ({"org": "acme"}, "ashby:acme:700077"),
     "eightfold": ({"base": "https://acme.example", "domain": "acme.com"}, "ef:acme.com:700077"),
     "greenhouse": ({"board": "acme"}, "gh:acme:700077"),
+    "ibm": ({}, "ibm:700077"),
     "lever": ({"site": "acme"}, "lever:acme:700077"),
     "oracle_hcm": ({"host": "acme.example", "site": "CX_1"}, "ohcm:acme:700077"),
     "smartrecruiters": ({"company": "acme"}, "sr:acme:700077"),

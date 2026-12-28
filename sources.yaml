@@ -10,11 +10,11 @@ Fidelity:
   tenant: fmr
   site: FidelityCareers
 
-# Custom IBM search site with job detail pages on careers.ibm.com. The JSON API returned 878 hits for 'machine learning', so listings are confirmed. The HTML page itself needs JS.
+# IBM's own careers site, through its public search API. Probed OK: about 5,200 postings, 1,226 in the US.
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 IBM:
-  source: llm
+  source: ibm
   careers_url: https://www.ibm.com/careers/search?q=machine%20learning
-  hint: 'The search page renders client-side, but its backend is a public JSON endpoint: POST https://www-api.ibm.com/search/api/v2 with {appId:''careers'',scopes:[''careers2''],query:{bool:{must:[{simple_query_string:{query:''<kw>'',fields:[''title^3'',''description^2'',''body'']}}]}},size,from,_source:[''title'',''url'',''field_keyword_19'']}. It returns job URLs of the form careers.ibm.com/careers/JobDetail?jobId=N, and field_keyword_19 holds the location.'
 
 # Avature (not supported). The SearchJobs page listed about 10 broad role folders, all in Verona, WI.
 Epic:

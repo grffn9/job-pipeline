@@ -17,8 +17,10 @@ from job_pipeline.sources import (
     ashby,
     eightfold,
     greenhouse,
+    ibm,
     lever,
     oracle_hcm,
+    parse_link,
     smartrecruiters,
     workable,
     workday,
@@ -659,6 +661,93 @@ def test_amazon_workplace_only_when_every_location_agrees(monkeypatch, kinds, wo
     [job] = amazon.fetch({}, ["ml"])
     assert job.workplace == workplace
     assert job.countries == ["CZ"]
+
+
+# ---------------------------------------------------------------- ibm
+
+
+def ibm_row(number=700077, **kw):
+    return {
+        "title": "AI Engineer",
+        "url": f"https://careers.ibm.com/careers/JobDetail?jobId={number}",
+        "field_text_01": number,
+        "field_keyword_05": "United States",
+        "field_keyword_08": "Research",
+        "field_keyword_17": "Hybrid",
+        "field_keyword_18": "Professional",
+        "field_keyword_19": "Dallas, US",
+        "field_keyword_21": ["Dallas"],
+        **kw,
+    }
+
+
+def ibm_reply(*rows):
+    return {"hits": {"total": {"value": len(rows)}, "hits": [{"_source": r} for r in rows]}}
+
+
+def test_ibm_lists_every_page_in_a_fixed_order(monkeypatch):
+    fake = FakeHTTP(ibm_reply(*map(ibm_row, range(1, 101))), ibm_reply(ibm_row(100), ibm_row(101)))
+    monkeypatch.setattr(ibm, "post_json", fake)
+    jobs = ibm.fetch({}, ["ignored"])
+    assert [j.job_id for j in jobs] == [f"ibm:{n}" for n in range(1, 102)]
+    assert [body["from"] for _, body in fake.calls] == [0, 100]
+    assert all(body["sort"] == [{"_id": "asc"}] for _, body in fake.calls)
+    assert (jobs[0].location, jobs[0].countries) == ("Dallas, United States", ["US"])
+    assert jobs[0].workplace == "hybrid" and not jobs[0].description
+
+
+@pytest.mark.parametrize(
+    ("place", "cities", "places"),
+    [
+        ("Multiple Cities", ["Durham", "NEW YORK"], ["Durham, United States",
+                                                     "New York, United States"]),
+        ("No City, US", ["No City"], ["United States"]),
+        ("Multiple Cities", None, ["United States"]),
+        ("Austin, US", None, ["Austin, United States"]),
+    ],
+)  # fmt: skip
+def test_ibm_places(monkeypatch, place, cities, places):
+    row = ibm_row(field_keyword_19=place, field_keyword_21=cities)
+    monkeypatch.setattr(ibm, "post_json", FakeHTTP(ibm_reply(row)))
+    [job] = ibm.fetch({}, [])
+    assert [job.location, *job.extra_locations] == places
+
+
+def test_ibm_describe_reads_one_posting_without_the_index_tags(monkeypatch):
+    tail = " United States Research Hybrid Professional Dallas, US Dallas (0147) IBM Python"
+    fake = FakeHTTP(ibm_reply(ibm_row(body="Build models. Needs 2 years." + tail)))
+    monkeypatch.setattr(ibm, "post_json", fake)
+    job = Job("IBM", "", "", source="ibm", job_id="ibm:700077")
+    assert ibm.describe(job, {}) == "Build models. Needs 2 years."
+    assert (job.title, job.location) == ("AI Engineer", "Dallas, United States")
+    assert fake.calls[0][1]["query"]["bool"]["must"] == [{"term": {"field_text_01": 700077}}]
+
+
+def test_ibm_tells_a_closed_posting_from_a_changed_api(monkeypatch):
+    job = Job("IBM", "AI Engineer", "", source="ibm", job_id="ibm:700077")
+    monkeypatch.setattr(ibm, "post_json", FakeHTTP(ibm_reply()))
+    assert ibm.describe(job, {}) == ""
+    monkeypatch.setattr(ibm, "post_json", FakeHTTP({"errors": ["Invalid value"]}))
+    with pytest.raises(FetchError):
+        ibm.describe(job, {})
+    with pytest.raises(FetchError):
+        ibm.fetch({}, [])
+
+
+@pytest.mark.parametrize(
+    ("url", "job_id"),
+    [
+        ("https://careers.ibm.com/careers/JobDetail?jobId=149655", "ibm:149655"),
+        ("https://careers.ibm.com/en_US/careers/JobDetail?jobId=149655", "ibm:149655"),
+        ("https://careers.ibm.com/en_US/careers/JobDetail/Data-Scientist/73577", "ibm:73577"),
+        ("https://careers.ibm.com/careers/JobDetail?jobId=x", None),
+        ("https://careers.ibm.com/careers/SearchJobs", None),
+        ("https://careers.ibm.com.evil.example/careers/JobDetail?jobId=1", None),
+    ],
+)
+def test_ibm_links(url, job_id):
+    found = parse_link(url)
+    assert (found and (found.source, found.job_id)) == (job_id and ("ibm", job_id))
 
 
 # ---------------------------------------------------------------- oracle hcm
@@ -1422,4 +1511,4 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
     from job_pipeline.sources import registry
 
     without = {name for name, src in registry().items() if src.apply_page is None}
-    assert without == {"workday", "smartrecruiters", "eightfold", "oracle_hcm", "amazon"}
+    assert without == {"workday", "smartrecruiters", "eightfold", "oracle_hcm", "amazon", "ibm"}
