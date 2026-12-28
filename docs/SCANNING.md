@@ -3,9 +3,9 @@
 How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
-   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, Apple, IBM). Big boards are
+   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Phenom, Google, Apple). Big boards are
    searched with AI/ML keywords instead of listed in full. Companies with no public API
-   (Google, Meta, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
+   (Meta, Microsoft, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
    hybrid, onsite), countries and pay come from the board's own fields when it has them.
 2. **Prefilter** titles with broad regexes (AI/ML/FDE terms; drops senior, staff, lead,
    manager, intern and co-op titles). At AI-native companies every engineering title passes.

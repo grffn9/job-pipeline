@@ -879,7 +879,7 @@ main {
   margin: 4px 0 0;
 }
 
-/* drag a header onto another to swap the two columns */
+/* drag a header between two others to move its column there */
 .grid tr.heads th[draggable] {
   cursor: grab;
 }
@@ -900,8 +900,12 @@ main {
   opacity: 0.5;
 }
 
-.grid tr.heads th.over {
-  box-shadow: inset 0 0 0 2px var(--accent);
+.grid tr.heads th.drop-before {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.grid tr.heads th.drop-after {
+  box-shadow: inset -3px 0 0 var(--accent);
 }
 
 .grid th[aria-sort="ascending"],

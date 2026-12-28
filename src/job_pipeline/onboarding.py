@@ -24,7 +24,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -2053,6 +2053,13 @@ def _jobs(n: int) -> str:
     return f"{n} job" if n == 1 else f"{n} jobs"
 
 
+def scan_message(jobs: int, notes: Iterable[str] = ()) -> str:
+    """What a company's row says of its scan: the jobs found, then the scan's own notes on how
+    far it got ("0 jobs (the AI found no postings on its careers site)")."""
+    said = "; ".join(notes)
+    return f"{_jobs(jobs)} ({said})" if said else _jobs(jobs)
+
+
 def board_scanner(
     sources: Mapping[str, Mapping] | Callable[[], Mapping[str, Mapping]],
     scan: Callable[[Company], object],
@@ -2097,7 +2104,7 @@ def board_scanner(
                         "message": "no longer on your list"}  # fmt: skip
             # far ones: only rated
             skipped = was_removed(save([*matches, *(getattr(result, "far", None) or [])]))
-        message = _jobs(len(matches))
+        message = scan_message(len(matches), getattr(result, "notes", None) or [])
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
         done = {"state": "done", "source": found["source"], "jobs": len(matches),

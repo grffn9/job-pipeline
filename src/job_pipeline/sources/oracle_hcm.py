@@ -15,14 +15,18 @@ from . import SLUG_RE, Source
 MAX_PER_QUERY = 200
 
 _WORKPLACE_CODES = {"ORA_ON_SITE": "onsite", "ORA_REMOTE": "remote", "ORA_HYBRID": "hybrid"}
-# WorkplaceType is the site's own label for the code (Dell shows ORA_REMOTE as "Field").
+# WorkplaceType is the site's own label for the code. Dell labels ORA_REMOTE "Field": work at
+# customers' sites, which isn't remote work.
+_FIELD = "field"
 _WORKPLACE_LABELS = {"onsite": "onsite", "remote": "remote", "hybrid": "hybrid"}
 
 
 def _workplace(r: dict) -> str:
+    label = "".join(c for c in str(r.get("WorkplaceType") or "").lower() if c.isalpha())
+    if label == _FIELD:
+        return ""
     if code := _WORKPLACE_CODES.get(r.get("WorkplaceTypeCode") or ""):
         return code
-    label = "".join(c for c in str(r.get("WorkplaceType") or "").lower() if c.isalpha())
     return _WORKPLACE_LABELS.get(label, "")
 
 

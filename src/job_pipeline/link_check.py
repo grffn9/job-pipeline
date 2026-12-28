@@ -102,6 +102,49 @@ class _Names(HTMLParser):
             self.found[-1] += data
 
 
+class _Expired(HTMLParser):
+    """Where a page keeps a notice it isn't showing: Phenom's careers sites put their "no longer
+    available" view, hidden, in every open posting's page. spans holds each one's (start, end)."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.spans: list[tuple[int, int]] = []
+        self._lines = [0]
+        for line in html.split("\n"):
+            self._lines.append(self._lines[-1] + len(line) + 1)
+        self._tag, self._depth, self._start = "", 0, 0
+        self.feed(html)
+
+    def _at(self) -> int:
+        line, column = self.getpos()
+        return self._lines[line - 1] + column
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth:
+            self._depth += tag == self._tag
+            return
+        given = dict(attrs)
+        hidden = "hide" in (given.get("class") or "").split()
+        if hidden and given.get("ph-page-state") == "expired":
+            self._tag, self._depth, self._start = tag, 1, self._at()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        pass  # opens nothing
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._depth and tag == self._tag:
+            self._depth -= 1
+            if not self._depth:
+                self.spans.append((self._start, self._at()))
+
+
+def _shown(html: str) -> str:
+    """A page's HTML without the closed notice it holds but doesn't show (_Expired)."""
+    for start, end in reversed(_Expired(html).spans):
+        html = html[:start] + html[end:]
+    return html
+
+
 def _words(text: str) -> set[str]:
     """The words of a title, whatever its case, accents, punctuation or entity escapes."""
     plain = unicodedata.normalize("NFKD", unescape(text))
@@ -145,7 +188,7 @@ def problem(job: Job, *, listed: bool = False) -> str:
         return MISSING
     if _names(page, job.title):
         # A board that just listed the job knows better than a phrase on its page.
-        closed = not listed and _closed(html_to_text(page.html))
+        closed = not listed and _closed(html_to_text(_shown(page.html)))
         return CLOSED if closed else ""
     if listed and not _lost_id(job, page.url):
         return ""

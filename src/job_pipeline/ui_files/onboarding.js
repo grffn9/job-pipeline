@@ -1429,7 +1429,9 @@
     }
 
     draw();
-    if (step.pull) startPull(); // the companies are picked: pull their jobs meanwhile
+    // The companies are picked: pull their jobs meanwhile. Editing a saved order on the profile
+    // only shows the pull as it stands: a new order ranks the same jobs and needs no scan.
+    if (step.pull) (survey.editing && answered(step) ? showPull : startPull)();
     return {
       body: el("div", { class: "rank" }, list, step.pull ? pullPanel() : null),
       value: () => kept(),
@@ -1470,7 +1472,12 @@
     }
     if (pull.state === "idle") {
       box.replaceChildren(
-        el("p", { class: "muted", text: "Jobs are pulled from your companies while you rank your priorities." }),
+        el("p", {
+          class: "muted",
+          text: survey.complete
+            ? "Your companies aren't being scanned now. To look for new jobs, scan them from the Companies tab."
+            : "Jobs are pulled from your companies while you rank your priorities.",
+        }),
       );
       return;
     }
