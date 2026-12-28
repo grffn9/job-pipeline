@@ -4874,16 +4874,14 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def _save_columns(self, body) -> dict:
-        """Save the Jobs table's column order and hidden columns for the signed-in account:
-        {"order": [column key, ..., left to right], "hidden": [column key, ...]}; [] for
-        either resets it to the server's own order. "widths" ({column key: pixels}) and
+        """Save the Jobs table's column order, hidden columns and sort for the signed-in account:
+        {"order": [column key, ..., left to right], "hidden": [column key, ...], "sort": {"key":
+        column key, "dir": 1 | -1}}; [] for either list resets it to the server's own order, and
+        no sort means the jobs aren't sorted by a column. "widths" ({column key: pixels}) and
         "heights" ({job id: pixels}) are kept as they are when left out (ColumnPrefs.save)."""
         body = body if isinstance(body, dict) else {}
-        return {
-            "layout": self._ws().columns.save(
-                body.get("order"), body.get("hidden"), body.get("widths"), body.get("heights")
-            )
-        }
+        keys = ("order", "hidden", "sort", "widths", "heights")
+        return {"layout": self._ws().columns.save(*(body.get(k) for k in keys))}
 
     def _validate_manual_url(self, body) -> str:
         """Validate and resolve a manual job's URL before profile-completion gating.

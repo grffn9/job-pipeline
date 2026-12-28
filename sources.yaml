@@ -286,11 +286,11 @@ Apple:
   source: apple
   careers_url: https://jobs.apple.com/en-us/search?search=machine%20learning&sort=relevance
 
-# /jobs?q= redirects to /jobsearch/?q=, which loads (HTTP 200). The listings are client-rendered, so no job titles were found in the static HTML; not verified.
+# Meta's own careers site, through its job sitemap (1,482 postings) and their pages. The first scan reads every page, in about 20 minutes; later ones only the new.
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 Meta:
-  source: llm
+  source: meta
   careers_url: https://www.metacareers.com/jobsearch/?q=machine+learning
-  hint: Meta's custom metacareers.com site renders listings client-side through GraphQL, so plain fetches return a JS shell. Use a WebSearch for 'site:metacareers.com/jobs machine learning engineer' or a rendering browser; job pages are at metacareers.com/jobs/<id>/.
 
 # Oracle Recruiting Cloud. Probe with --query engineer gave OK 199 postings, 2 passing the AI/ML title filter (e.g. Full-stack Software Engineer II - AI Engineering).
 JP Morgan:

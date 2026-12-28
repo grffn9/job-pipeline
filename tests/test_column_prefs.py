@@ -87,3 +87,16 @@ def test_broken_sizes_in_the_file_are_left_out(prefs):
     saved = LAYOUT | {"widths": {"pay": "wide", "title": 90}, "heights": [1]}
     prefs.path.write_text(json.dumps(saved), encoding="utf-8")
     assert prefs.load() == LAYOUT | {"widths": {"title": 90}}
+
+
+def test_a_sort_and_the_sizes_are_saved_side_by_side(prefs):
+    sort = {"key": "pay", "dir": -1}
+    prefs.save(**LAYOUT, sort=sort, **SIZES)
+    assert prefs.load() == LAYOUT | SIZES | {"sort": sort}
+    prefs.save(**LAYOUT)  # the sort cleared
+    assert prefs.load() == LAYOUT | SIZES
+
+
+def test_a_broken_saved_sort_is_left_out_and_the_columns_kept(prefs):
+    prefs.path.write_text(json.dumps(LAYOUT | {"sort": {"key": "pay", "dir": "up"}}), "utf-8")
+    assert prefs.load() == LAYOUT

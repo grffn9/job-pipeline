@@ -2482,6 +2482,74 @@ def test_the_column_menu_has_no_reset_when_nothing_was_changed():
     assert "Reset columns" not in shown["columnMenu"]["items"]
 
 
+# --- the Jobs table's sort, kept with the account ---
+
+SORTED = {"key": "company", "dir": -1}
+
+
+def sorted_views(sort: dict | None = SORTED, **layout) -> dict:
+    """Three jobs whose rank order is Beta, Acme, Zeta, with sort saved to the account."""
+    jobs = [job(1, company="Beta"), job(2, company="Acme"), job(3, company="Zeta")]
+    saved = {"order": [], "hidden": []} | layout | ({"sort": sort} if sort else {})
+    changed = {"/api/order": {"ok": True}}
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=FOUR, layout=saved)} | changed
+
+
+def test_sorting_the_jobs_saves_the_sort_to_the_account():
+    press = {"sort": "Company"}
+    shown = run_page(sorted_views(None), actions=[press] * 3)
+    none = {"order": [], "hidden": []}
+    assert columns_calls(shown) == [
+        none | {"sort": {"key": "company", "dir": 1}},
+        none | {"sort": SORTED},
+        none,  # the third press goes back to rank order
+    ]
+
+
+def test_the_accounts_saved_sort_is_used_on_the_next_visit():
+    shown = run_page(sorted_views())
+    assert shown["rows"] == [3, 1, 2]
+    assert "Company ▼" in shown["text"]
+    assert columns_calls(shown) == []
+
+
+def test_a_saved_sort_by_a_column_that_is_gone_is_ignored():
+    shown = run_page(sorted_views({"key": "gone", "dir": 1}))
+    assert shown["rows"] == [1, 2, 3]
+
+
+def test_changing_the_columns_keeps_the_saved_sort():
+    actions = [{"rightClick": "notes"}, {"columnItem": "Hide Notes"}]
+    shown = run_page(sorted_views(), actions=actions)
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["notes"], "sort": SORTED}
+
+
+def test_reset_columns_forgets_the_saved_sort():
+    actions = [{"rightClick": "title"}, {"columnItem": "Reset columns"}]
+    shown = run_page(sorted_views(hidden=["notes"]), actions=actions)
+    assert shown["rows"] == [1, 2, 3]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": []}
+
+
+def test_moving_a_row_of_a_sorted_table_clears_the_saved_sort():
+    # The rows as moved are now the person's own order, which a refresh must show.
+    shown = run_page(sorted_views(), actions=[{"dragRow": 2, "onto": 3, "half": "top"}])
+    assert shown["rows"] == [2, 3, 1]
+    assert columns_calls(shown) == [{"order": [], "hidden": []}]
+
+
+def test_moving_a_row_of_an_unsorted_table_saves_no_layout():
+    shown = run_page(sorted_views(None), actions=[{"dragRow": 2, "onto": 1, "half": "top"}])
+    assert columns_calls(shown) == []
+
+
+def test_a_browsers_old_layout_moves_to_the_account_without_losing_its_sort():
+    storage = {HIDDEN_KEY: json.dumps(["notes"])}
+    shown = run_page(sorted_views(), storage=storage)
+    assert columns_calls(shown) == [{"order": [], "hidden": ["notes"], "sort": SORTED}]
+    assert shown["rows"] == [3, 1, 2]
+
+
 def test_the_selected_cell_moves_with_its_column():
     shown = run_page(
         four_views(),

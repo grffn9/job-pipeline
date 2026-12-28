@@ -262,4 +262,5 @@ keeps the workbook and lists why (for example another sheet, or a formula Excel 
   `JOB_PIPELINE_BROWSER_PROFILE`.
 - `profiles/` — each `job-pipeline ui` account's folder (gitignored, see [Accounts](WEB.md#accounts)),
   or `JOB_PIPELINE_PROFILES`.
-- `runs/` — run logs and pre-scan database backups, or `JOB_PIPELINE_RUNS`.
+- `runs/` — run logs and pre-scan database backups, or `JOB_PIPELINE_RUNS`. Its `postings/` keeps
+  the public postings scans share, or `JOB_PIPELINE_POSTINGS`.

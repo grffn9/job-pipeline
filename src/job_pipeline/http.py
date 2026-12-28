@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -40,11 +41,14 @@ _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: wort
 # pass: seconds between two requests to one of them, whichever threads make them. Workday did so
 # to 14 of 91 postings read one at a time, at random: the same address mostly answered a second
 # or two later. So a lone 429 costs a short wait, and only a run of them holds the site for long.
-SPACED_HOSTS = {"myworkdayjobs.com": 1.5}
+SPACED_HOSTS = {"myworkdayjobs.com": 1.5, "metacareers.com": 0.5}
 # Seconds every request to a spaced host waits after its first 429 in a row, its second, ...
 BLOCKED_PAUSES = (3.0, 6.0, 15.0, 30.0, 60.0)
 LONGEST_PAUSE = 60.0  # the most it waits, whatever its Retry-After says
 BLOCKED_TRIES = 6  # tries a request to a spaced host gets while the answer is 429
+# Requests this process has open to a site at once, whichever threads make them: Meta's pages are
+# about 1 MB each.
+AT_ONCE = {"metacareers.com": threading.BoundedSemaphore(2)}
 
 
 class _Spacing:
@@ -120,6 +124,13 @@ def _host(url: str) -> str:
 
 
 _spacing = _Spacing()
+
+
+def _turn(url: str) -> AbstractContextManager:
+    """One of the requests url's site may have open at once (AT_ONCE), held until it is read."""
+    host = _host(url)
+    ends = (s for end, s in AT_ONCE.items() if host == end or host.endswith("." + end))
+    return next(ends, nullcontext())
 
 
 class FetchError(RuntimeError):
@@ -247,7 +258,7 @@ def _reply(
             _require_public(address)
             if not _spacing.wait(address):
                 raise FetchError(f"HTTP 429 for {url}", 429)
-            with _opener().open(req, timeout=timeout) as resp:
+            with _turn(address), _opener().open(req, timeout=timeout) as resp:
                 _spacing.answered(address)
                 body = _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
                 return body, resp.geturl()

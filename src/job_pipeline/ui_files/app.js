@@ -267,19 +267,20 @@ function localLayout() {
   return { order: list(ORDER_KEY), hidden: list(HIDDEN_KEY) };
 }
 
-// Save the account's column order and hidden columns; [] for either resets it to the
-// server's own order. sizes ({widths} and/or {heights}) saves those too; left out, the account
-// keeps the ones it has. One save at a time, in the order asked, so the last change is the one
-// kept. Resolves to the saved layout, or null when it failed (shown as a toast); callers other
-// than loadJobs don't wait for it.
+// Save the account's column order and hidden columns, with the sort shown now; [] for either
+// list resets it to the server's own order. sizes ({widths} and/or {heights}) saves those too;
+// left out, the account keeps the ones it has. One save at a time, in the order asked, so the
+// last change is the one kept. Resolves to the saved layout, or null when it failed (shown as
+// a toast); callers other than loadJobs don't wait for it.
 let layoutSaves = Promise.resolve();
 function saveLayout(order, hidden, sizes = {}) {
+  const layout = { order, hidden, ...(state.sort ? { sort: state.sort } : {}), ...sizes };
   const save = async () => {
     try {
-      const data = await api("/api/columns", { order, hidden, ...sizes });
-      return data.layout || { order, hidden };
+      const data = await api("/api/columns", layout);
+      return data.layout || layout;
     } catch (e) {
-      showError(`Couldn't save your columns: ${e.message}`);
+      showError(`Couldn't save your columns and sort: ${e.message}`);
       return null;
     }
   };
@@ -296,6 +297,11 @@ function orderColumns(columns, order) {
   const byKey = new Map(columns.map((c) => [c.key, c]));
   let next = 0;
   return columns.map((c) => (placed.has(c.key) ? byKey.get(saved[next++]) : c));
+}
+
+// The saved sort, or null when there is none or its column is gone.
+function savedSort(sort, columns) {
+  return sort && columns.some((c) => c.key === sort.key) ? { key: sort.key, dir: sort.dir } : null;
 }
 
 // Put a column "before" or "after" another, as Excel does: the rest, hidden ones too, keep
@@ -508,7 +514,10 @@ function saveOrder(ids, done) {
   for (const j of state.jobs) j.position = position.get(j.id) || 0;
   lastOrder = position;
   ordersOut++;
-  state.sort = null;
+  if (state.sort) {
+    state.sort = null;
+    saveLayout(state.layoutOrder, [...state.hidden]);
+  }
   renderGrid();
   orderSaves = orderSaves.then(async () => {
     try {
@@ -1072,6 +1081,7 @@ function cycleSort(key) {
   if (!state.sort || state.sort.key !== key) state.sort = { key, dir: 1 };
   else if (state.sort.dir === 1) state.sort = { key, dir: -1 };
   else state.sort = null;
+  saveLayout(state.layoutOrder, [...state.hidden]);
   renderGrid();
 }
 
@@ -3976,11 +3986,12 @@ async function loadJobs() {
   }
 }
 
-// The server's jobs view, with the account's column layout taken from the first one.
+// The server's jobs view, with the account's column layout and sort taken from the first one.
 async function readJobs() {
   const data = await api("/api/jobs");
   if (!state.columns.length) {
     let layout = data.layout || { order: [], hidden: [] };
+    state.sort = savedSort(layout.sort, data.columns);
     const local = localLayout();
     let moved = true;
     const none = !layout.order.length && !layout.hidden.length;
