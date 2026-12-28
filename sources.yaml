@@ -676,3 +676,48 @@ Black Forest Labs:
   source: ashby
   org: black-forest-labs
   ai_native: true
+
+# The names below are the same employers as entries above, as the setup survey writes them. Names
+# are matched exactly, and a job is saved under the name its company has on the person's list.
+# Same board as Fidelity.
+Fidelity Investments:
+  source: workday
+  host: fmr.wd1.myworkdayjobs.com
+  tenant: fmr
+  site: FidelityCareers
+
+# Same board as Raytheon.
+RTX (Raytheon):
+  source: workday
+  host: globalhr.wd5.myworkdayjobs.com
+  tenant: globalhr
+  site: REC_RTX_Ext_Gateway
+
+# Same board as Dell.
+Dell Technologies:
+  source: oracle_hcm
+  host: enterpriseplatform.dell.com
+  site: careers
+
+# Same careers site as Lincoln Labs.
+MIT Lincoln Laboratory:
+  source: llm
+  careers_url: https://careers.ll.mit.edu/search?q=machine+learning
+  hint: SAP SuccessFactors; careers.ll.mit.edu/search?q=<keyword> renders job listings server-side (a.jobTitle-link anchors linking to /job/...). Also try q=artificial+intelligence and q=software+engineer.
+
+# Same board as Anduril.
+Anduril Industries:
+  source: greenhouse
+  board: andurilindustries
+
+# Same board as Cognition.
+Cognition AI:
+  source: ashby
+  org: cognition
+  ai_native: true
+
+# Same board as Modal.
+Modal Labs:
+  source: ashby
+  org: modal
+  ai_native: true

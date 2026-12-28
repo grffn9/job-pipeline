@@ -2261,13 +2261,28 @@ def columns_calls(shown: dict) -> list[dict]:
     return [c["body"] for c in shown["calls"] if c["path"] == "/api/columns"]
 
 
-def test_dropping_a_column_header_on_another_swaps_them():
-    shown = run_page(four_views(), actions=[{"drag": "company", "drop": "status"}])
-    assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
+@pytest.mark.parametrize(
+    ("drag", "drop", "half", "heads"),
+    [
+        ("company", "status", "left", ["Position", "Company", "Status", "Notes"]),
+        ("company", "status", "right", ["Position", "Status", "Company", "Notes"]),
+        ("notes", "title", "left", ["Company", "Notes", "Position", "Status"]),
+        ("notes", "title", "right", ["Company", "Position", "Notes", "Status"]),
+        ("status", "company", "left", ["Status", "Company", "Position", "Notes"]),
+        ("company", "notes", "right", ["Position", "Status", "Notes", "Company"]),
+    ],
+)
+def test_a_dropped_column_goes_between_two_others_which_keep_their_order(drag, drop, half, heads):
+    shown = run_page(four_views(), actions=[{"drag": drag, "drop": drop, "half": half}])
+    assert shown["heads"] == heads
 
 
-def test_dropping_a_column_header_on_itself_changes_nothing():
-    shown = run_page(four_views(), actions=[{"drag": "title", "drop": "title"}])
+@pytest.mark.parametrize(
+    ("drop", "half"),
+    [("title", "left"), ("title", "right"), ("company", "right"), ("status", "left")],
+)
+def test_dropping_a_column_where_it_already_is_changes_nothing(drop, half):
+    shown = run_page(four_views(), actions=[{"drag": "title", "drop": drop, "half": half}])
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
     assert columns_calls(shown) == []
 
@@ -2359,18 +2374,19 @@ def test_the_last_shown_column_cant_be_hidden():
     assert "Hide Company" in shown["columnMenu"]["off"]
 
 
-def test_column_menu_moves_swap_with_the_neighbouring_shown_column():
+def test_column_menu_moves_go_past_the_neighbouring_shown_column():
     shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Move left"}])
     assert shown["heads"] == ["Position", "Company", "Status", "Notes"]
     shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Move right"}])
     assert shown["heads"] == ["Company", "Status", "Position", "Notes"]
-    # a hidden column between them is stepped over, not swapped with
+    # a hidden column between them is stepped over too, and keeps its place
     hidden = four_views_with_layout(hidden=["title"])
     shown = run_page(
         hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Move left"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
+    assert columns_calls(shown)[-1]["order"] == ["status", "company", "title", "notes"]
 
 
 def test_the_first_and_last_columns_cant_move_past_the_ends():
@@ -2388,9 +2404,10 @@ def test_escape_or_a_click_elsewhere_closes_the_column_menu():
 
 
 def test_a_dragged_column_order_is_saved_to_the_account():
-    moved = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}])
+    action = {"drag": "company", "drop": "notes", "half": "right"}
+    moved = run_page(four_views(), actions=[action])
     assert columns_calls(moved)[-1] == {
-        "order": ["notes", "title", "status", "company"],
+        "order": ["title", "status", "notes", "company"],
         "hidden": [],
     }
 
@@ -2406,21 +2423,21 @@ def test_a_saved_order_skips_gone_columns_and_puts_new_ones_where_the_server_has
     assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
 
 
-def test_hidden_columns_keep_their_place_when_shown_columns_swap():
+def test_hidden_columns_keep_their_order_when_a_shown_column_moves():
     shown = run_page(
         four_views_with_layout(hidden=["title"]),
-        actions=[{"drag": "company", "drop": "status"}, {"rightClick": "status"}],
+        actions=[{"drag": "company", "drop": "status", "half": "right"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
     assert columns_calls(shown)[-1] == {
-        "order": ["status", "title", "company", "notes"],
+        "order": ["title", "status", "company", "notes"],
         "hidden": ["title"],
     }
 
 
 def test_reset_columns_puts_back_the_servers_order_and_shows_every_column():
     actions = [
-        {"drag": "company", "drop": "notes"},
+        {"drag": "company", "drop": "notes", "half": "right"},
         {"rightClick": "title"},
         {"columnItem": "Reset columns"},
     ]
@@ -2467,7 +2484,10 @@ def test_the_column_menu_has_no_reset_when_nothing_was_changed():
 def test_the_selected_cell_moves_with_its_column():
     shown = run_page(
         four_views(),
-        actions=[{"select": "company", "id": 1}, {"drag": "company", "drop": "status"}],
+        actions=[
+            {"select": "company", "id": 1},
+            {"drag": "company", "drop": "status", "half": "right"},
+        ],
     )
     assert shown["cellRef"] == "#1 Company"
     assert shown["selectedColumn"] == shown["heads"].index("Company") == 2

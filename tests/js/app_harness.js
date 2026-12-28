@@ -44,7 +44,8 @@
 // key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
 // (each row's touch move buttons: {id: {upLabel, downLabel, upDisabled, downDisabled}};
 // {click: "move-up" | "move-down", id} presses one).
-// Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
+// Columns: {drag: key, drop: key, half: "left" | "right"} drags one column's header onto that
+// half of another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
 // menu, {headerKey: key, hit, shift} presses the key hit (with Shift) on that column's focused sort
@@ -812,8 +813,9 @@ async function main() {
       const to = head(action.drop);
       const dataTransfer = transfer();
       from.fire("dragstart", { dataTransfer });
-      to.fire("dragover", { dataTransfer });
-      to.fire("drop", { dataTransfer });
+      const at = { clientX: action.half === "right" ? 75 : 25 };
+      to.fire("dragover", { dataTransfer, ...at });
+      to.fire("drop", { dataTransfer, ...at });
       from.fire("dragend", { dataTransfer });
     } else if (action.select) {
       querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
