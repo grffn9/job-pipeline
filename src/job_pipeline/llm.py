@@ -1542,6 +1542,7 @@ BOARD_HINTS = {
     "<company>.eightfold.ai), domain the company's email domain",
     "oracle_hcm": "host, site: from https://<host>/hcmUI/CandidateExperience/en/sites/<site>",
     "amazon": "no settings (Amazon's own jobs site)",
+    "apple": "no settings (Apple's own careers site)",
     "ibm": "no settings (IBM's own careers site)",
     "phenom": "host, path: from https://<host>/<path>/search-results on the company's own site, "
     "path being its country and language (us/en, global/en)",

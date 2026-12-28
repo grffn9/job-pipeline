@@ -27,6 +27,7 @@ _SOURCE_EFFORT = {
     "workday": 2,
     "oracle_hcm": 1,
     "amazon": 1,
+    "apple": 1,
     "ibm": 1,
     "phenom": 1,
     "google": 1,

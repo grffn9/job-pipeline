@@ -20,7 +20,7 @@ flowchart LR
 ```
 
 - **Scans the source, not an aggregator.** It reads public job-board APIs (Greenhouse, Lever,
-  Ashby, Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Phenom, Google, Microsoft), and an
+  Ashby, Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, Apple, IBM, Google, Phenom, Microsoft), and an
   AI agent browses the sites that have none. [How a scan works](docs/SCANNING.md)
 - **Ranks jobs your way.** Commute tiers, pay, role type, benefits, growth, work-life balance and
   other signals, in the order you choose. [Preferences](docs/PREFERENCES.md)
