@@ -181,7 +181,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   clearance drops, nor a posting another of its group stood in for; written by
   `cli.ScanOutcomes`, passed on by `onboarding.board_scanner` for a rescan, kept as text by
   `onboarding.left_out`), which the row lists, less any since saved, with Add anyway
-  (`openLeftOut` in `app.js`, prefilling Add job). Companies that only appear in stored jobs follow
+  (`openLeftOut` in `app.js`, prefilling Add job). A row whose scan found no board or failed takes
+  its link in place (`openBoard`, `/api/companies/board`, `CompanyBook.map_source`), then rescans. Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`:
   `db.untouched`, not `db.started` and no `network`, `submitted` or corrected field, which the

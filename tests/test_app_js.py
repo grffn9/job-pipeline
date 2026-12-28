@@ -2704,6 +2704,51 @@ def test_an_unlisted_company_shows_not_on_your_list_and_can_be_added_or_removed(
     assert "1 company · 1 checked" in added["text"]
 
 
+def test_a_company_with_no_job_board_offers_to_add_its_link():
+    shown = run_page(
+        company_views(
+            [firm("Acme"), firm("Zeta", "no_board"), firm("Iota", "failed", source="lever"),
+             firm("Kappa", "scanning"), firm("Beta", "unlisted")]
+        )
+    )  # fmt: skip
+    assert shown["text"].count("Add job board link") == 1  # Zeta's
+    assert shown["text"].count("Change job board link") == 1  # Iota's, whose board failed
+
+
+BOARD_LINK = "https://boards.greenhouse.io/zeta"
+
+
+def test_adding_a_job_board_link_sends_it_and_says_the_company_is_being_scanned():
+    after = {"companies": [firm("Zeta", "queued")], "queued": ["Zeta"]}
+    shown = run_page(
+        company_views([firm("Zeta", "no_board")]) | {"/api/companies/board": after},
+        actions=[{"company": "Zeta", "do": "board-link"}, {"boardLink": f" {BOARD_LINK} "}],
+    )
+    assert company_calls(shown, "board") == [{"name": "Zeta", "url": BOARD_LINK}]
+    assert any("Saved Zeta's job board link: scanning it for jobs now" in s for s in shown["text"])
+    assert shown["opened"] == []
+    assert "Add job board link" not in shown["text"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_a_refused_job_board_link_keeps_the_dialog_open_with_the_reason():
+    shown = run_page(
+        company_views([firm("Zeta", "no_board")]),
+        failing={"/api/companies/board": "that is a job aggregator"},
+        actions=[{"company": "Zeta", "do": "board-link"}, {"boardLink": BOARD_LINK}],
+    )
+    assert shown["opened"] == ["board-dialog"]
+    assert "that is a job aggregator" in shown["banner"]
+
+
+def test_a_blank_job_board_link_is_not_sent():
+    shown = run_page(
+        company_views([firm("Zeta", "no_board")]),
+        actions=[{"company": "Zeta", "do": "board-link"}, {"boardLink": "  "}],
+    )
+    assert company_calls(shown, "board") == [] and shown["opened"] == ["board-dialog"]
+
+
 def test_a_finished_rescan_reloads_the_jobs():
     busy = {"companies": [firm("Acme", "scanning")], "can_rescan": True}
     done = {"companies": [firm("Acme")], "can_rescan": True}

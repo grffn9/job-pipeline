@@ -357,6 +357,21 @@
       </div>
     </div>
   </dialog>
+  <!-- A company's job board or careers site link, added where none was found or in place of one
+       that failed (app.js openBoard). -->
+  <dialog id="board-dialog" aria-labelledby="board-title">
+    <form id="board-form" method="dialog">
+      <h2 id="board-title">Job board link</h2>
+      <p class="muted">Paste the page that lists the company's open jobs: its own careers site or
+        its page on a job board such as Greenhouse, Lever, Ashby or Workday. LinkedIn and Indeed
+        links can't be scanned.</p>
+      <label>Job board link <input id="board-url" name="url" type="url" required placeholder="https://…"></label>
+      <div class="dialog-actions">
+        <button type="button" id="board-cancel">Cancel</button>
+        <button type="submit" class="primary" id="board-save">Save and scan</button>
+      </div>
+    </form>
+  </dialog>
   <!-- Find more companies: the AI's search for ones beyond the Companies tab's, each with a tick
        for Add (app.js openMore). Names, reasons and links are set as text. -->
   <dialog id="more-dialog" aria-labelledby="more-title">
