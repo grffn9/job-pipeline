@@ -295,13 +295,15 @@ function orderColumns(columns, order) {
   return columns.map((c) => (placed.has(c.key) ? byKey.get(saved[next++]) : c));
 }
 
-// Swap two columns (shown or hidden), save the order and redraw the table.
-function swapColumns(a, b) {
-  const i = state.columns.findIndex((c) => c.key === a);
-  const j = state.columns.findIndex((c) => c.key === b);
-  if (i < 0 || j < 0 || i === j) return;
-  const cols = [...state.columns];
-  [cols[i], cols[j]] = [cols[j], cols[i]];
+// Put a column "before" or "after" another, as Excel does: the rest, hidden ones too, keep
+// their order. Saves the order and redraws the table, unless the column is already there.
+function moveColumn(key, target, how) {
+  const col = columnOf(key);
+  const cols = state.columns.filter((c) => c.key !== key);
+  const at = cols.findIndex((c) => c.key === target);
+  if (!col || at < 0) return;
+  cols.splice(how === "after" ? at + 1 : at, 0, col);
+  if (cols.every((c, i) => c === state.columns[i])) return;
   state.columns = cols;
   state.layoutOrder = cols.map((c) => c.key);
   saveLayout(state.layoutOrder, [...state.hidden]);
@@ -757,12 +759,21 @@ function selectAllBox() {
   return box;
 }
 
-// A column's header: press it to sort, drag it onto another header to swap the two, or
-// right-click it for its column menu (hide or move it, show hidden columns).
+// A column's header: press it to sort, drag it onto the left or right half of another header to
+// put it on that side of it, or right-click it for its column menu (hide or move it, show hidden columns).
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
   const back = placed() ? "your order" : "rank order";
+  // Which side of this column the dragged one would go: the half of the header it is over.
+  const side = (e) => {
+    const box = th.getBoundingClientRect();
+    return e.clientX < box.left + box.width / 2 ? "before" : "after";
+  };
+  const mark = (how) => {
+    th.classList.remove("drop-before", "drop-after");
+    if (how) th.classList.add(`drop-${how}`);
+  };
   const th = el(
     "th",
     {
@@ -789,18 +800,18 @@ function headerCell(col) {
         if (state.dragging === null) return; // not a column: text or a file dragged in
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
-        th.classList.add("over");
+        mark(state.dragging === col.key ? null : side(e));
       },
-      ondragleave: () => th.classList.remove("over"),
+      ondragleave: () => mark(null),
       ondrop: (e) => {
         e.preventDefault();
-        th.classList.remove("over");
+        mark(null);
         const from = state.dragging;
         state.dragging = null;
-        if (from !== null) swapColumns(from, col.key);
+        if (from !== null) moveColumn(from, col.key, side(e));
       },
     },
-    el("span", { class: "col-grip", "aria-hidden": "true", title: "Drag onto another column to swap them", text: "⠿" }),
+    el("span", { class: "col-grip", "aria-hidden": "true", title: "Drag between two columns to move this one there", text: "⠿" }),
     el("button", {
       type: "button",
       class: "sort",
@@ -1788,8 +1799,8 @@ function openColumnMenu(key, e) {
   const neighbour = shown[at + 1] || shown[at - 1]; // none when it is the only one: Hide is off
   const items = [
     item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true), neighbour?.key),
-    item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
-    item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
+    item("Move left", at <= 0, () => moveColumn(key, shown[at - 1].key, "before")),
+    item("Move right", at < 0 || at >= shown.length - 1, () => moveColumn(key, shown[at + 1].key, "after")),
   ];
   if (hidden.length) {
     items.push(sep(), ...hidden.map((c) => item(`Show ${c.label}`, false, () => setHidden([c.key], false))));

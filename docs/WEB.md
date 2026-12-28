@@ -27,8 +27,9 @@ The page has three tabs:
   …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
   status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
-  left or right, show a hidden column again or reset the columns; or drag a header onto another to
-  swap the two. The columns you hide and their order are kept with your account (so on any
+  left or right, show a hidden column again or reset the columns; or drag a header onto the left or
+  right half of another to put its column on that side; the others move over and keep their order.
+  The columns you hide and their order are kept with your account (so on any
   computer) until Reset columns puts them back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells, and Enter edits the selected cell or, on a focused
