@@ -2238,6 +2238,7 @@ def test_locking_again_hides_jobs_runs_and_the_download():
 
 ORDER_KEY = "job-pipeline.column-order"
 HIDDEN_KEY = "job-pipeline.hidden-columns"
+SIZE_ITEMS = ["Fit to contents", "Column width…"]
 FOUR = [
     {"key": "company", "label": "Company"},
     {"key": "title", "label": "Position"},
@@ -2276,7 +2277,7 @@ def test_right_clicking_a_header_opens_its_column_menu():
     shown = run_page(four_views(), actions=[{"rightClick": "title"}])
     assert shown["columnMenu"]["open"] is True
     assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
-    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right", *SIZE_ITEMS]
     assert shown["columnMenu"]["off"] == []
 
 
@@ -2287,7 +2288,7 @@ def test_the_menu_keys_on_a_header_open_its_column_menu_on_the_first_item(press)
     shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
     assert shown["columnMenu"]["open"] is True
     assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
-    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right", *SIZE_ITEMS]
     assert shown["columnMenu"]["focused"] == "menuitem"
 
 
@@ -2332,7 +2333,7 @@ def test_the_column_menu_offers_each_hidden_column_back():
     hidden = four_views_with_layout(hidden=["title", "notes"])
     shown = run_page(hidden, actions=[{"rightClick": "status"}])
     assert shown["columnMenu"]["items"] == [
-        "Hide Status", "Move left", "Move right",
+        "Hide Status", "Move left", "Move right", *SIZE_ITEMS,
         "Show Position", "Show Notes", "Show all columns", "Reset columns",
     ]  # fmt: skip
     shown = run_page(

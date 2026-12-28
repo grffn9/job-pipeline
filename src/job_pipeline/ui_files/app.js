@@ -69,6 +69,8 @@ const state = {
   showFiltered: false, // jobs your prefs rule out stay hidden unless you ask for them
   hidden: new Set(), // column keys, as loaded from the account (loadJobs)
   layoutOrder: [], // the account's saved column order (keys), as loaded from the account
+  widths: {}, // column key (ACTIONS for Apply) -> the width in pixels the person gave it
+  heights: {}, // job id -> the height in pixels the person gave its row
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
   active: new Map(), // job id -> {state: "queued" | "running" | "waiting", run}: its run now
@@ -266,14 +268,15 @@ function localLayout() {
 }
 
 // Save the account's column order and hidden columns; [] for either resets it to the
-// server's own order. One save at a time, in the order asked, so the last change is the one
+// server's own order. sizes ({widths} and/or {heights}) saves those too; left out, the account
+// keeps the ones it has. One save at a time, in the order asked, so the last change is the one
 // kept. Resolves to the saved layout, or null when it failed (shown as a toast); callers other
 // than loadJobs don't wait for it.
 let layoutSaves = Promise.resolve();
-function saveLayout(order, hidden) {
+function saveLayout(order, hidden, sizes = {}) {
   const save = async () => {
     try {
-      const data = await api("/api/columns", { order, hidden });
+      const data = await api("/api/columns", { order, hidden, ...sizes });
       return data.layout || { order, hidden };
     } catch (e) {
       showError(`Couldn't save your columns: ${e.message}`);
@@ -610,6 +613,200 @@ function endDrag() {
   if (redraw) renderGrid();
 }
 
+// --- resizing the Jobs table's columns and rows, as in a spreadsheet ---
+// Drag the right edge of a column's header or the bottom edge of a row's number. A size is kept
+// with the account (saveLayout); a column or row without one has the stylesheet's.
+
+const ACTIONS = "actions"; // the Apply column's key in state.widths: it isn't one of the server's
+const COL_SIZE = { min: 40, max: 1200 };
+const ROW_SIZE = { min: 26, max: 400 };
+const KEY_STEP = 10; // pixels an arrow key resizes by
+const ROW_LINE = 18; // .cell-text's line height in app.css
+
+// The drag under way ({redraw}), which renderGrid waits for: a redraw would take its handle away.
+let resizing = null;
+
+function clampSize(px, { min, max }) {
+  return Math.round(Math.min(max, Math.max(min, px)));
+}
+
+// Give one cell its column's width, or with none the stylesheet's.
+function widthOf(cell, px) {
+  const width = px ? `${px}px` : "";
+  Object.assign(cell.style, { width, minWidth: width, maxWidth: width });
+  cell.classList.toggle("set-width", Boolean(px));
+}
+
+function columnCells(key) {
+  if (key === ACTIONS) return [...document.querySelectorAll("#grid .sticky-2")];
+  const head = $("#grid thead").querySelector(`th[data-key="${key}"]`);
+  return [...(head ? [head] : []), ...document.querySelectorAll(`#grid tbody td.c-${key}`)];
+}
+
+function showWidth(key, px) {
+  for (const cell of columnCells(key)) widthOf(cell, px);
+}
+
+function setWidth(key, px) {
+  state.widths[key] = clampSize(px, COL_SIZE);
+  showWidth(key, state.widths[key]);
+  saveLayout(state.layoutOrder, [...state.hidden], { widths: state.widths });
+}
+
+// As wide as the column's widest cell needs, header included.
+function fitColumn(key) {
+  const grid = $("#grid");
+  const cells = columnCells(key);
+  if (!cells.length) return;
+  grid.classList.add("fitting"); // the table at its contents' width, each cell on one line
+  for (const cell of cells) Object.assign(cell.style, { width: "auto", minWidth: "0", maxWidth: "none" });
+  const px = Math.ceil(cells[0].getBoundingClientRect().width);
+  grid.classList.remove("fitting");
+  setWidth(key, px);
+}
+
+function askWidth(key, label) {
+  const now = Math.round(columnCells(key)[0].getBoundingClientRect().width);
+  const typed = window.prompt(`Width of ${label} in pixels (${COL_SIZE.min} to ${COL_SIZE.max}):`, String(now));
+  if (typed === null) return;
+  const px = Number(typed.trim());
+  if (!typed.trim() || !Number.isFinite(px)) showError("A column's width is a number of pixels, such as 200.");
+  else setWidth(key, px);
+}
+
+// Draw a row at a height of its own: its text wraps onto the lines that fit, the last one cut
+// with an ellipsis.
+function showHeight(tr, px) {
+  tr.classList.add("sized");
+  tr.style.setProperty("--row-h", `${px}px`);
+  tr.style.setProperty("--row-lines", String(Math.max(1, Math.floor((px - 4) / ROW_LINE))));
+  for (const td of tr.querySelectorAll("td[data-col]")) {
+    // a table cell can't be shorter than what it holds, so its text goes in a box that can
+    if (td.querySelector(".cell-text, input, select, .multi-edit")) continue;
+    td.replaceChildren(el("div", { class: "cell-text" }, [...td.childNodes]));
+  }
+}
+
+// The rows a resize of this one covers: every ticked row shown when it is ticked, as a
+// spreadsheet resizes the rows selected; else itself.
+function rowsWith(id) {
+  if (!state.selected.has(id)) return [id];
+  return state.visible.map((j) => j.id).filter((i) => state.selected.has(i));
+}
+
+function rowElement(id) {
+  return document.querySelector(`#grid tbody tr[data-id="${id}"]`);
+}
+
+// Save these rows' height; null puts back the standard one.
+function setHeights(ids, px) {
+  for (const id of ids) {
+    if (px === null) delete state.heights[id];
+    else state.heights[id] = clampSize(px, ROW_SIZE);
+  }
+  saveLayout(state.layoutOrder, [...state.hidden], { heights: state.heights });
+  if (px === null) renderGrid();
+  else for (const id of ids) showHeight(rowElement(id), state.heights[id]);
+}
+
+// Alt+Shift+arrow: the selected cell's row, taller or shorter.
+function resizeSelectedRow(by) {
+  const tr = state.cell && rowElement(state.cell.id);
+  if (tr) setHeights(rowsWith(state.cell.id), tr.getBoundingClientRect().height + by);
+}
+
+// The edge that is dragged. at(e) reads the pointer along its axis, size() the size now, show(px)
+// draws a size while dragging, save(px) keeps the last one and fit() answers a double-click.
+function resizeHandle(props, limits, { at, size, show, save, fit }) {
+  let drag = null; // {from, size, px}: px is null until the pointer moves
+  const end = (keep) => {
+    if (!drag) return;
+    const { px } = drag;
+    const redraw = resizing.redraw || (!keep && px !== null);
+    drag = null;
+    resizing = null;
+    if (keep && px !== null) save(px);
+    if (redraw) renderGrid();
+  };
+  const handle = el("div", {
+    ...props,
+    onmousedown: (e) => e.preventDefault(), // or the header's or row's own drag starts
+    onpointerdown: (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      handle.setPointerCapture(e.pointerId);
+      drag = { from: at(e), size: size(), px: null };
+      resizing = { redraw: false };
+    },
+    onpointermove: (e) => {
+      if (!drag || (drag.px === null && at(e) === drag.from)) return;
+      drag.px = clampSize(drag.size + at(e) - drag.from, limits);
+      show(drag.px);
+    },
+    onpointerup: () => end(true),
+    onpointercancel: () => end(false),
+    onlostpointercapture: () => end(false),
+    ondblclick: (e) => {
+      e.stopPropagation();
+      fit();
+    },
+  });
+  return handle;
+}
+
+// A column's edge. The other columns' menus set a width from the keyboard; Apply has no menu, so
+// its edge takes the focus and the arrow keys.
+function columnHandle(key, label) {
+  const own = key === ACTIONS;
+  const width = () => columnCells(key)[0].getBoundingClientRect().width;
+  const handle = resizeHandle(
+    {
+      class: "col-resize",
+      title: `Drag to resize ${label}; double-click to fit its contents`,
+      ...(own
+        ? { role: "separator", tabindex: "0", "aria-orientation": "vertical", "aria-label": `Resize ${label}: left and right arrow keys, Enter to fit its contents` }
+        : { "aria-hidden": "true" }),
+    },
+    COL_SIZE,
+    {
+      at: (e) => e.clientX,
+      size: width,
+      show: (px) => showWidth(key, px),
+      save: (px) => setWidth(key, px),
+      fit: () => fitColumn(key),
+    },
+  );
+  if (own) {
+    handle.addEventListener("keydown", (e) => {
+      const by = { ArrowLeft: -KEY_STEP, ArrowRight: KEY_STEP }[e.key];
+      if (!by && e.key !== "Enter") return;
+      e.preventDefault();
+      e.stopPropagation(); // the table's arrow keys move its selected cell
+      if (by) setWidth(key, width() + by);
+      else fitColumn(key);
+    });
+  }
+  return handle;
+}
+
+function rowHandle(job) {
+  return resizeHandle(
+    {
+      class: "row-resize",
+      "aria-hidden": "true",
+      title: "Drag to resize this row, or every ticked row if it is ticked; double-click for the standard height",
+    },
+    ROW_SIZE,
+    {
+      at: (e) => e.clientY,
+      size: () => rowElement(job.id).getBoundingClientRect().height,
+      show: (px) => rowsWith(job.id).forEach((id) => showHeight(rowElement(id), px)),
+      save: (px) => setHeights(rowsWith(job.id), px),
+      fit: () => setHeights(rowsWith(job.id), null),
+    },
+  );
+}
+
 function canSelect(job) {
   return state.agent && job.can_apply && !state.active.has(job.id);
 }
@@ -632,6 +829,10 @@ function renderGrid() {
     rowDrag.redraw = true; // a reload mid-drag would take away the row being dragged: wait
     return;
   }
+  if (resizing) {
+    resizing.redraw = true; // likewise the edge being dragged
+    return;
+  }
   const focusBack = keepFocus(); // before state.shown changes: it says which column a cell is in
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
@@ -641,9 +842,10 @@ function renderGrid() {
     { class: "heads" },
     el("th", { class: "corner sticky-0", text: "#", title: MOVE_HINT }),
     el("th", { class: "sticky-1 center" }, selectAllBox()),
-    el("th", { class: "sticky-2", text: "Apply" }),
+    el("th", { class: "sticky-2" }, "Apply", columnHandle(ACTIONS, "Apply")),
     cols.map(headerCell),
   );
+  widthOf(heads.children[2], state.widths[ACTIONS]);
   $("#grid thead").replaceChildren(heads);
   const body = state.visible.map((job, i) => rowFor(job, i, cols));
   if (!body.length) {
@@ -809,7 +1011,9 @@ function headerCell(col) {
       onclick: () => cycleSort(col.key),
     }),
     col.help ? helpButton(col) : null,
+    columnHandle(col.key, col.label),
   );
+  widthOf(th, state.widths[col.key]);
   return th;
 }
 
@@ -911,11 +1115,14 @@ function rowFor(job, i, cols) {
       { class: "rownum sticky-0", draggable: "true", title: MOVE_HINT },
       el("span", { class: "rownum-n", text: String(i + 1) }),
       rowMoveButtons(job, i),
+      rowHandle(job),
     ),
     el("td", { class: "sticky-1 center" }, box),
     el("td", { class: "sticky-2 actions" }, el("div", { class: "row-actions" }, actionsFor(job))),
   );
+  widthOf(tr.children[2], state.widths[ACTIONS]);
   cols.forEach((col, ci) => tr.append(cellFor(job, col, ci)));
+  if (state.heights[job.id]) showHeight(tr, state.heights[job.id]);
   return tr;
 }
 
@@ -1363,6 +1570,7 @@ function cellFor(job, col, ci) {
   if (isCorrected) classes.push("corrected");
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
+  widthOf(td, state.widths[col.key]);
   const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
   if (link && text) {
     td.append(el("a", { href: job.url, target: "_blank", rel: "noopener noreferrer", text }));
@@ -1704,8 +1912,8 @@ function renderStatus() {
 
 // The column menu: right-click a header (or press the menu key or Shift+F10 on it) to hide
 // that column or move it past its shown neighbour (dragging headers is the other way to move
-// them), and to show again the columns hidden before. Reset puts back every column in the
-// server's order.
+// them), set its width, and to show again the columns hidden before. Reset puts back every
+// column in the server's order at its standard width.
 let columnMenuFor = null; // the key of the column whose menu is open
 
 // The keys that open a context menu from the keyboard: the menu key, or Shift+F10.
@@ -1714,7 +1922,7 @@ function isMenuKey(e) {
 }
 
 function columnsChanged() {
-  return state.hidden.size > 0 || state.layoutOrder.length > 0;
+  return state.hidden.size > 0 || state.layoutOrder.length > 0 || Object.keys(state.widths).length > 0;
 }
 
 function openPopupMenu(menu, label, items, e, anchor) {
@@ -1790,6 +1998,8 @@ function openColumnMenu(key, e) {
     item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true), neighbour?.key),
     item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
     item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
+    item("Fit to contents", at < 0, () => fitColumn(key)),
+    item("Column width…", at < 0, () => askWidth(key, col.label)),
   ];
   if (hidden.length) {
     items.push(sep(), ...hidden.map((c) => item(`Show ${c.label}`, false, () => setHidden([c.key], false))));
@@ -1832,7 +2042,9 @@ function resetColumns() {
   state.sort = null;
   state.layoutOrder = [];
   state.columns = [...state.serverColumns];
-  saveLayout([], []);
+  const widened = Object.keys(state.widths).length > 0;
+  state.widths = {};
+  saveLayout([], [], widened ? { widths: {} } : {});
   renderGrid();
 }
 
@@ -3729,6 +3941,8 @@ async function readJobs() {
     }
     state.layoutOrder = layout.order;
     state.hidden = new Set(layout.hidden);
+    state.widths = { ...layout.widths };
+    state.heights = { ...layout.heights };
   }
   return data;
 }
@@ -5623,7 +5837,8 @@ function wire() {
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
     if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
-      moveSelectedRow(e.key === "ArrowUp" ? -1 : 1);
+      if (e.shiftKey) resizeSelectedRow(e.key === "ArrowUp" ? -KEY_STEP : KEY_STEP);
+      else moveSelectedRow(e.key === "ArrowUp" ? -1 : 1);
     } else if (moves[e.key]) {
       e.preventDefault();
       if (e.target !== grid) grid.focus({ preventScroll: true }); // off a link: Enter is the cell's now

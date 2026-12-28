@@ -1995,7 +1995,7 @@ class Workspace:
     # Where the browser agent's reads of forms the board can't serve go, and their runs'
     # flags; None: this server can't run the browser agent (agent_fill.unavailable).
     browser_forms: BrowserForms | None = None
-    # The Jobs table's saved column order and hidden columns; None: kept with its survey.
+    # The Jobs table's saved column order, hidden columns and sizes; None: kept with its survey.
     columns: ColumnPrefs | None = None
     # Server sources.yaml (read-only base) and optional test/discovery seams.
     sources: Callable[[], Mapping[str, Mapping]] = lambda: {}
@@ -4865,10 +4865,14 @@ class Handler(BaseHTTPRequestHandler):
     def _save_columns(self, body) -> dict:
         """Save the Jobs table's column order and hidden columns for the signed-in account:
         {"order": [column key, ..., left to right], "hidden": [column key, ...]}; [] for
-        either resets it to the server's own order (ColumnPrefs.save)."""
-        order = body.get("order") if isinstance(body, dict) else None
-        hidden = body.get("hidden") if isinstance(body, dict) else None
-        return {"layout": self._ws().columns.save(order, hidden)}
+        either resets it to the server's own order. "widths" ({column key: pixels}) and
+        "heights" ({job id: pixels}) are kept as they are when left out (ColumnPrefs.save)."""
+        body = body if isinstance(body, dict) else {}
+        return {
+            "layout": self._ws().columns.save(
+                body.get("order"), body.get("hidden"), body.get("widths"), body.get("heights")
+            )
+        }
 
     def _validate_manual_url(self, body) -> str:
         """Validate and resolve a manual job's URL before profile-completion gating.
