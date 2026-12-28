@@ -76,7 +76,7 @@ def test_a_scan_leaves_out_jobs_too_far_and_asks_nothing_more_about_them(monkeyp
     ]
     monkeypatch.setattr(scan, "registry", fake_source(jobs))
     both = [MATCH, MATCH | {"id": 1}]
-    backend = TaskBackend({"classify": both, "fit": [{"id": 0, "fit": 4}, {"id": 1, "fit": 2}]})
+    backend = TaskBackend({"classify": both, "fit": [{"id": 0, "fit": 4}, {"id": 1, "fit": 1}]})
     res = scan.scan_company(ACME, backend, background=BACKGROUND)
     assert [(j.title, j.fit) for j in res.matches] == [("AI Engineer, Search", 4)]
     assert [(j.title, why) for j, why in res.filtered] == [("ML Platform Engineer", fit.TOO_FAR)]
@@ -96,7 +96,7 @@ def test_a_job_too_far_is_never_added_but_scores_the_row_it_has(tmp_path):
     with db.JobDB(tmp_path / "jobs.db") as jobs:
         jobs.add([job("Saved")], "2026-12-01")
         added = jobs.add(
-            [job("Saved", fit=1, fit_profile="a"), job("New", fit=2, fit_profile="a")], "2026-12-02"
+            [job("Saved", fit=1, fit_profile="a"), job("New", fit=1, fit_profile="a")], "2026-12-02"
         )
         assert added.added == 0 and len(added.updated) == 1
         assert [(r["title"], r["fit"]) for r in jobs.list()] == [("Saved", 1)]
@@ -202,3 +202,15 @@ def test_discovery_leaves_out_jobs_too_far(tmp_path, monkeypatch):
     assert run.wait_idle(10)
     with db.JobDB(path) as jobs:
         assert [(r["title"], r["fit"]) for r in jobs.list()] == [("Near", 4)]
+
+
+@pytest.mark.parametrize(("score", "left_out"), [(0, False), (1, True), (2, False), (3, False)])
+def test_only_a_job_missing_most_qualifications_is_too_far(score, left_out):
+    assert fit.too_far(score) is left_out
+
+
+def test_a_workday_posting_just_read_is_not_opened_again(monkeypatch):
+    monkeypatch.setattr(scan.link_check, "problem", lambda job, *, listed=False: "asked")
+    assert scan._link_problem(job(source="workday")) == ""
+    assert scan._link_problem(job(source="workday", description="")) == "asked"
+    assert scan._link_problem(job(source="greenhouse")) == "asked"
