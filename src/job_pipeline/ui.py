@@ -144,7 +144,6 @@ COLUMNS = [
         ("status", "Status"),
         ("category", "Category"),
         ("title", "Position"),
-        ("title_fit", "Title fit"),
         ("company", "Company"),
         ("size", "Company size"),
         ("where", "Location"),
@@ -207,8 +206,7 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     job is worked, and how many other places it lists; where_all names them; where_sort), pay as
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
     score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
-    None for no signal), the prefs job title it fits (title_fit, "" for none, and
-    title_fit_sort, 1 for the most wanted, None for none), the employer's kind of company in
+    None for no signal), the employer's kind of company in
     short (size, "" when unknown, and size_sort, its place in prefs.company_types from 1, a kind
     left out after those, None for unknown), why the prefs filter it out ("" when they keep it),
     whether it can be applied or opened, and whether the person has started on it."""
@@ -233,10 +231,6 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "culture_sort": culture.read(row.get("culture")) or None,
             "stability": stability.label(row.get("stability")),
             "stability_sort": -stability.read(row.get("stability")) or None,  # stable first
-            "title_fit": summary["title_fit"],
-            "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
-            if summary["title_fit"]
-            else None,
             "size": summary["size"],
             "size_sort": int(rank.size_fit(row, prefs)) + 1 if summary["size"] else None,
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",

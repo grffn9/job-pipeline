@@ -13,7 +13,7 @@ from job_pipeline.prefs import load_prefs, write_keys
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
 PRIORITIES = ["pay", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
-              "titles", "size", "fit"]  # fmt: skip
+              "size", "fit"]  # fmt: skip
 LINKS = {"linkedin": "https://www.linkedin.com/in/ada", "portfolio": "", "github": "",
          "website": "https://ada.dev"}  # fmt: skip
 AUTH = {"authorized": True, "sponsorship": None}
@@ -60,7 +60,6 @@ def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
         "mission",
         "stability",
         "culture",
-        "title",
         "size",
         "fit",
         "fde",
@@ -171,7 +170,7 @@ def test_existing_prefs_keep_their_other_keys_and_comments(files):
     p = load_prefs(prefs)
     assert p.rank == (
         "comp", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
-        "title", "size", "fit", "fde", "effort",
+        "size", "fit", "fde", "effort",
     )  # fmt: skip
     assert p.drop_active_clearance is True
 
@@ -238,14 +237,14 @@ def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
     store.answer("personal", BASICS | {"city": "Austin", "state": "TX", "email": "a@b.co"})
     store.answer(
         "priorities",
-        ["location", "pay", "titles", *PRIORITIES[1:2], *PRIORITIES[3:-3], "size", "fit"],
+        ["location", "pay", *PRIORITIES[1:2], *PRIORITIES[3:-2], "size", "fit"],
     )
     result = sync(files)
     assert result.conflicts == [] and sorted(result.written) == sorted([prefs, person])
     p = load_prefs(prefs)
     assert p.home == "Austin, TX"
     assert p.rank == (
-        "location", "comp", "title", "benefits", "growth", "balance", "mission", "stability",
+        "location", "comp", "benefits", "growth", "balance", "mission", "stability",
         "culture", "size", "fit", "fde",
     )  # fmt: skip
     assert p.commute == (("A", ("Austin, TX",)),)
@@ -677,6 +676,22 @@ def test_a_hand_written_rank_the_survey_added_to_keeps_its_order(files):
     assert prefs in sync(files).written
     store.answer("priorities", ["location", *[p for p in PRIORITIES if p != "location"]])
     assert held_keys(sync(files), prefs) == ["rank"]
+
+
+def test_a_rank_the_survey_wrote_with_the_retired_title_key_is_still_the_surveys(files):
+    store, prefs, _ = files
+    sync(files)
+    older = yaml.safe_load(prefs.read_text(encoding="utf-8"))
+    older["rank"].insert(1, "title")
+    prefs.write_text(yaml.safe_dump(older), encoding="utf-8")
+    wrote = store.synced()["wrote"]
+    wrote["prefs"]["rank"] = older["rank"]
+    store.save_synced({"wrote": wrote})  # both as an earlier version left them
+    store.answer("priorities", PRIORITIES[::-1])
+    result = sync(files)
+    assert result.conflicts == [] and prefs in result.written
+    assert load_prefs(prefs).rank[:2] == ("fit", "size")
+    assert "title" not in yaml.safe_load(prefs.read_text(encoding="utf-8"))["rank"]
 
 
 def test_values_replaced_with_force_become_the_surveys(files):

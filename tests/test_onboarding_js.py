@@ -1260,24 +1260,24 @@ def test_a_newly_picked_title_joins_the_order_last_and_an_unpicked_one_leaves_it
     ]  # fmt: skip
 
 
-def test_an_older_priorities_answer_keeps_its_order_and_adds_job_title_fit_last():
-    older = [p for p, _ in onboarding.PRIORITIES if p != "titles"][::-1]
+def test_an_older_priorities_answer_keeps_its_order_and_adds_a_newer_one_last():
+    older = [p for p, _ in onboarding.PRIORITIES if p != "fit"][::-1]
     answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]} | {"priorities": older}
     shown = run_survey(
         {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL},
         ["submit"],
     )
-    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles"]}
+    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "fit"]}
 
 
-def test_an_older_priorities_answer_adds_job_title_fit_then_company_size_last():
-    older = [p for p, _ in onboarding.PRIORITIES if p not in ("titles", "size", "fit")]
+def test_an_older_priorities_answer_adds_company_size_then_fit_last():
+    older = [p for p, _ in onboarding.PRIORITIES if p not in ("size", "fit")]
     answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]} | {"priorities": older}
     shown = run_survey(
         {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL},
         ["submit"],
     )
-    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles", "size", "fit"]}
+    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "size", "fit"]}
 
 
 # --- experiences: a title, a description, and links and files that show it ---

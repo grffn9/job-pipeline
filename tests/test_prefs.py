@@ -9,6 +9,7 @@ from job_pipeline import file_lock, file_retry
 from job_pipeline import prefs as prefs_file
 from job_pipeline.prefs import (
     COMPANY_TYPES,
+    RANK_KEYS,
     Prefs,
     PrefsError,
     dump_commute,
@@ -882,8 +883,10 @@ def test_write_keys_leaves_the_order_of_a_mapping_where_it_means_nothing(tmp_pat
     assert path.read_text(encoding="utf-8") == NESTED
 
 
-def test_title_is_a_rank_key():
-    assert parse_prefs({"rank": ["title", "comp"]}).rank == ("title", "comp")
+def test_the_retired_title_rank_key_is_left_out_of_a_rank_that_still_lists_it():
+    assert "title" not in RANK_KEYS
+    assert parse_prefs({"rank": ["title", "comp"]}).rank == ("comp",)
+    assert parse_prefs({"rank": ["title"]}).rank == parse_prefs({}).rank
 
 
 def test_titles_are_kept_in_their_priority_order_each_once():

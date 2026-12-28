@@ -20,7 +20,7 @@ filters:
   active_clearance: true   # drop jobs that need an active security clearance at start
   workplace: [remote, hybrid]   # drop jobs known to be only other ways of working (empty: no filter)
 rank: [location, fde, comp, effort]   # default: [fde]
-titles: [Research Engineer, AI Engineer]   # job titles you want, most wanted first (for `title`)
+titles: [Research Engineer, AI Engineer]   # job titles you want, most wanted first (for `fde`)
 experience_level: entry    # internship, entry, mid, senior, lead or any
 degree: B.S.               # your highest degree: jobs that need a higher one are dropped
 company_types: [startup, midsize, large]   # kinds of company you want, most first (for `size`)
@@ -85,7 +85,8 @@ none is one you want; a job whose workplace isn't known is kept.
   middle (between 2 and 3 points), not last.
 - `fit`: jobs your experience is likeliest to get you an interview for first, as the AI rated
   them 1-5 ([Scanning](SCANNING.md), Enrich). A job not rated (no AI, no survey experiences or
-  resume, or added from the page) ranks as a 3, not last.
+  resume, or added from the page) ranks as a 3, not last. It replaced the `title` key, which
+  only compared job titles: a `rank` that still lists `title` loads, and that key is ignored.
 - `mission`: jobs whose company and work best fit the causes in `mission` first. While
   scanning (and for a job you add yourself), an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
   causes directly, 3 is neutral or unrelated, 1 works against them. A job with no rating (no
@@ -112,11 +113,6 @@ none is one you want; a job whose workplace isn't known is kept.
   `companies.json`, and reused for 30 days before the AI is asked again; an unknown or failed
   answer is asked again next scan. A posting's own signal always wins. Postings with no signal
   either way (with `--llm none`, all but a `public` employer's) rank in the middle, not last.
-- `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
-  job fits the title the AI classifier matched it to (its category, when scanned for your
-  survey's titles) and the first title whose every word is in the posting's title, in any
-  order ("Engineer, Machine Learning" fits Machine Learning Engineer), whichever you want
-  more. With no `titles`, every job ties and the next key decides.
 - `size`: jobs at the kind of company you want more first, in the order of `company_types`
   (any of `large`, `midsize`, `growth` for scale-ups, `startup`, `small` and `public` for
   government, nonprofits and universities). `employer_types` gives each employer's kind; the

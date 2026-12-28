@@ -3,7 +3,7 @@
 A scan can source a field wrong or not pull it at all, so the ui lets the person fix almost
 every field. Not editable: what identifies the job or its board (id, job_id, source, scan_date,
 variants), what job-pipeline itself records (form_read, packet, ai_rule, the classifier's
-reason) and what is worked out from the rest on every view (rank, where, effort, title fit,
+reason) and what is worked out from the rest on every view (rank, where, effort,
 similar to, filtered out). Those last follow a correction on their own.
 
 read() turns what the person typed (text, or a list for materials and places) into the value

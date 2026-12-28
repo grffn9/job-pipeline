@@ -181,25 +181,6 @@ def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
     assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
-def test_job_rows_rank_by_title_fit_and_show_the_title_each_job_fits(tmp_path):
-    with JobDB(tmp_path / "jobs.db") as db:
-        db.add(
-            [
-                Job("Acme", "Data Analyst", "https://a/1"),
-                Job("Beta", "AI Engineer", "https://b/1"),
-                Job("Cora", "Research Engineer II", "https://c/1"),
-            ],
-            "2026-11-14",
-        )
-        rows = db.list()
-    prefs = Prefs(rank=("title",), titles=("Research Engineer", "AI Engineer"))
-    got = ui.job_rows(rows, prefs, tmp_path)
-    assert [r["company"] for r in got] == ["Cora", "Beta", "Acme"]
-    assert [r["title_fit"] for r in got] == ["Research Engineer", "AI Engineer", ""]
-    assert [r["title_fit_sort"] for r in got] == [1, 2, None]  # the page sorts by this
-    assert ("title_fit", "Title fit") in [(c["key"], c["label"]) for c in ui.COLUMNS]
-
-
 def test_job_rows_show_each_employers_company_size_and_sort_it_by_your_company_types(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         names = ("Acme", "Beta", "Cora", "Dune", "Echo")
@@ -267,8 +248,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort",
-                 "size_sort"}  # fmt: skip
+    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "size_sort"}
     # position: the order the rows show in
     not_shown = {"can_apply", "can_open", "started", "position"}
     # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials),
@@ -2633,7 +2613,7 @@ def test_columns_say_how_each_correctable_field_is_edited():
     assert spec["deadline"]["kind"] == "date"
     assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
     assert spec["culture"]["kind"] == "choice"
-    for key in ("rank", "id", "effort", "where", "title_fit", "size", "job_id", "source",
+    for key in ("rank", "id", "effort", "where", "size", "job_id", "source",
                 "scan_date", "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
 
@@ -2668,7 +2648,7 @@ def test_a_job_moved_to_a_survey_title_ranks_with_that_title(site):
     assert status == 200
     job = data["job"]
     assert job["category"] == "Auditor"  # as the survey spells it
-    assert job["title_fit"] == "Auditor" and job["edited"] == ["category"]
+    assert job["edited"] == ["category"]
     assert stored(site, site.ids.ready)["category"] == "Auditor"
     # An AI category is still a choice, and a name on neither list is not.
     assert post(site, "/api/update", {"id": site.ids.ready, "category": "FDE"})[0] == 200
