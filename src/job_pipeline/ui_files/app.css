@@ -279,6 +279,7 @@ button.quiet:hover:not(:disabled) {
 
 input[type="url"],
 input[type="email"],
+input[type="tel"],
 input:not([type]),
 textarea {
   font: inherit;
@@ -2370,6 +2371,7 @@ button.link:hover:not(:disabled) {
 .survey input[type="text"],
 .survey input[type="url"],
 .survey input[type="email"],
+.survey input[type="tel"],
 .survey input[type="number"],
 .survey textarea {
   font: inherit;

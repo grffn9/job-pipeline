@@ -117,6 +117,40 @@ def document(f: Field) -> str | None:
     return None
 
 
+# References, as people to contact: "References", "three professional references", "Reference 1
+# Name", "Referee details". Not a "reference number", a letter of reference, whether you have
+# any or may be asked for them, or the references in a paper.
+_REFERENCES_RE = re.compile(r"\b(?:references|referees)\b")
+_ONE_REFERENCE_RE = re.compile(
+    r"\b(?:professional|personal|character|work|employment|academic|first|second|third) "
+    r"(?:reference|referee)\b|"
+    r"\b(?:reference|referee)(?:'s)?\W{0,3}(?:\d\b|name|e-?mail|phone|telephone|contact|details|"
+    r"title|company|employer|relation\w*|full name|first name|last name)|"
+    r"\b(?:name|e-?mail|phone(?: number)?|title|details|relationship) (?:of|for|to) (?:your |the )?"
+    r"(?:reference|referee)\b"
+)
+_NOT_PEOPLE_RE = re.compile(
+    r"\b(?:reference|requisition) (?:number|code|id|no|letters?|checks?)\b|"
+    r"\bjob references?\b|\bletters? of (?:reference|recommendation)\b|\breferences to\b|"
+    r"^(?:may|can|could|should|will) we\b"
+)
+_CAN_YOU_GIVE_RE = re.compile(
+    r"^(?:can|could|will|would) you (?:please )?(?:provide|list|give|share|name)\b"
+)
+
+
+def asks_references(f: Field) -> bool:
+    """A field for people who can vouch for the applicant, or for one detail of one of them."""
+    label = question(f.label)
+    if f.kind not in ("file", "long", "short", "other") or _NOT_PEOPLE_RE.search(label):
+        return False
+    if _EXPLAIN_RE.search(label) or (
+        _YES_NO_RE.search(label) and not _CAN_YOU_GIVE_RE.search(label)
+    ):
+        return False
+    return bool(_REFERENCES_RE.search(label) or _ONE_REFERENCE_RE.search(label))
+
+
 def is_link(label: str) -> bool:
     """A request for a URL only: "LinkedIn", "Please share your GitHub", "Where can we find...".
     A prompt that asks to explain the resource ("Describe your GitHub contributions") is not."""
@@ -156,7 +190,7 @@ def is_essay(f: Field) -> bool:
         return False
     if f.kind in _EXERCISE_KINDS and _EXERCISE_RE.search(label) and not _YES_NO_RE.search(label):
         return True
-    if f.kind not in TEXT_KINDS or document(f) or is_link(label):
+    if f.kind not in TEXT_KINDS or document(f) or is_link(label) or asks_references(f):
         return False
     if _STRONG_PROSE_RE.search(label):  # "Can you describe a time...?" is still prose
         return True
@@ -208,5 +242,7 @@ def summarize(fields: list[Field]) -> Form:
             required[name] = required.get(name, False) or f.required
         elif is_essay(f):
             essays += 1
+        elif asks_references(f):
+            required["References"] = required.get("References", False) or f.required
     materials = [n if req or n == "Resume" else f"{n} (optional)" for n, req in required.items()]
     return Form(materials, essays)

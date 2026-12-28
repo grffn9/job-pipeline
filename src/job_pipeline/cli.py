@@ -48,6 +48,7 @@ from . import (
     prompts,
     rank,
     redact,
+    references,
     router,
     service_tokens,
     survey_background,
@@ -1003,6 +1004,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "applications": apply.applications_root(ROOT),
         "resume_dir": resume_dir,
         "survey": apply.survey_source(resume_dir),
+        "references": apply.saved_references(),
         "person": apply.applicant_name(ROOT),
         "prompts_dir": prompts.prompts_dir(ROOT),
         # on the account's own key, the agent's spend goes in its ledger, toward its cap
@@ -1053,9 +1055,9 @@ def _undo_revision(args) -> int:
 
 
 def cmd_revise(args) -> int:
-    """Change one piece of a built packet (resume, cover letter or essay answers) as asked, or
-    with --add write one it lacks that the application form asks for: what the page's review
-    starts. With --undo, put back the version its last change replaced."""
+    """Change one piece of a built packet (resume, cover letter, essay answers or references) as
+    asked, or with --add write one it lacks that the application form asks for: what the page's
+    review starts. With --undo, put back the version its last change replaced."""
     if args.undo:
         if args.add or args.request:
             _print("--undo goes on its own: leave out --request and --add")
@@ -1553,6 +1555,12 @@ def _run_plan(
     return 1 if counts["failed"] else filled
 
 
+def _picked_references(folder: Path) -> str:
+    """The references a packet gives, as they go in a form ("" for none)."""
+    path = folder / apply.REFERENCES
+    return references.paste_text(apply.read_plain(path)) if apply.plain_file(path) else ""
+
+
 def _fill_tab(
     row: dict, folder: Path, entry: dict | None, person: applicant.Applicant
 ) -> fill.Tab | None:
@@ -1574,7 +1582,12 @@ def _fill_tab(
     letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
     plan = fill.plan(
-        b.source.name, fields, person, resume, letter if apply.plain_file(letter) else None
+        b.source.name,
+        fields,
+        person,
+        resume,
+        letter if apply.plain_file(letter) else None,
+        references=_picked_references(folder),
     )
     url = b.source.apply_page(b.params, b.job.job_id)
     notes = []
@@ -1584,6 +1597,8 @@ def _fill_tab(
         )
     if apply.plain_file(folder / apply.ANSWERS):
         notes.append(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+    if apply.plain_file(folder / apply.REFERENCES):
+        notes.append(f"    References picked for this job: {folder / apply.REFERENCES}")
     return fill.Tab(url, plan, f"  ↗ {label}: filling {url} in a browser", tuple(notes))
 
 
@@ -1617,6 +1632,7 @@ class _AgentForm:
     answers: str
     handed: int = 0
     resumed: str | None = None
+    references: str = ""
 
     @property
     def label(self) -> str:
@@ -1672,7 +1688,13 @@ def _agent_form(
         return None
 
     form = _AgentForm(
-        row, folder, url, resume, letter if apply.plain_file(letter) else None, answers
+        row,
+        folder,
+        url,
+        resume,
+        letter if apply.plain_file(letter) else None,
+        answers,
+        references=_picked_references(folder),
     )
 
     notes_file = folder / apply.NOTES
@@ -1780,6 +1802,7 @@ def _agent_fill_form(
                     **_agent_browser(),
                     endpoint=browser.endpoint,
                     idle=browser.listen,
+                    references=form.references,
                 )
         finally:
             _say_blocked(form.label, browser)
@@ -3363,9 +3386,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     rv = sub.add_parser(
         "revise",
-        help="change one piece of a built packet (resume, letter or answers) as you ask",
-        description="Have the agent change a built packet's resume, cover letter or essay "
-        "answers as you ask, keeping the rest, and check it as a build does.",
+        help="change one piece of a built packet (its resume, say) as you ask",
+        description="Have the agent change a built packet's resume, cover letter, essay "
+        "answers or references as you ask, keeping the rest, and check it as a build does.",
     )
     rv.add_argument("id", type=int, metavar="ID", help="a job id with a built packet")
     rv.add_argument("piece", choices=sorted(apply.REVISABLE), help="what to change")

@@ -4293,10 +4293,12 @@ def test_the_review_offers_to_add_what_the_packet_lacks(site):
     assert data["addable"] == [
         {"piece": "letter", "label": "Cover letter"},
         {"piece": "answers", "label": "Essay answers"},
+        {"piece": "references", "label": "References"},
     ]
     packet(site)
     assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == [
         {"piece": "answers", "label": "More essay questions", "more": True},
+        {"piece": "references", "label": "References"},
     ]
 
 
@@ -4304,9 +4306,10 @@ def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
     packet(site, letter=False, answers=False)
     set_ai_rule(site, site.ids.ready, "Do not use AI to write your answers.")
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
-    assert [p["piece"] for p in data["addable"]] == ["letter"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "references"]
     packet(site)  # no more questions either
-    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in data["addable"]] == ["references"]
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
     status, _, data = post(site, "/api/review/add", body)
     assert status == 409 and "rule on applicants using AI" in data["error"]
@@ -4410,7 +4413,7 @@ def test_remove_deletes_the_added_piece_and_notes_it(site):
     assert "removed the cover letter" in (folder / "notes.md").read_text(encoding="utf-8")
     review = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
     assert [p["piece"] for p in review["pieces"]] == ["resume", "answers"]
-    assert [p["piece"] for p in review["addable"]] == ["letter", "answers"]
+    assert [p["piece"] for p in review["addable"]] == ["letter", "answers", "references"]
     assert site.launch.calls == []  # on the spot: no run, no AI
 
 
@@ -4605,7 +4608,7 @@ def test_check_the_form_again_suggests_what_the_packet_lacks(site):
     assert status == 200 and form.calls == [site.ids.ready]
     assert data["read"] is True
     assert [m["piece"] for m in data["missing"]] == ["letter", "answers"]
-    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
     assert site.launch.calls == []  # a read of the form: no run, no agent
 
 
@@ -4614,7 +4617,7 @@ def test_a_rule_the_form_shows_is_recorded_and_its_essays_not_offered(site):
     rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
     site.ws.read_form = FakeForm([*FORM, rule])
     data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
-    assert [p["piece"] for p in data["addable"]] == ["letter"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "references"]
     with site.ws.open_db() as db:
         assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
@@ -4655,7 +4658,11 @@ def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply
     site.ws.read_form = FakeForm(reply)
     status, _, data = post(site, "/api/review/form", {"id": site.ids.ready})
     assert status == 200 and data["read"] is False and data["message"] == ui.FORM_UNREAD
-    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]  # more questions
+    assert [p["piece"] for p in data["addable"]] == [
+        "letter",
+        "answers",
+        "references",
+    ]  # more questions
     assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
 
 

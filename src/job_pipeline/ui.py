@@ -319,14 +319,19 @@ def packet_files(folder: Path) -> list[str]:
     return [p.name for p in own_files(folder)]
 
 
-PIECE_LABELS = {"resume": "Resume", "letter": "Cover letter", "answers": "Essay answers"}
+PIECE_LABELS = {
+    "resume": "Resume",
+    "letter": "Cover letter",
+    "answers": "Essay answers",
+    "references": "References",
+}
 
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, page, undo, remove, pdf},
-    text being what it says, page a .docx's page layout for the review to draw
-    (docx_page.read; None for the essay answers or a document it can't read), undo whether a
+    answers, references), each one the folder has: {piece, label, file, text, page, undo,
+    remove, pdf}, text being what it says, page a .docx's page layout for the review to draw
+    (docx_page.read; None for a piece that is no .docx or one it can't read), undo whether a
     revision kept the version it replaced, to put back, remove whether the review added it
     (apply.was_added), so it may be taken out again, and pdf the name its PDF downloads as,
     for a .docx when pdf is set ("" otherwise)."""
@@ -337,7 +342,7 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
         if file not in names:
             continue
         try:
-            if piece == "answers":
+            if not file.endswith(".docx"):
                 text = (folder / file).read_text(encoding="utf-8")
             else:
                 text = apply.docx_text(folder / file)
@@ -517,6 +522,11 @@ def form_check(
             why += " your essay answers don't answer yet"
         extra = {"label": MORE_QUESTIONS, "more": True} if more else {}
         missing.append({"piece": "answers", **extra, "why": why, "details": details})
+    asked = [f for f in fields if forms.asks_references(f)]
+    if asked and "references" not in have:
+        details = _cut("\n\n".join(_essay_block(f) for f in asked), MAX_REQUEST)
+        why = "The form asks for references"
+        missing.append({"piece": "references", "why": why, "details": details})
     if missing:
         message = "The form asks for what's picked below: check it, then have the AI write it."
     else:
@@ -4402,8 +4412,8 @@ class Handler(BaseHTTPRequestHandler):
             ) from None
 
     def _revise(self, body) -> dict:
-        """POST /api/review/revise {"id", "piece": resume|letter|answers, "request"}: queue a
-        revision of that piece of the job's packet, as the person asks. Refused for a job
+        """POST /api/review/revise {"id", "piece": resume|letter|answers|references, "request"}:
+        queue a revision of that piece of the job's packet, as the person asks. Refused for a job
         marked applied, or further on, as packet_api's writes are."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
@@ -4412,7 +4422,7 @@ class Handler(BaseHTTPRequestHandler):
         if not _is_id(job_id) or piece not in apply.REVISABLE or not request:
             raise _Refused(
                 HTTPStatus.BAD_REQUEST,
-                'send {"id": job id, "piece": "resume" | "letter" | "answers", '
+                'send {"id": job id, "piece": "resume" | "letter" | "answers" | "references", '
                 '"request": what to change}',
             )
         if len(request) > MAX_REQUEST:
@@ -4439,11 +4449,12 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
     def _add_piece(self, body) -> dict:
-        """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
-        that writes a piece the job's packet lacks, because the person found the application
-        form asks for it too. details: what the form asks for it (optional), or for the essay
-        answers the questions themselves (needed), drafted after the answers already there when
-        the packet has them. Refused while a run is queued for or working on the packet."""
+        """POST /api/review/add {"id", "piece": resume|letter|answers|references, "details"}:
+        queue a run that writes a piece the job's packet lacks, because the person found the
+        application form asks for it too. details: what the form asks for it (optional), or for
+        the essay answers the questions themselves (needed), drafted after the answers already
+        there when the packet has them. Refused while a run is queued for or working on the
+        packet."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
         details = body.get("details", "") if isinstance(body, dict) else None
@@ -4456,8 +4467,8 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise _Refused(
                 HTTPStatus.BAD_REQUEST,
-                'send {"id": job id, "piece": "resume" | "letter" | "answers", "details": what '
-                "the form asks for it (for the essay answers, the questions)}",
+                'send {"id": job id, "piece": "resume" | "letter" | "answers" | "references", '
+                '"details": what the form asks for it (for the essay answers, the questions)}',
             )
         if len(details) > MAX_REQUEST:
             raise _Refused(
@@ -4469,7 +4480,9 @@ class Handler(BaseHTTPRequestHandler):
         label = apply.REVISABLE[piece]
         if piece != "answers" and apply.plain_file(folder / apply.piece_file(folder, piece)):
             raise _Refused(
-                HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
+                HTTPStatus.CONFLICT,
+                f"the packet already has {'' if piece == 'references' else 'a '}{label}: "
+                "ask the AI to change it",
             )
         if piece == "answers" and row.get("ai_rule"):
             raise _Refused(
@@ -4556,16 +4569,16 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _undo(self, body) -> dict:
-        """POST /api/review/undo {"id", "piece": resume|letter|answers}: put back the version
-        of that piece of the job's packet that its last revision replaced, on the spot (no run
-        and no AI): {"undone": piece, "flags"}. Refused while a run is queued for or working
+        """POST /api/review/undo {"id", "piece": resume|letter|answers|references}: put back the
+        version of that piece of the job's packet that its last revision replaced, on the spot (no
+        run and no AI): {"undone": piece, "flags"}. Refused while a run is queued for or working
         on the packet, which would build on the version undo replaces."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
         if not _is_id(job_id) or piece not in apply.REVISABLE:
             raise _Refused(
                 HTTPStatus.BAD_REQUEST,
-                'send {"id": job id, "piece": "resume" | "letter" | "answers"}',
+                'send {"id": job id, "piece": "resume" | "letter" | "answers" | "references"}',
             )
         row, _ = self._packet(job_id)
         ws = self._ws()
@@ -4577,16 +4590,16 @@ class Handler(BaseHTTPRequestHandler):
         return {"undone": piece, "flags": [redact.paths(f) for f in out.flags]}
 
     def _remove_piece(self, body) -> dict:
-        """POST /api/review/remove {"id", "piece": resume|letter|answers}: delete that piece of
-        the job's packet, one the review added (apply.was_added), on the spot (no run and no
-        AI): {"removed": piece, "flags"}. Refused while a run is queued for or working on the
+        """POST /api/review/remove {"id", "piece": resume|letter|answers|references}: delete that
+        piece of the job's packet, one the review added (apply.was_added), on the spot (no run and
+        no AI): {"removed": piece, "flags"}. Refused while a run is queued for or working on the
         packet, as undo is."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
         if not _is_id(job_id) or piece not in apply.REVISABLE:
             raise _Refused(
                 HTTPStatus.BAD_REQUEST,
-                'send {"id": job id, "piece": "resume" | "letter" | "answers"}',
+                'send {"id": job id, "piece": "resume" | "letter" | "answers" | "references"}',
             )
         row, _ = self._packet(job_id)
         ws = self._ws()

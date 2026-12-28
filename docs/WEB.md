@@ -168,12 +168,12 @@ minutes for answers, then goes on without them and says so in the review.
 **Review** opens a built packet over the page: what to check before you submit (notes.md's
 list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
 AI to change it in your own words ("Lead with the agents project"): it revises that document
-alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
+alone (`job-pipeline revise <id> resume|letter|answers|references --request "..."`), checks it as a build
 does (blanks left to fill; for essay answers also one over its limit or left without a draft), and
 the review shows the new version. Each revision keeps the version it replaced in the
 packet's `old-revisions/` folder (the last 10 for each piece; the oldest is deleted when an
 11th is kept): **Undo last change** puts it back (and notes the undo in notes.md), one change
-at a time, as does `job-pipeline revise <id> resume|letter|answers --undo`; a rebuild moves those versions aside with the last packet, and
+at a time, as does `job-pipeline revise <id> resume|letter|answers|references --undo`; a rebuild moves those versions aside with the last packet, and
 the review's zip and Download my data leave them out. If you open the application and find it
 asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
 only a resume), **Found another application requirement?** in the review has the AI write it:
@@ -541,19 +541,24 @@ The questions, in order:
    With no experiences saved, Interview Prep reads your background from it (.docx, .pdf, .md or .txt).
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
    use a standard style. The Profile page links to each style file you uploaded as a download.
-10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
-11. **Relocation**: whether you'd move for the right job.
-12. **Workplace**: remote, hybrid and/or on-site.
-13. **Experience**: internship, entry, mid, senior, or lead.
-14. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+10. **References**: people who can vouch for you, one card each: their name, how you know them, an
+    email or phone, and optionally their role, company, how well you know them and anything else
+    worth knowing (up to 25). When a job's form asks for references, the AI picks the ones who fit
+    it best ([Applying](APPLY.md)); it isn't given their email or phone. Optional, and a survey
+    finished before it was added stays finished.
+11. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+12. **Relocation**: whether you'd move for the right job.
+13. **Workplace**: remote, hybrid and/or on-site.
+14. **Experience**: internship, entry, mid, senior, or lead.
+15. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
     answer on each form (the same answers `applicant.yaml` takes).
-15. **Anything else**: free text, such as a clearance, languages or companies to avoid.
-16. **Causes**: optional free text naming the causes you want your work to serve, such as
+16. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+17. **Causes**: optional free text naming the causes you want your work to serve, such as
     climate, public health or education. The survey counts as finished without it (it was added
     later, so a survey finished before it stays finished), and you can answer it any time. Saving it
     also rates your stored jobs' mission fit against the new causes in the background when the
     account has AI, except jobs you've started on or whose mission score you corrected.
-17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+18. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, team and culture, company size and fit with your experience
     into your order. A priorities answer saved before one of these was asked keeps its order,
     with the new one last.

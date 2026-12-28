@@ -180,6 +180,7 @@ class Env:
         survey=None,
         person="",
         agent="claude",
+        references=(),
         **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
@@ -194,6 +195,7 @@ class Env:
                 resume_dir=self.resume,
                 survey=survey,
                 person=person,
+                references=references,
                 prompts_dir=prompts_dir,
                 opts=apply.Options(AgentSpec(agent), **opts),
                 runner=runner,

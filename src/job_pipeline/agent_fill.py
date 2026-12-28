@@ -322,10 +322,12 @@ def fill_form_prompt(
     answers: str = "",
     resumed: str | None = None,
     shared: bool = False,
+    references: str = "",
 ) -> str:
     """Prompt for browser agent to fill application form from profile and packet; resumed is
     the blocker the person cleared since the last run, if any; shared says the browser also
-    holds the applicant's other forms, which the agent must leave alone."""
+    holds the applicant's other forms, which the agent must leave alone; references is the people
+    picked for this job (references.paste_text)."""
     auth_str = (
         "Yes" if person.authorized is True else "No" if person.authorized is False else "Not stated"
     )
@@ -342,6 +344,12 @@ def fill_form_prompt(
     answers_section = (
         f"\n### Drafted Essay Answers (paste these into matching essay questions):\n{answers}\n"
         if answers
+        else ""
+    )
+    references_section = (
+        "\n### References (use these only in fields that ask for references, in this order, and "
+        f"leave blank any detail not given here):\n{references}\n"
+        if references
         else ""
     )
 
@@ -366,10 +374,11 @@ Apply URL: {url}
 ### Application Packet Documents to Upload:
 - Resume / CV: {resume.resolve()}
 {letter_str}
-{answers_section}
+{answers_section}{references_section}
 
 ### STRICT OPERATIONAL RULES:
-1. ONLY fill fields that directly correspond to applicant profile, packet documents, or essays.
+1. ONLY fill fields that directly correspond to applicant profile, packet documents, essays,
+   or references.
 2. NEVER submit the application! Do NOT click 'Submit', 'Apply', 'Send', 'Review and Submit',
    or any final submission button. Leave the page ready for the human applicant to review.
    This browser blocks submitting a form while you work: if a button does nothing, leave it,
@@ -606,6 +615,7 @@ def run_agent_fill(
     endpoint: str | None = None,
     idle: Callable[[], None] | None = None,
     spend: AgentSpend | None = None,
+    references: str = "",
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
     the blocker the person cleared since the last run), in a new tab of the browser open at
@@ -625,6 +635,7 @@ def run_agent_fill(
         answers=answers,
         resumed=resumed,
         shared=endpoint is not None,
+        references=references,
     )
     run_log_dir = log_dir / "agent_fill"
 

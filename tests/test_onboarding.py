@@ -21,6 +21,7 @@ ORDER = [
     "experiences",
     "resume",
     "cover_letter",
+    "references",
     "links",
     "location",
     "workplace",
@@ -1122,7 +1123,7 @@ def test_a_survey_set_up_needs_every_step_that_asks_for_something(tmp_path):
     assert store.view()["set_up"] is False  # the cover letter's upload isn't answered yet
     store.skip("cover_letter")
     view = store.view()
-    assert view["complete"] is False and view["next"] == "links"  # the page still asks them
+    assert view["complete"] is False and view["next"] == "references"  # still asked
     assert view["set_up"] is True
     answers = store.answers()
     for needed in ("personal", "experience", "companies", "resume"):

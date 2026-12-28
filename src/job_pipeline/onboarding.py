@@ -29,7 +29,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext, supp
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from . import redact
+from . import redact, references
 from .addresses import is_public_url
 from .companies import attach_sources, is_job_board
 from .file_lock import locked
@@ -42,7 +42,8 @@ from .prefs import Prefs, _place_key, workplace_key
 
 # --- the survey ---
 
-KINDS = ("multi", "single", "companies", "file", "fields", "text", "rank", "experiences")
+KINDS = ("multi", "single", "companies", "file", "fields", "text", "rank", "experiences",
+         "references")  # fmt: skip
 NAME_LIMIT = 100  # characters in a picked or typed option, a company name or a title
 TEXT_LIMIT = 4000  # characters in a free-text answer
 FIELD_LIMIT = 200  # characters in a one-line field
@@ -68,6 +69,7 @@ DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
 EXPERIENCE_LIMIT = 25  # experiences in one answer
 EXPERIENCE_DATE = re.compile(r"((?:19|20)\d\d)(?:-(0[1-9]|1[0-2]))?")  # 2024-06, or just 2024
 PRESENT = "present"
+EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 LINKS_PER_EXPERIENCE = 10
 FILES_PER_EXPERIENCE = 10
@@ -75,6 +77,8 @@ ATTACHMENT_LIMIT = 50  # files attached across an account's experiences, kept on
 ATTACHMENTS = (*DOCUMENTS, ".pptx", ".png", ".jpg", ".jpeg")  # what an experience can attach
 ATTACHMENT_PREFIX = "attachment-"  # + a random hex name + its extension, in the folder
 _ATTACHED = re.compile(rf"{ATTACHMENT_PREFIX}[0-9a-f]{{32}}(\.[a-z]+)")
+REFERENCE_LIMIT = 25  # references in one answer
+REFERENCE_NOTES = 1000  # characters about one reference: a pick's prompt carries them all
 # What a one-word full name is told, on the page and from validate.
 LAST_NAME_HINT = "Add your last name too, like Ada Lovelace. Applications ask for both."
 
@@ -507,6 +511,21 @@ STEPS: list[dict] = [
         "skip_label": "Skip: use a standard style",
     },
     {
+        "id": "references",
+        "kind": "references",
+        "label": "References",
+        "question": "Who can vouch for your work?",
+        "help": "Optional. Add as many people as you like: when an application asks for "
+        "references, the AI picks the ones who best fit that job. It chooses by who they are and "
+        "how you know them; their email and phone only go in the packet you review.",
+        "closeness": [{"value": v, "label": label} for v, label in references.CLOSENESS],
+        "max": REFERENCE_NOTES,
+        "min": 0,
+        "limit": REFERENCE_LIMIT,
+        # Added after people had finished the survey: it never locks their tabs again.
+        "needed": False,
+    },
+    {
         "id": "links",
         "kind": "fields",
         "groups": OCCUPATION_GROUPS,
@@ -814,7 +833,7 @@ def _fields(spec: dict, value) -> dict:
         text = _line(given if given is not None else "", field["label"], FIELD_LIMIT)
         if field["type"] == "url":
             text = _web_link(text, field["label"])
-        if field["type"] == "email" and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text):
+        if field["type"] == "email" and not EMAIL_RE.fullmatch(text):
             raise SurveyError(f"{field['label']} must be an email address")
         if field["type"] == "state":
             text = state_code(text) or text  # "texas" -> TX; another country's region as typed
@@ -966,6 +985,46 @@ def _experiences(spec: dict, value) -> list[dict]:
     return out
 
 
+def _references(spec: dict, value) -> list[dict]:
+    """People who can vouch for the person, each {"name", "relation"} and an "email" or a
+    "phone", with the "role", "company", "closeness" and "notes" given."""
+    if not isinstance(value, list):
+        raise SurveyError(f"{spec['label']}: send a list of references")
+    if len(value) > REFERENCE_LIMIT:
+        raise SurveyError(f"{spec['label']}: at most {REFERENCE_LIMIT}")
+    known = ("name", "relation", "email", "phone", "role", "company", "closeness", "notes")
+    out = []
+    for n, item in enumerate(value, 1):
+        where = f"Reference {n}"
+        if not isinstance(item, dict):
+            raise SurveyError(f"{where}: give their name, how you know them and how to reach them")
+        if unknown := [k for k in item if k not in known]:
+            raise SurveyError(f"{where}: unknown field {', '.join(map(str, unknown))}")
+        entry = {
+            key: _line(item.get(key) or "", f"{where}'s {key}", FIELD_LIMIT) for key in known[:-1]
+        }
+        notes = item.get("notes") or ""
+        if not isinstance(notes, str):
+            raise SurveyError(f"{where}'s notes must be text")
+        entry["notes"] = notes.strip()
+        if len(entry["notes"]) > REFERENCE_NOTES:
+            raise SurveyError(
+                f"{where}'s notes are too long (at most {REFERENCE_NOTES} characters)"
+            )
+        if not entry["name"]:
+            raise SurveyError(f"{where}: give their name")
+        if not entry["relation"]:
+            raise SurveyError(f"{where}: say how you know them")
+        if not entry["email"] and not entry["phone"]:
+            raise SurveyError(f"{where}: give an email or a phone number")
+        if entry["email"] and not EMAIL_RE.fullmatch(entry["email"]):
+            raise SurveyError(f"{where}'s email must be an email address")
+        if entry["closeness"] and entry["closeness"] not in dict(references.CLOSENESS):
+            raise SurveyError(f"{where}: pick how well you know them from the list")
+        out.append({k: v for k, v in entry.items() if v})
+    return out
+
+
 _CHECKS: dict[str, Callable[[dict, object], object]] = {
     "multi": _multi,
     "single": _single,
@@ -974,6 +1033,7 @@ _CHECKS: dict[str, Callable[[dict, object], object]] = {
     "text": _text,
     "rank": _rank,
     "experiences": _experiences,
+    "references": _references,
 }
 
 
