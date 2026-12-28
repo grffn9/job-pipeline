@@ -2116,16 +2116,20 @@ class _Job:
             self._reusable(record, "resume", resume)
         self._step("Reading the posting")
         p = posting.read(self.row, entry)
-        if p.fields is None and self.opts.agent_fill:
+        elsewhere = posting.apply_link(self.row)  # its form's page isn't the posting's
+        form_text = ""  # what that page says, checked for an AI rule but never the posting
+        if p.fields is None and (self.opts.agent_fill or elsewhere):
             url = posting.apply_url(self.row, entry)
             if url and self.opts.browser_forms is not None:
                 kept = self.opts.browser_forms / f"{self.id}.json"
                 self.saved_read = agent_fill.saved_read(kept, url)
             if saved := self.saved_read:
                 p.fields = saved.fields
-                if len(saved.text) > len(p.text):
+                if elsewhere:
+                    form_text = saved.text
+                elif len(saved.text) > len(p.text):
                     p.text = saved.text
-            elif url:
+            elif url and self.opts.agent_fill:
                 read_log = self.folder / ".work" / "agent_read"
                 try:
                     fields, page_text, blocker = agent_fill.read_form(
@@ -2145,11 +2149,13 @@ class _Job:
                     self.flags.append(f"application form read stopped: {blocker}")
                 elif fields:
                     p.fields = fields
-                    if page_text and len(page_text) > len(p.text):
+                    if elsewhere:
+                        form_text = page_text
+                    elif page_text and len(page_text) > len(p.text):
                         p.text = page_text
         text = self._posting_text(p)
         # The kept file and the posting as it reads now: a rule added since is caught either way.
-        both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))
+        both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip(), form_text) if t))
         rule = ai_rule(both, [(f.label, f.description) for f in p.fields or []])
         if self.saved_read is not None:
             rule = rule or self.saved_read.rule or None
@@ -2162,6 +2168,8 @@ class _Job:
         if not self.form_read:
             self.flags.append("application form not read: AI rule and essay questions not checked")
         self.essays = [f for f in p.fields or [] if forms.is_essay(f)]
+        if elsewhere and self.form_read:
+            self._record_form(forms.summarize(p.fields))
         if only and not self.form_read:
             why = "the application form wasn't read, so there are no essay questions to draft"
             return Outcome(self.id, "skipped", self.name, why)
@@ -2221,6 +2229,14 @@ class _Job:
         except DBError as e:
             return str(e)
         return ""
+
+    def _record_form(self, asked: forms.Form) -> None:
+        """Record what the form at the job's apply link asks for on its row, which no scan
+        reads; the build goes on without it when the database can't be written."""
+        try:
+            self.db.set_form(self.id, asked.materials, asked.essays)
+        except DBError as e:
+            self.flags.append(f"couldn't record what the form asks for in the database: {e}")
 
     def _posting_text(self, p: posting.Posting) -> str:
         """The posting's text, saved as job_description.md. job-pipeline's own untouched copy is
@@ -2903,7 +2919,7 @@ class _Job:
             f"# {row['title']} at {row['company']}",
             "",
             f"- Job #{self.id}, built {self.today.isoformat()} with {agent_name} ({mode})",
-            f"- Apply: {row['url'] or '(no link stored)'}",
+            f"- Apply: {apply_page(row) or '(no link stored)'}",
             f"- Upload: {', '.join(files)}",
         ]
         if others := _other_materials(materials):
@@ -3030,6 +3046,11 @@ def is_web_link(link: str) -> bool:
         return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
     except ValueError:  # e.g. a malformed [IPv6] host
         return False
+
+
+def apply_page(row: dict) -> str:
+    """The page the person opens to apply to row: the apply link they gave, else its own."""
+    return str(row.get("apply_url") or row.get("url") or "")
 
 
 def browser_link(url: str | None) -> tuple[str, str]:

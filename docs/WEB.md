@@ -202,6 +202,18 @@ packet** rebuilds a resume or cover letter from its text, so the document's form
 (the page says so first), while **Revise with AI** edits the document itself. The text of the
 page header is kept, and changed only when your notes ask for it; a header it can't keep (page
 numbers, or one that changes between sections) is refused and the document stays as it is.
+
+**Applying somewhere other than the posting**: some postings send you to another page to apply (an
+Airtable or Google form, say). Paste that link in the Apply (or Rebuild) dialog's **Where you
+apply** box, or in the job's **Apply link** column, and it is the form everything is prepared for:
+the run reads it first, then writes the resume, the cover letter if that form asks for one, and
+its essay answers (ticked for you when you add a link). A link on a job board job-pipeline knows
+is read from the board; any other is read by the browser agent described below, when the server
+runs it, and that read is used again for a day. If the form can't be read (it needs a sign-in, or the
+server has no browser agent) the packet is still built from the posting, and the page says to check the
+form yourself. The posting's own page stays the job's **Link**, and the packet is still tailored to it.
+**Open the apply page** opens the apply link, and you submit there yourself, then press **Mark applied**.
+
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay

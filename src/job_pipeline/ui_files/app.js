@@ -1593,9 +1593,9 @@ function cellFor(job, col, ci) {
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
   widthOf(td, state.widths[col.key]);
-  const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
-  if (link && text) {
-    td.append(el("a", { href: job.url, target: "_blank", rel: "noopener noreferrer", text }));
+  const href = { title: job.url, url: job.url, apply_url: job.apply_url }[col.key] || "";
+  if (WEB_LINK.test(href) && text) {
+    td.append(el("a", { href, target: "_blank", rel: "noopener noreferrer", text }));
   } else if (col.key === "status") {
     td.append(statusPicker(job));
   } else {
@@ -2210,10 +2210,14 @@ function applyTo(jobs, rebuild = false) {
   );
   if (n > 12) list.append(el("li", { text: `…and ${n - 12} more` }));
   $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
-  $("#apply-essays").checked = state.applyOptions.essays === true;
+  // the link is one job's own; a job with one gets what its form asks for, essays included
+  const link = n === 1 ? jobs[0].apply_url || "" : "";
+  $("#apply-link-box").hidden = n !== 1;
+  $("#apply-link").value = link;
+  $("#apply-essays").checked = state.applyOptions.essays === true || Boolean(link);
   $("#apply-essays-only-row").hidden = !rebuild;
   $("#apply-essays-only").checked = false;
-  state.applying = { ids: jobs.map((j) => j.id), rebuild };
+  state.applying = { ids: jobs.map((j) => j.id), rebuild, link };
   renderApplyMode();
   openDialog($("#apply-dialog"));
   $("#apply-go").focus();
@@ -2242,12 +2246,29 @@ function renderApplyMode() {
   $("#apply-go").textContent = essaysOnly ? "Redraft essays" : rebuild ? "Rebuild" : "Build";
 }
 
+// A link typed in the Apply dialog: its form's essays are drafted too, unless unticked after.
+function applyLinkTyped() {
+  const { link } = state.applying;
+  const typed = $("#apply-link").value.trim();
+  if (typed && typed !== link) $("#apply-essays").checked = true;
+}
+
+// What the toast adds on how the form at a job's apply link is read (the server's "form").
+const FORM_READS = {
+  browser: ". The AI reads the form at your link first",
+  read: ", for what the form at your link asks",
+  board: ", for what the form at your link asks",
+  unread:
+    ". This server can't read the form at your link, so check what it asks for and add it in Review",
+};
+
 async function startApply(event) {
   event.preventDefault();
   const applying = state.applying;
   closeDialog($("#apply-dialog"));
   if (!applying) return;
-  const { ids, rebuild } = applying;
+  const { ids, rebuild, link } = applying;
+  const typed = ids.length === 1 ? $("#apply-link").value.trim() : link;
   const essaysOnly = rebuild && $("#apply-essays-only").checked;
   const body = essaysOnly
     ? { ids, essays_only: true }
@@ -2257,19 +2278,22 @@ async function startApply(event) {
         essays: $("#apply-essays").checked,
         ...(rebuild ? { rebuild: true } : {}),
       };
+  if (typed !== link) body.apply_url = typed;
   showAiSetup("ai-setup-page", "");
   try {
-    const { run } = await api("/api/apply", body);
+    const { run, form } = await api("/api/apply", body);
     ids.forEach((id) => state.selected.delete(id));
     const which = run.ids.map((id) => `#${id}`).join(", ");
     const verb = rebuild ? "Rebuilding" : "Building";
     const doing = essaysOnly
       ? "Redrafting the essays"
       : `${verb} ${run.ids.length === 1 ? "the packet" : "packets"}`;
-    toast(`${doing} for ${which}: each row shows how it's going`);
+    toast(`${doing} for ${which}: each row shows how it's going${FORM_READS[form] || ""}`);
+    if (typed !== link) await loadJobs(); // the row has its new link
     await refreshRuns();
     schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
+    if (typed !== link) await loadJobs(); // the link may have been saved all the same
     if (!aiSetupFailure("ai-setup-page", e)) showError(`Couldn't start ${rebuild ? "the rebuild" : "apply"}: ${e.message}`);
   }
 }
@@ -4594,7 +4618,13 @@ async function tellEnded(id, runId) {
     state.review.done = null; // what it said of an earlier change is no longer what it shows
     await reloadReview();
   }
-  if (result && result.state === "built") toast(`#${id}'s packet is ready: press Review to check it`);
+  const unread = (run.unread || {})[String(id)];
+  if (result && result.state === "built" && unread) {
+    showError(
+      `#${id}'s packet is ready, but the form at its apply link couldn't be read: ${unread}. ` +
+        "Open the form, and add anything it asks for in Review.",
+    );
+  } else if (result && result.state === "built") toast(`#${id}'s packet is ready: press Review to check it`);
   else if (result && result.state === "skipped") toast(`Skipped #${id}: ${result.message}`);
   else if (result || run.state === "failed") showError(`Couldn't build #${id}'s packet: ${why}`);
 }
@@ -5873,6 +5903,7 @@ function wire() {
   $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
   $("#rebuild-selected").addEventListener("click", () => applyTo(rebuildableSelected(), true));
   $("#apply-essays-only").addEventListener("change", renderApplyMode);
+  $("#apply-link").addEventListener("input", applyLinkTyped);
   $("#remove-selected").addEventListener("click", () => removeSelected());
   $("#removed-jobs").addEventListener("click", () => openRemoved());
   $("#restore-selected").addEventListener("click", () => restoreJobs(tickedRemoved()));

@@ -30,6 +30,7 @@ ESSAYS_TOP = 50  # more required essays than any form asks for
 CLEARANCES = ("none", "obtainable", "active", "unclear")  # match.clearance_status's verdicts
 MAX_MATERIAL = 80  # characters in one document's name
 _OPTIONAL = " (optional)"
+_LINK_NAMES = {"apply_url": "the apply link"}  # what an error calls a link, when not its key
 _COUNTRY = re.compile(r"^[A-Z]{2}$")
 _LIST_SPLIT = re.compile(r"[;\n]")
 _COUNTRY_SPLIT = re.compile(r"[;,\s]+")
@@ -81,6 +82,7 @@ FIELDS: dict[str, Field] = {
     "locations": Field("list"),
     "countries": Field("countries"),
     "url": Field("link"),
+    "apply_url": Field("link"),
     "submitted": Field("date"),
     "network": Field("text"),
     "interview": Field("date"),
@@ -88,7 +90,9 @@ FIELDS: dict[str, Field] = {
     "learned_via": Field("text"),
 }
 # What you track yourself, never what a scan finds: a scan leaves these alone anyway.
-TRACKING = frozenset({"status", "submitted", "network", "interview", "notes", "learned_via"})
+TRACKING = frozenset(
+    {"status", "submitted", "network", "interview", "notes", "learned_via", "apply_url"}
+)
 
 
 def category_field(titles: Sequence[str] = ()) -> Field:
@@ -176,12 +180,13 @@ def _date(key: str, f: Field, value: str) -> str | None:
 def _link(key: str, f: Field, value: str) -> str:
     from .apply import is_web_link  # apply reads the job database, which reads this module
 
+    name = _LINK_NAMES.get(key, key)
     if value and not is_web_link(value):
-        raise EditError(f"Not a web link for {key}: start it with https://")
+        raise EditError(f"Not a web link for {name}: start it with https://")
     if is_job_board(value):
         raise EditError(job_board_refusal(value))
     if value and not is_public_url(value):
-        raise EditError(f"The link for {key} must be to a public site")
+        raise EditError(f"The link for {name} must be to a public site")
     return value
 
 

@@ -23,7 +23,7 @@ from .models import Job, category_priority
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 22  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
+SCHEMA_VERSION = 23  # 18 changed no columns: it deletes orphaned interviews (_drop_orphans)
 STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
@@ -142,6 +142,11 @@ V22_COLUMNS = {
     "fit": "INTEGER NOT NULL DEFAULT 0",
     "fit_profile": "TEXT NOT NULL DEFAULT ''",
 }
+# Column added in version 23: the link to where the person applies, when it isn't the posting's
+# page ("" = apply through the posting). Only they set it (edits.TRACKING), and while it is set
+# form_read, essays and the materials a form asks for are that page's (set_form), never the
+# board's own form's (_merge).
+V23_COLUMNS = {"apply_url": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -163,6 +168,7 @@ ADDED_COLUMNS = {  # in the order added
     **V20_COLUMNS,
     **V21_COLUMNS,
     **V22_COLUMNS,
+    **V23_COLUMNS,
 }
 INTERVIEWS = ("upcoming_interviews", "interview_logs")  # what INTERVIEW_TABLES creates
 INTERVIEW_TABLES = (
@@ -348,6 +354,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec.setdefault("packet", "")
     rec["posting_folder"] = rec.get("posting_folder") or ""
     rec["original_url"] = rec.get("original_url") or ""
+    rec["apply_url"] = rec.get("apply_url") or ""
     rec["entered"] = rec.get("entered") or ""
     rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
@@ -399,13 +406,13 @@ def started(rec: dict) -> bool:
 
 def untouched(rec: dict) -> bool:
     """Whether the job holds nothing of the person's, so removing its company deletes it: it is
-    new and not started, with no contact (network) or submitted date, and no field they
-    corrected (edited, which only their own edits fill). These aren't part of started, which
+    new and not started, with no contact (network), submitted date or apply link, and no field
+    they corrected (edited, which only their own edits fill). These aren't part of started, which
     scans, link checks and mission ratings use too. rec is a row as started takes it."""
     return (
         rec.get("status") == "new"
         and not started(rec)
-        and not any(rec.get(k) for k in ("network", "submitted", "edited"))
+        and not any(rec.get(k) for k in ("network", "submitted", "apply_url", "edited"))
     )
 
 
@@ -519,7 +526,9 @@ def _merge(cur: dict, job: Job) -> dict:
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
     if job.text_read and own_posting and not started(cur):
         changes |= _rescored(cur, job)
-    if job.form_read and own_posting and not cur.get("form_read") and not started(cur):
+    # A job applied to through another link (apply_url) isn't asked what the board's form asks.
+    own_form = own_posting and not cur.get("apply_url")
+    if job.form_read and own_form and not cur.get("form_read") and not started(cur):
         # The form is what the board actually asks for: it replaces materials this scanner
         # guessed from the description, never ones typed in. Only the row's own posting
         # counts: find() also matches other postings by title, and their forms may differ.
@@ -973,6 +982,8 @@ class JobDB:
         what they track (status, submitted, network, interview, notes) or a scanned field they
         correct, which is then recorded in edited so a scan never changes it again. The link a
         job had before its first correction is kept (original_url), so a scan still knows it.
+        A changed apply link (apply_url) forgets what the last form asked (form_read, essays),
+        until the new one is read (set_form).
 
         Dates accept the same forms as deadlines and are stored as YYYY-MM-DD; "" clears one.
         titles: the account's survey job titles, which category accepts besides the AI
@@ -1001,6 +1012,10 @@ class JobDB:
                 fields["edited"] = [*before, *new]
             if not cur["original_url"] and fields.get("url", cur["url"]) != cur["url"]:
                 fields["original_url"] = cur["url"]
+            if fields.get("apply_url", cur["apply_url"]) != cur["apply_url"]:
+                fields["form_read"] = 0
+                if "essays" not in fields and "essays" not in cur["edited"]:
+                    fields["essays"] = 0
             self.set_fields(job_id, **fields)
 
     def unmark_edited(self, job_id: int, *fields: str) -> None:
@@ -1111,6 +1126,21 @@ class JobDB:
         """
         with self.write():
             self.set_fields(job_id, ai_rule=" ".join(str(rule or "").split()))
+
+    def set_form(self, job_id: int, materials: Sequence[str], essays: int) -> None:
+        """Record what the application form read at one job's apply link asks for: its
+        documents and how many essays, never over one the person corrected. Its own short
+        write, only when something changed. JobNotFound if there is no such job."""
+        cur = self.get(job_id)
+        found = {
+            "form_read": 1,
+            "materials": ", ".join(materials or ["Resume"]),
+            "essays": max(int(essays), 0),
+        }
+        changes = {k: v for k, v in found.items() if k not in cur["edited"] and v != cur[k]}
+        if changes:
+            with self.write():
+                self.set_fields(job_id, **changes)
 
     def set_posting_folder(self, job_id: int, folder: str) -> None:
         """Record the folder (its name inside the applications folder) one job's posting was

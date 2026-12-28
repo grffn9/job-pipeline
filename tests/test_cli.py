@@ -4067,3 +4067,13 @@ def test_read_form_opens_the_form_on_the_accounts_own_board(reading, monkeypatch
     for email in ("pat@example.com", "sam@example.com"):
         assert cli.main(["read-form", "1", "--account", email, "--sources", sources]) == 0
     assert entries == [{"source": "greenhouse", "board": "globex"}, None]
+
+
+def test_read_form_reads_the_apply_link_and_records_what_it_asks(reading):
+    link = "https://forms.example.com/apply/1"
+    assert cli.main(["update", "1", "--apply-url", link, "--db", str(reading.db)]) == 0
+    assert run_read_form(reading, "1") == 0
+    assert reading.reads[0].url == link
+    with JobDB(reading.db) as db:
+        row = db.get(1)
+    assert (row["form_read"], row["materials"]) == (True, "Resume")
