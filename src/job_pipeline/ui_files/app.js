@@ -1099,7 +1099,9 @@ async function restoreJobs(ids) {
       renderRemoved();
     }
     if (state.links && linksOpen()) await refreshLinks(); // a job the check listed is back
-    toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
+    // the Companies tab offers to restore the ones a scan skipped: these are back
+    if (state.companies.some((c) => skippedRemoved(c).some((id) => ids.includes(id)))) await loadCompanies();
+    toast(`Put back ${ids.length > 5 ? plural(ids.length, "job") : which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
   } catch (e) {
     showError(`Couldn't put back ${which}: ${e.message}`);
   }
@@ -3434,6 +3436,43 @@ function scanCounts(summary) {
   return parts.join(", ");
 }
 
+// The jobs a scan matched but skipped because the person removed them: c is a company of the
+// Companies tab (the ones still removed) or of a scan's summary (all it skipped).
+function skippedRemoved(c) {
+  return Array.isArray(c.was_removed) ? c.was_removed : [];
+}
+
+function skippedInScan(summary) {
+  return [...new Set((summary.companies || []).flatMap(skippedRemoved))];
+}
+
+function restoreSkippedButton(ids, attrs = {}) {
+  const button = el("button", {
+    type: "button",
+    class: "restore restore-skipped",
+    title: "Put them back on your table as they were",
+    text: `Restore ${plural(ids.length, "job")}`,
+    ...attrs,
+    onclick: async () => {
+      button.disabled = true;
+      await restoreJobs(ids);
+      button.disabled = false; // still there only when it failed
+    },
+  });
+  return button;
+}
+
+// The last scan's line on the matches it skipped as removed, with a button for those still
+// removed (the Companies tab's rows say which). Nothing when it skipped none.
+function skippedInScanLine(summary) {
+  const all = skippedInScan(summary);
+  if (!all.length) return null;
+  const still = new Set(state.companies.flatMap(skippedRemoved));
+  const ids = all.filter((id) => still.has(id));
+  const text = `${plural(all.length, "match was", "matches were")} skipped because you removed ${all.length === 1 ? "it" : "them"} earlier.`;
+  return el("p", {}, el("span", { text: `${text} ` }), ids.length ? restoreSkippedButton(ids) : null);
+}
+
 // What a finished scan's toast says. A scan that saved some companies while others failed or had
 // no board finished with problems: trying it again won't help, so the summary says which.
 function scanMessage(scan) {
@@ -3442,10 +3481,14 @@ function scanMessage(scan) {
     return scan.state === "done" ? "Scan complete: jobs are ranked below" : "Scan couldn't run; try it again";
   }
   if (scan.state === "failed") return "Scan failed: no company could be scanned (see why on the Companies tab)";
+  const n = skippedInScan(summary).length;
+  const skipped = n
+    ? `; ${plural(n, "match", "matches")} skipped because you removed ${n === 1 ? "it" : "them"} earlier (restore on the Companies tab)`
+    : "";
   if (summary.skipped || summary.failed) {
-    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)`;
+    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)${skipped}`;
   }
-  return `Scan complete: ${scanCounts(summary)}; jobs are ranked below`;
+  return `Scan complete: ${scanCounts(summary)}${skipped || "; jobs are ranked below"}`;
 }
 
 // The Companies tab's note on the last scan: its counts, then each company it skipped or that
@@ -3459,15 +3502,17 @@ function renderScanSummary() {
   if (!summary) return;
   const problems = (summary.companies || []).filter((c) => c.state !== "done");
   const leftOut = (summary.companies || []).reduce((n, c) => n + (Array.isArray(c.left_out) ? c.left_out.length : 0), 0);
-  box.replaceChildren(
+  const lines = [
     el("p", { text: `Last scan: ${scanCounts(summary)}.` }),
     leftOut
       ? el("p", { text: `${plural(leftOut, "job was", "jobs were")} left out for their link: see which under each company's status.` })
       : null,
+    skippedInScanLine(summary),
     problems.length
       ? el("ul", {}, problems.map((c) => el("li", { class: c.state, text: `${c.name}: ${c.message}` })))
       : null,
-  );
+  ];
+  box.replaceChildren(...lines.filter(Boolean)); // it would show a null as text
 }
 
 async function refreshScan() {
@@ -4522,6 +4567,7 @@ function companyRow(c) {
       detail ? el("span", { class: "muted small", text: ` ${detail}` }) : null,
       boardLine(c),
       leftOutLine(c),
+      skippedLine(c),
     ),
     el("td", { class: "num", title: c.jobs ? `${c.new_jobs} new` : undefined, text: String(c.jobs) }),
     el("td", { text: c.type || "" }),
@@ -4610,6 +4656,22 @@ function leftOutLine(c) {
   );
 }
 
+// The row's line on the matches its last scan skipped because the person removed them, with a
+// button that puts them back. Nothing once none of them is removed any more.
+function skippedLine(c) {
+  const ids = skippedRemoved(c);
+  if (!ids.length) return null;
+  return el(
+    "div",
+    { class: "left-out small" },
+    el("span", {
+      class: "muted",
+      text: `${plural(ids.length, "match", "matches")} skipped because you removed ${ids.length === 1 ? "it" : "them"} `,
+    }),
+    restoreSkippedButton(ids, { "aria-label": `Restore ${plural(ids.length, "skipped job")} at ${c.name}` }),
+  );
+}
+
 // Why a reason's jobs may still be worth a look, where the reason says so.
 const LEFT_OUT_NOTES = {
   "link couldn't be checked":
@@ -4653,7 +4715,7 @@ function openLeftOut(c) {
       el("h3", { text: `${reason[0].toUpperCase()}${reason.slice(1)} (${list.length})` }),
       LEFT_OUT_NOTES[reason] ? el("p", { class: "muted small", text: LEFT_OUT_NOTES[reason] }) : null,
       el("ul", { class: "removed-list" }, list.map((j) => leftOutItem(c, j))),
-    ]),
+    ].filter(Boolean)),
   );
   openDialog($("#left-out-dialog"));
 }
@@ -4895,6 +4957,7 @@ function showCompanies(companies) {
   const wasBusy = new Set(state.companies.filter((c) => COMPANY_BUSY.has(c.status)).map((c) => companyKey(c.name)));
   state.companies = companies;
   renderCompanies();
+  renderScanSummary(); // its restore button is for the jobs still removed
   return companies.some((c) => wasBusy.has(companyKey(c.name)) && !COMPANY_BUSY.has(c.status));
 }
 

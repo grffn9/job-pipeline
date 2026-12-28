@@ -2153,6 +2153,19 @@ def test_a_removed_job_survives_reopening_the_database(tmp_path):
         assert again.list() == []
 
 
+def test_adding_says_which_removed_jobs_the_matches_were(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        jobs = [make("ML Engineer"), make("Data Scientist"), make("Research Engineer")]
+        db.add(jobs, "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.remove_jobs([ids["ML Engineer"], ids["Data Scientist"]], "2026-11-20")
+        far = make("Data Scientist")
+        far.fit = 1  # too far from the person's experience: no match to restore
+        result = db.add([jobs[0], jobs[0], far, jobs[2]], "2026-11-21")
+        assert result.was_removed == [ids["ML Engineer"]]
+        assert (result.added, result.removed) == (0, 3)
+
+
 def test_restore_puts_a_removed_job_back_as_it_was(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         db.add([make("ML Engineer")], "2026-11-14")

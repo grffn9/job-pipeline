@@ -20,6 +20,7 @@ from job_pipeline import (
     llm,
     onboarding,
     router,
+    ui,
 )
 from job_pipeline.comp import Pay
 from job_pipeline.companies import load_sources, parse_checklist
@@ -3801,9 +3802,13 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
         acme_id = next(r["id"] for r in db.list() if r["company"] == "Acme")
         db.remove(acme_id, "2026-11-20")
     capsys.readouterr()
-    assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
+    summary = project / "scan.summary.json"
+    args = ("scan", "--db", str(db_path), "--rescan", "--summary", str(summary))
+    assert run(project, *args) == 0
     out = capsys.readouterr().out
     assert "0 new jobs, 1 removed job left out" in out
+    saved = {c["name"]: c for c in ui.scan_summary(summary)["companies"]}
+    assert (saved["Acme"]["was_removed"], saved["Zeta"]["was_removed"]) == ([acme_id], [])
     with JobDB(db_path) as db:
         assert all(r["company"] != "Acme" for r in db.list())
 

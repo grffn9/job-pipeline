@@ -1187,6 +1187,17 @@ def test_company_rows_list_the_jobs_the_last_scan_left_out_less_ones_since_added
     assert rows["Zeta"]["left_out"] == [] and rows["Other"]["left_out"] == []
 
 
+def test_company_rows_list_the_removed_matches_the_last_scan_skipped_less_ones_restored():
+    scan = {"state": "done", "jobs": 3, "message": "3 jobs", "at": 1.0, "was_removed": [4, 5, 6]}
+    book = {n: {"notes": "", "scan": scan} for n in ("acme", "off")}
+    rows = by_name(ui.company_rows(
+        [company("Acme"), company("Off", selected=False)], book, [job_row("Other")], {},
+        removed=[{"id": 4}, {"id": 6}, {"id": 99}],
+    ))  # fmt: skip
+    assert rows["Acme"]["was_removed"] == [4, 6]
+    assert rows["Off"]["was_removed"] == [] and rows["Other"]["was_removed"] == []
+
+
 def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
     rows = ui.company_rows(
         [company("Listed")],
@@ -1533,6 +1544,19 @@ def test_a_rescan_shows_the_jobs_it_left_out_until_one_is_added_anyway(site):
     body = {"company": "Acme", "title": "Robotics Researcher", "url": "https://example.com/jobs/7"}
     assert post(site, "/api/add", body)[0] == 201  # Add anyway
     assert companies_of(site)["Acme"]["left_out"] == gone[1:]
+
+
+def test_a_rescan_offers_the_removed_matches_it_skipped_until_they_are_restored(site):
+    list_companies(site)
+    ids = [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"] if j["company"] == "Acme"][:2]
+    assert post(site, "/api/jobs/remove", {"ids": ids})[0] == 200
+    site.rescan.results["Acme"] = {"state": "done", "jobs": 2, "message": "2 jobs",
+                                   "was_removed": ids}  # fmt: skip
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 202
+    assert site.ws.company_scans.wait_idle(10)
+    assert companies_of(site)["Acme"]["was_removed"] == ids
+    assert post(site, "/api/jobs/restore", {"ids": ids[:1]})[0] == 200
+    assert companies_of(site)["Acme"]["was_removed"] == ids[1:]
 
 
 def test_the_companies_api_lists_the_surveys_companies_with_their_jobs(site):
