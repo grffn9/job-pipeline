@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, apply, cli, codex_agent, gemini_agent, posting
+from job_pipeline import agent, apply, cli, codex_agent, gemini_agent, posting, ui
 from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.agent_spend import AgentSpend
@@ -839,7 +839,8 @@ def test_a_clean_build_has_nothing_flagged(env):
     out, _ = env.build()
     assert out.flags == []
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
-    assert "## Review before you submit\n\nNothing flagged.\n" in notes
+    check = f"- {apply.CHECK_CLAIMS}"
+    assert f"## Review before you submit\n\n{check}\n\nNothing else flagged.\n" in notes
 
 
 ESSAY = Field("Why do you want to work at Acme?", "long", True, "q2", "In 200 words or fewer.")
@@ -874,7 +875,8 @@ def test_review_flags_come_from_the_documents_the_reply_and_the_form(env):
     ]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     review = notes.split("## Review before you submit\n\n", 1)[1].split("\n## ", 1)[0]
-    assert review.strip().splitlines() == [f"- {f}" for f in out.flags]
+    assert review.strip().splitlines() == [f"- {f}" for f in (apply.CHECK_CLAIMS, *out.flags)]
+    assert ui.review_checks(env.folder()) == [apply.CHECK_CLAIMS, *out.flags]  # the page's list
     questions = notes.split("## Questions the application asks\n\n", 1)[1].split("\n## ", 1)[0]
     assert "- Why do you want to work at Acme?: In 200 words or fewer." in questions
     said = notes.split("## What the agent said\n\n", 1)[1]
