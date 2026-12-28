@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import gzip
 import threading
+import urllib.error
 from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from job_pipeline import http
 from job_pipeline.http import FetchError, get_json, get_text, post_json
 
 _PAGE = gzip.compress(b"<p>page</p>" * 50)
@@ -101,6 +103,62 @@ def site(monkeypatch, localhost_is_public):
     server.shutdown()
     server.server_close()
     thread.join()
+
+
+class Clock:
+    """A stand-in for http.py's time whose sleeps only move it on."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    monkeypatch.setattr(http, "_spacing", http._Spacing())
+    return clock
+
+
+WORKDAY = "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/Careers/jobs"
+
+
+def test_requests_to_a_workday_site_are_spaced_and_other_hosts_never_wait(clock):
+    asked = []
+    for url in (WORKDAY, WORKDAY, WORKDAY.replace("acme.", "globex."), "https://a.example/"):
+        http._spacing.wait(url)
+        asked.append(clock.now - 100)
+    assert asked == [0, 1.5, 1.5, 1.5]
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "pauses"), [(None, [15, 30]), ("40", [40, 40]), ("9999", [60, 60])]
+)
+def test_a_429_holds_the_whole_workday_site_before_the_next_try(
+    clock, monkeypatch, retry_after, pauses
+):
+    asked = []
+
+    class Opener:
+        def open(self, req, timeout):
+            asked.append(clock.now)
+            headers = {"Retry-After": retry_after} if retry_after else {}
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", headers, None)
+
+    monkeypatch.setattr(http, "_opener", Opener)
+    with pytest.raises(http.FetchError) as e:
+        http.post_json(WORKDAY, {})
+    assert e.value.status == 429
+    assert [b - a for a, b in zip(asked, asked[1:], strict=False)] == pauses
+    held = clock.now
+    http._spacing.wait(WORKDAY)  # another request there waits too
+    assert clock.now > held
 
 
 def test_get_text_requests_gzip_and_returns_the_decoded_page(site):

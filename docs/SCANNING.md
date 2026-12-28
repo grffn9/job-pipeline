@@ -18,7 +18,7 @@ How `scan` decides, per company:
    **Minimum qualifications** are checked here too, from the posting's full text, against the
    level and degree you gave (the setup survey's, else `experience_level` and `degree` in
    prefs.yaml). A job is dropped when it needs a master's or doctorate above your degree, or
-   asks for more than 2 years of experience at entry level (5 at mid level). Preferred
+   asks for more than 3 years of experience at entry level (5 at mid level). Preferred
    qualifications never count, and a degree that experience may replace ("PhD or equivalent
    experience") doesn't either. The report gives the reason: `needs a master's degree`,
    `needs a doctorate` or `asks for more years of experience`. Jobs already in the database
@@ -42,7 +42,8 @@ How `scan` decides, per company:
    JavaScript) counts against a job only when an AI found it; one its own job board just listed
    stays, as long as its link still points at that posting. When several postings were merged,
    the next one with a working link takes a dead one's place. Online discovery checks the jobs
-   it finds the same way. Links of jobs already in the database, and of those you add yourself,
+   it finds the same way. A Workday posting whose text the scan just read isn't opened again.
+   Links of jobs already in the database, and of those you add yourself,
    aren't checked.
 7. **Enrich** matches: required documents and essays from the job board's application form
    where it exposes one (Greenhouse, Ashby, Workable, Lever), otherwise documents guessed from
@@ -54,12 +55,17 @@ How `scan` decides, per company:
    **Fit** is judged first, with the AI on and your experiences in the setup survey (or, with
    none, the resume you uploaded there): the `fit` task of `--llm auto` checks each match's
    minimum qualifications against them and rates your chance of an interview 1-5. A job rated 1
-   or 2 is left out (`too far from your experience` in the report), and nothing more is asked of
-   the AI about it. One already in the database stays and gets the score, so it sorts low. After
+   (it misses most of them) is left out (`too far from your experience` in the report), and
+   nothing more is asked of the AI about it. A 2 is kept, and the `fit` rank key puts it last. One already in the database stays and gets the score, so it sorts low. After
    you change your experiences, a rescan rates the jobs it finds again.
 8. **Rank and save** to the job database in your prefs' rank order. A posting already there
    (same URL, a known variant, same title, or a near-duplicate title) is folded into its row
    instead of added again. The company is ticked in `companies.md` so the next run skips it.
+
+Workday sites answer a quick run of requests with HTTP 429 and a browser check. The scan never
+tries to pass that check: it asks each Workday site at most once every 1.5 seconds, and after a
+429 it leaves the site alone for 15 to 60 seconds before trying again. A large Workday company can
+take a few minutes.
 
 ## AI models
 

@@ -4,7 +4,9 @@ as the AI rates it from the posting's qualifications (llm.rate_fit)."""
 from __future__ import annotations
 
 TOP = 5  # scores run 1 (out of reach) to this (a strong candidate); 0 = not rated
-LOWEST_KEPT = 3  # a scan doesn't add a job rated lower
+# A scan doesn't add a job rated lower. 2 is kept: the AI, told to be strict, gives it to most
+# jobs an early-career person could still apply for, and the score ranks those last instead.
+LOWEST_KEPT = 2
 NEUTRAL = 3  # where a job not rated ranks: neither helped nor sunk by it
 TOO_FAR = "too far from your experience"  # why a scan left one out
 

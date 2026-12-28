@@ -85,7 +85,8 @@ def test_unmet_checks_only_what_the_person_answered():
     assert qualify.unmet(text, "mid", "") == qualify.NEEDS_YEARS
     assert qualify.unmet(text, "senior", "Ph.D.") == ""
     assert qualify.unmet(text, "any", "Journeyman License") == ""
-    assert qualify.unmet("2+ years of experience", "entry", "B.S.") == ""
+    assert qualify.unmet("3+ years of experience", "entry", "B.S.") == ""
+    assert qualify.unmet("4+ years of experience", "entry", "B.S.") == qualify.NEEDS_YEARS
 
 
 ENTRY = Target(("AI Engineer",), "entry", degree="B.S.")

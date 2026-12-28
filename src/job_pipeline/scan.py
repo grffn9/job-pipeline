@@ -431,7 +431,11 @@ def _copy(job: Job) -> Job:
 
 def _link_problem(job: Job) -> str:
     """Why job's link can't be trusted ("" when it can). A job from a board's own listing was
-    there a moment ago; one the AI found by browsing has only its link to go by."""
+    there a moment ago; one the AI found by browsing has only its link to go by. A Workday
+    posting whose text the scan has read needs no check: its page is an empty shell filled by
+    the same API that just gave the text, and another request only brings a rate limit closer."""
+    if job.source == "workday" and job.description.strip():
+        return ""
     return link_check.problem(job, listed=job.source != "llm")
 
 

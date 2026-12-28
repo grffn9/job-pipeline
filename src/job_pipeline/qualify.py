@@ -18,8 +18,8 @@ DEGREE_TEXT = {
     DOCTORATE: "a doctorate",
 }
 # The most years a posting may ask for at each survey level (match.LEVELS). A level left out has
-# no limit.
-MAX_YEARS = {"entry": 2, "mid": 5}
+# no limit. Entry takes a year past the level's own 0-2, which many early-career postings ask for.
+MAX_YEARS = {"entry": 3, "mid": 5}
 
 NEEDS_MASTER = "needs a master's degree"
 NEEDS_DOCTORATE = "needs a doctorate"
