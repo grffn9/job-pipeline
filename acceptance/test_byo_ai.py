@@ -7,6 +7,9 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
+from acceptance import conftest
 from acceptance.conftest import REPO_ROOT, Client
 
 _SKIP_DIRS = {"node_modules", ".venv", ".git", "acceptance"}
@@ -70,6 +73,27 @@ def test_model_backends_package_is_installed():
 
 
 def test_invited_user_has_no_shared_host_ai_and_is_prompted_to_connect(app_server):
+    _assert_invited_user_has_no_shared_host_ai(app_server)
+
+
+@pytest.mark.parametrize("setting", ["AI_ALLOWED_EMAILS=*", "JOB_PIPELINE_WEB_HOST_AI=1"])
+def test_repo_dotenv_cannot_reenable_host_ai(tmp_path, monkeypatch, setting):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".env").write_text(setting + "\n", encoding="utf-8")
+    monkeypatch.setattr(conftest, "REPO_ROOT", checkout)
+    isolated = tmp_path / "server"
+    isolated.mkdir()
+    port = conftest.free_port()
+    server = conftest.ServerHandle(isolated, port, conftest.isolated_env(isolated, port=port))
+    try:
+        server.start()
+        _assert_invited_user_has_no_shared_host_ai(server)
+    finally:
+        server.stop()
+
+
+def _assert_invited_user_has_no_shared_host_ai(app_server):
     owner = Client(app_server.port)
     owner.sign_up_owner()
     code = owner.invite("friend@example.com")

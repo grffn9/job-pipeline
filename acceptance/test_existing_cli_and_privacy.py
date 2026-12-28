@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 
-from acceptance.conftest import REPO_ROOT, Client, isolated_env
+from acceptance.conftest import Client, isolated_env
 
 
 def test_existing_cli_commands_keep_working(tmp_path):
@@ -23,7 +23,7 @@ def test_existing_cli_commands_keep_working(tmp_path):
     ):
         proc = subprocess.run(
             [sys.executable, "-m", "job_pipeline.cli", *args],
-            cwd=str(REPO_ROOT),
+            cwd=tmp_path,
             env=env,
             capture_output=True,
             text=True,
