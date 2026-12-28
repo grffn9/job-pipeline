@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from job_pipeline import qualify
+from job_pipeline import qualify, scan
 from job_pipeline.comp import Pay
 from job_pipeline.forms import Field
 from job_pipeline.http import FetchError
@@ -801,6 +801,8 @@ def ms_page(description, *addresses, title="ML Engineer II (R&D)"):
         ("united-states-sales-lead-india-karnataka-bangalore", "united states sales lead",
          "India", ["IN"]),
         ("ing%C3%A9nieur-canada-qu%C3%A9bec-quebec-city", "ing\u00e9nieur", "Canada", ["CA"]),
+        ("ai-engineer-singapore-singapore-singapore", "ai engineer", "Singapore", ["SG"]),
+        ("ai-engineer-australia-new-south-wales-sydney", "ai engineer", "Australia", ["AU"]),
         ("ai-engineer-freedonia-freedonia", "ai engineer freedonia freedonia", "", []),
     ],
 )  # fmt: skip
@@ -832,6 +834,14 @@ def test_microsoft_describe_fills_the_real_title_places_and_text(monkeypatch):
     assert (job.location, job.extra_locations) == (
         "United States", ["Atlanta, Georgia, United States"])  # fmt: skip
     assert (job.countries, job.workplace) == (["US"], "onsite")
+
+
+def test_microsoft_place_that_names_its_city_first_is_left_alone(monkeypatch):
+    fake = FakeHTTP(ms_detail(locations=["Mexico City, M\u00e9xico"]))
+    monkeypatch.setattr(microsoft, "get_json", fake)
+    job = ms_job()
+    microsoft.describe(job, {})
+    assert (job.location, job.countries) == ("Mexico City, M\u00e9xico", ["MX"])
 
 
 def test_microsoft_describe_keeps_a_title_the_person_corrected(monkeypatch):
@@ -895,6 +905,19 @@ def test_microsoft_page_places_outside_the_us_leave_the_listed_place(monkeypatch
     job = ms_job(location="Canada", countries=["CA"])
     assert microsoft.describe(job, {}) == "Build models."
     assert (job.location, job.countries) == ("Canada", ["CA"])
+
+
+@pytest.mark.parametrize(
+    ("source", "text", "listed"),
+    [("microsoft", "", False), ("microsoft", "Build models.", True), ("ibm", "", True)],
+)
+def test_a_microsoft_posting_with_no_text_may_be_closed_so_its_page_must_name_it(
+    monkeypatch, source, text, listed
+):
+    asked = []
+    monkeypatch.setattr(scan.link_check, "problem", lambda job, *, listed: asked.append(listed))
+    scan._link_problem(Job("Acme", "ML Engineer", "", source=source, description=text))
+    assert asked == [listed]
 
 
 def test_microsoft_tells_a_closed_posting_from_one_it_couldnt_read(monkeypatch):

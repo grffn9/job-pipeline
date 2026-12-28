@@ -70,6 +70,8 @@ until the site answers again. A large Workday company can
 take a few minutes. Microsoft's job API is asked the same way, once every 4 seconds; while it
 refuses, a posting's text comes from its own page instead, which leaves out the headings, so only
 the first minimum qualification there counts against you.
+Its list keeps some postings after they close: one whose text can't be read is saved only if its page
+names the job.
 
 ## AI models
 

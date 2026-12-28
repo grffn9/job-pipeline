@@ -3,7 +3,8 @@ refuses).
 
 Its search API gives ten postings a request and soon answers HTTP 429, so fetch() reads the
 site's own sitemap: every posting in one file, with the title and one place in its address.
-describe() asks the API for one posting, and reads the posting's page when the API won't answer.
+A posting stays there a while after it closes (scan._link_problem). describe() asks the API for
+one posting, and reads the posting's page when the API won't answer.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ DOMAIN = "microsoft.com"
 _POSTING_RE = re.compile(r"<loc>[^<]*/careers/job/(\d+)-?([^<?/]*)")
 _LD_RE = re.compile(r"<script[^>]*application/ld\+json[^>]*>(.*?)</script>", re.S | re.I)
 _ANYWHERE = "multiple locations"
+_REGIONS = {"wales", "scotland"}  # "New South Wales": the site names the country itself
 _SITE_DAYS_RE = re.compile(r"\s*(\d)\s*days?\s*/\s*week\s+in-office", re.I)
 # How a posting's minimum qualifications open, and how each alternative to them does.
 _MINIMUM_RE = re.compile(
@@ -59,9 +61,11 @@ def _from_address(slug: str) -> tuple[str, str, list[str]]:
             if place := _us_place(words[i + 1 :]):
                 return " ".join(words[: i - 1]), place, ["US"]
     for i in range(len(words) - 1, 0, -1):
-        for n in (3, 2, 1):
+        for n in range(min(3, len(words) - i), 0, -1):
             name = " ".join(words[i : i + n])
-            if len(name) > 3 and (code := country_code(name)):
+            if len(name) > 3 and name not in _REGIONS and (code := country_code(name)):
+                while i > n and words[i - n : i] == words[i : i + n]:  # "singapore-singapore"
+                    i -= n
                 return " ".join(words[:i]), name.title(), [code]
     return " ".join(words), "", []
 
@@ -91,9 +95,10 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
 
 
 def _place(name: object) -> str:
-    """The API's "United States, Washington, Redmond" as "Redmond, Washington, United States"."""
+    """The API's "United States, Washington, Redmond" as "Redmond, Washington, United States".
+    A few name the city first already."""
     parts = [p for x in str(name or "").split(",") if (p := _text(x)) and p.lower() != _ANYWHERE]
-    return ", ".join(reversed(parts))
+    return ", ".join(reversed(parts) if parts and country_code(parts[0]) else parts)
 
 
 def _workplace(r: dict) -> str:
