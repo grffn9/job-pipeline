@@ -789,7 +789,7 @@ def test_oracle_reads_secondary_locations_and_countries(monkeypatch):
     ("text", "code", "workplace"),
     [
         ("On-site", "ORA_ON_SITE", "onsite"),
-        ("Field", "ORA_REMOTE", "remote"),  # Dell labels its remote code "Field"
+        ("Field", "ORA_REMOTE", ""),  # Dell: at customers' sites, not remote
         ("Hybrid", "ORA_HYBRID", "hybrid"),
         ("Hybrid", None, "hybrid"),
         ("", None, ""),
