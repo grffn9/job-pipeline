@@ -12039,3 +12039,33 @@ def test_a_link_pasted_in_the_apply_dialog_is_saved_and_its_form_read_first(site
     page.click("#apply-selected")
     page.wait_for_selector("#apply-dialog", state="visible")
     assert page.is_hidden("#apply-link")
+
+
+def test_probe_a_tap_after_a_touch_drag(site, browser):
+    """Temporary: what the page gets when a move button is tapped after a touch drag."""
+    record = """() => {
+        window.seen = [];
+        const names = ['pointerdown', 'pointerup', 'pointercancel', 'touchstart', 'touchend',
+            'touchcancel', 'gotpointercapture', 'lostpointercapture', 'mousedown', 'click',
+            'dblclick', 'contextmenu', 'scroll'];
+        for (const n of names) document.addEventListener(n, (e) => window.seen.push(
+            `${Math.round(performance.now())} ${n} ${e.target.className ?? e.target.nodeName}`), true);
+    }"""
+    report = []
+    for pause, dy, taps in ((0, 40, 1), (1000, 40, 1), (0, 40, 2), (1000, 0, 1)):
+        page = jobs_page(site, browser, **PHONE)
+        ids = row_ids(page)
+        row = f"#grid tr[data-id='{ids[0]}']"
+        page.evaluate(record)
+        touch_drag(page, f"{row} .row-resize-touch", dy=dy)
+        page.wait_for_timeout(pause)
+        for _ in range(taps):
+            page.evaluate("() => window.seen.push('-- tap')")
+            page.tap(f"{row} .move-down")
+            page.wait_for_timeout(700)
+        report.append(
+            f"pause={pause} dy={dy} before={ids} after={row_ids(page)} stored={stored_order(site)}"
+            f" down={size_of(page, f'{row} .move-down')} row={size_of(page, row)}\n  "
+            + "\n  ".join(page.evaluate("() => window.seen"))
+        )
+    raise AssertionError("\n".join(report))
