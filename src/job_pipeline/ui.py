@@ -210,7 +210,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     None for no signal), the employer's kind of company in
     short (size, "" when unknown, and size_sort, its place in prefs.company_types from 1, a kind
     left out after those, None for unknown), why the prefs filter it out ("" when they keep it),
-    whether it can be applied or opened, and whether the person has started on it."""
+    whether it can be applied or opened, whether the person has started on it, and which Apply
+    options its form leaves to choose (offers, apply_offers)."""
     ranked = rank.rank_rows(rows, prefs)
     out = []
     for n, row in enumerate(ranked, start=1):
@@ -238,6 +239,7 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "can_apply": row.get("status") == "new",
             "started": started(row),
             "can_open": packet_folder(row, applications) is not None,
+            "offers": apply_offers(row),
         }
         out.append(rec)
     return out
@@ -368,14 +370,47 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
 MORE_QUESTIONS = "More essay questions"
 
 
-def addable_pieces(pieces: list[dict]) -> list[dict]:
+def _form_known(row: dict, field: str) -> bool:
+    """Whether what a job's row says of field ("materials" or "essays") is what its application
+    form asks: the form was read, or the person typed it in (not for the form at another apply
+    link, which what they typed may predate)."""
+    typed = field in (row.get("edited") or []) and not posting.apply_link(row)
+    return bool(row.get("form_read")) or typed
+
+
+def form_asks(row: dict) -> dict[str, bool]:
+    """Whether a job's application form asks for a cover letter (letter; an optional one
+    counts) and for essay answers (answers), as far as is known: True for one it may ask for,
+    since a form nobody has read may ask for anything."""
+    return {
+        "letter": apply.letter_need(row.get("materials") or "") != "none"
+        or not _form_known(row, "materials"),
+        "answers": bool(row.get("essays")) or not _form_known(row, "essays"),
+    }
+
+
+def apply_offers(row: dict) -> dict[str, bool]:
+    """Which APPLY_SWITCHES the Apply dialog shows for a job: those that could change what its
+    form gets. A letter the form requires is written either way, so that is no choice."""
+    required = apply.letter_need(row.get("materials") or "") == "required"
+    asks = form_asks(row)
+    return {
+        "optional_letters": asks["letter"] and not (required and _form_known(row, "materials")),
+        "essays": asks["answers"],
+    }
+
+
+def addable_pieces(pieces: list[dict], asks: dict[str, bool]) -> list[dict]:
     """The pieces a packet lacks that the review offers to add, should the application form
-    ask for them too ({piece, label}, in order), from review_pieces, and for a packet with
-    essay answers, more questions to draft after them ({..., "more": True})."""
+    ask for them too ({piece, label}, in order), from review_pieces, without those the form is
+    known not to ask for (asks, form_asks), and for a packet with essay answers, more questions
+    to draft after them ({..., "more": True})."""
     have = {p["piece"] for p in pieces}
     found = []
     for piece, label in PIECE_LABELS.items():
         if piece not in have:
+            if not asks.get(piece, True):
+                continue
             found.append({"piece": piece, "label": label})
         elif piece == "answers":
             found.append({"piece": piece, "label": MORE_QUESTIONS, "more": True})
@@ -4452,7 +4487,8 @@ class Handler(BaseHTTPRequestHandler):
                 "checks": ([renamed] if renamed else []) + packet_checks(row, folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
-                "addable": addable_pieces(pieces),
+                "addable": addable_pieces(pieces, form_asks(row)),
+                "asks": form_asks(row),
                 "files": packet_files(folder),
             }
         )
@@ -4648,8 +4684,14 @@ class Handler(BaseHTTPRequestHandler):
                         db.set_form(job_id, asked.materials, asked.essays)
             except DBError as e:
                 logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
-        addable = addable_pieces(pieces)
-        return {**check, "source": source, "browser": browser, "addable": addable}
+        if fields is not None:  # this read is newer than the row's, but not than their own edits
+            asked = forms.summarize(fields)
+            now = {"materials": ", ".join(asked.materials), "essays": asked.essays}
+            edited = row.get("edited") or []
+            row = {**row, "form_read": True} | {k: v for k, v in now.items() if k not in edited}
+        asks = form_asks(row)
+        addable = addable_pieces(pieces, asks)
+        return {**check, "source": source, "browser": browser, "addable": addable, "asks": asks}
 
     def _read_form_in_browser(self, body) -> dict:
         """POST /api/review/form/browser {"id"}: queue a run in which the browser agent reads

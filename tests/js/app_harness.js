@@ -988,7 +988,16 @@ async function main() {
         request: Boolean(node("review-request").disabled),
         kept: node("review-kept").hidden ? "" : node("review-kept").textContent,
       },
+      applyDialog: {
+        options: !node("apply-options").hidden,
+        letters: !node("apply-optional-letters-row").hidden,
+        essays: !node("apply-essays-row").hidden,
+        essaysOnly: !node("apply-essays-only-row").hidden,
+      },
       packetRevise: {
+        pieces: node("packet-revise-piece")
+          .children.filter((n) => n.tag === "option" && !n.hidden)
+          .map((n) => n.attrs.value),
         disabled: Boolean(node("packet-revise-submit").disabled),
         error: node("packet-revise-error").hidden ? "" : node("packet-revise-error").textContent,
       },
@@ -998,6 +1007,7 @@ async function main() {
       },
       packetPreview: node("review-packet-text").textContent,
       packetBuild: {
+        questionsShown: !node("packet-own-questions").hidden,
         upload: node("packet-upload-status").textContent,
         generate: node("packet-generate").textContent,
         generateDisabled: Boolean(node("packet-generate").disabled),
@@ -1025,6 +1035,7 @@ async function main() {
       },
       reviewAdd: {
         shown: !node("review-add").hidden,
+        form: !node("review-add-form").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
         label: node("review-add-details-label").textContent,
         placeholder: node("review-add-details").getAttribute("placeholder"),

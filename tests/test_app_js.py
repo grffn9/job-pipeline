@@ -229,6 +229,50 @@ def test_the_rebuild_dialog_can_only_redraft_the_essays():
     assert only in INDEX.read_text(encoding="utf-8")
 
 
+def offers(letters: bool, essays: bool) -> dict:
+    return {"offers": {"optional_letters": letters, "essays": essays}}
+
+
+@pytest.mark.parametrize("letters", [True, False])
+@pytest.mark.parametrize("essays", [True, False])
+def test_the_apply_dialog_shows_only_the_options_the_form_has(letters, essays):
+    page = views([job(12, **offers(letters, essays))]) | {"/api/apply": {"run": {"ids": [12]}}}
+    shown = run_page(page, actions=["apply"])["applyDialog"]
+    assert shown == {
+        "options": letters or essays,
+        "letters": letters,
+        "essays": essays,
+        "essaysOnly": False,
+    }
+    # an option not shown isn't sent: the server's own setting stands
+    calls = run_page(page, actions=["apply", "apply-go"])["calls"]
+    want = {"optional_letters": False} if letters else {}
+    want |= {"essays": False} if essays else {}
+    assert [c["body"] for c in calls if c["path"] == "/api/apply"] == [{"ids": [12], **want}]
+
+
+def test_a_rebuild_offers_only_the_essays_when_the_form_has_some():
+    for essays in (True, False):
+        ready = job(12, status="ready", can_apply=False, can_open=True, **offers(False, essays))
+        shown = run_page(views([ready]), actions=[{"click": "rebuild", "id": 12}])
+        assert shown["applyDialog"]["essaysOnly"] is essays
+
+
+def test_several_jobs_show_an_option_any_of_them_has():
+    jobs = [job(12, **offers(True, False)), job(14, **offers(False, False))]
+    shown = run_page(views(jobs), actions=["apply-selected"])["applyDialog"]
+    assert (shown["letters"], shown["essays"]) == (True, False)
+
+
+def test_another_apply_link_brings_the_options_back_as_its_form_is_unread():
+    page = views([job(12, **offers(False, False))])
+    link = {"type": "apply-link", "text": "https://forms.example.com/1"}
+    shown = run_page(page, actions=["apply", link])["applyDialog"]
+    assert shown["options"] and shown["letters"] and shown["essays"]
+    shown = run_page(page, actions=["apply", link, {"type": "apply-link", "text": ""}])
+    assert shown["applyDialog"]["options"] is False
+
+
 def test_a_ready_job_offers_rebuild_with_no_command_line():
     ready = job(12, status="ready", can_apply=False, can_open=True)
     shown = run_page(views([ready, job(14)]))
@@ -1239,6 +1283,33 @@ def test_the_review_offers_to_add_what_the_packet_lacks():
     full = {**REVIEW, "addable": []}
     shown = run_page(add_views(review=full), actions=[{"click": "review", "id": 12}])
     assert shown["reviewAdd"]["shown"] is False
+
+
+def test_a_form_that_asks_for_nothing_more_can_still_be_checked_again():
+    asks = {"letter": False, "answers": False}
+    review = {**RESUME_ONLY, "addable": [], "asks": asks}
+    shown = run_page(add_views(review=review), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is True and shown["reviewAdd"]["form"] is False
+
+
+@pytest.mark.parametrize("letter", [True, False])
+@pytest.mark.parametrize("answers", [True, False])
+def test_the_packet_builder_offers_only_what_the_form_asks_for(letter, answers):
+    review = {**RESUME_ONLY, "asks": {"letter": letter, "answers": answers}}
+    shown = run_page(add_views(review=review), actions=[{"click": "review", "id": 12}])
+    assert shown["packetBuild"]["questionsShown"] is answers
+    want = ["resume"] + ["letter"] * letter + ["answers"] * answers
+    assert shown["packetRevise"]["pieces"] == want
+
+
+def test_pieces_the_packet_has_stay_revisable_whatever_the_form_asks():
+    review = {**REVIEW, "asks": {"letter": False, "answers": False}}
+    shown = run_page(add_views(review=review), actions=[{"click": "review", "id": 12}])
+    have = [p["piece"] for p in REVIEW["pieces"]]
+    assert shown["packetRevise"]["pieces"] == [
+        p for p in ("resume", "letter", "answers") if p in have
+    ]
+    assert shown["packetBuild"]["questionsShown"] is ("answers" in have)
 
 
 def test_an_older_server_without_addable_pieces_shows_no_add_section():
