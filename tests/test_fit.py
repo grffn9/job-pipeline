@@ -213,4 +213,5 @@ def test_a_workday_posting_just_read_is_not_opened_again(monkeypatch):
     monkeypatch.setattr(scan.link_check, "problem", lambda job, *, listed=False: "asked")
     assert scan._link_problem(job(source="workday")) == ""
     assert scan._link_problem(job(source="workday", description="")) == "asked"
+    assert scan._link_problem(job(source="apple")) == ""
     assert scan._link_problem(job(source="greenhouse")) == "asked"
