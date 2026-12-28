@@ -33,7 +33,8 @@ The page has three tabs:
   Resize the table as in a spreadsheet: drag the right edge of a column's header
   (Apply's too) to make it narrower or wider, or double-click that edge to fit its contents; a
   column's menu has Fit to contents and Column width… as well. Drag the bottom edge of a row's
-  number to change its height, and its text wraps onto the lines that fit; dragging a ticked row
+  number to change its height (on a touch screen, where the move buttons fill that cell, the line
+  under its tick box), and its text wraps onto the lines that fit; dragging a ticked row
   resizes every ticked row, a double-click puts the standard height back, and Alt+Shift+↑ and
   Alt+Shift+↓ resize the selected cell's row. The columns you hide, their order and the sizes you
   set are kept with your account (so on any computer); Reset columns puts the columns back, widths
@@ -66,6 +67,9 @@ The page has three tabs:
   press Add: untick the ones you don't want, and the rest join your list ticked and are scanned.
   Searching again looks past the ones already found, which stay listed until you add them or the
   server restarts. The list holds at most 200 companies.
+  Drag the right edge of a column's header to make the column narrower or wider, or double-click it
+  to fit its contents; from the keyboard, Tab to the edge and press ← or → to resize it, Enter to
+  fit it. These widths are kept with your account, apart from the Jobs table's.
   When a scan finds no job board, **Add job board link** under the company's Status takes the page
   that lists its open jobs (its careers site, or its page on Greenhouse, Lever, Workday and the
   like) and scans it right away; the company's notes and jobs stay. A company whose scan failed

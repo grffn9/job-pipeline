@@ -71,6 +71,7 @@ const state = {
   layoutOrder: [], // the account's saved column order (keys), as loaded from the account
   widths: {}, // column key (ACTIONS for Apply) -> the width in pixels the person gave it
   heights: {}, // job id -> the height in pixels the person gave its row
+  companyWidths: null, // the Companies table's, by column key; null until the account's are loaded
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
   active: new Map(), // job id -> {state: "queued" | "running" | "waiting", run}: its run now
@@ -286,6 +287,18 @@ function saveLayout(order, hidden, sizes = {}) {
   };
   layoutSaves = layoutSaves.then(save);
   return layoutSaves;
+}
+
+// Save the Companies table's column widths, in turn with the Jobs table's layout.
+function saveCompanyWidths() {
+  const widths = { ...state.companyWidths };
+  layoutSaves = layoutSaves.then(async () => {
+    try {
+      await api("/api/companies/widths", { widths });
+    } catch (e) {
+      showError(`Couldn't save your column widths: ${e.message}`);
+    }
+  });
 }
 
 // The server's columns in the saved order: the saved columns take the places the server
@@ -623,9 +636,10 @@ function endDrag() {
   if (redraw) renderGrid();
 }
 
-// --- resizing the Jobs table's columns and rows, as in a spreadsheet ---
-// Drag the right edge of a column's header or the bottom edge of a row's number. A size is kept
-// with the account (saveLayout); a column or row without one has the stylesheet's.
+// --- resizing the Jobs and Companies tables' columns and the Jobs table's rows, as in a spreadsheet ---
+// Drag the right edge of a column's header or the bottom edge of a row's number (on a touch
+// screen, of its tick box's cell). A size is kept with the account (saveLayout,
+// saveCompanyWidths); a column or row without one has the stylesheet's.
 
 const ACTIONS = "actions"; // the Apply column's key in state.widths: it isn't one of the server's
 const COL_SIZE = { min: 40, max: 1200 };
@@ -653,26 +667,44 @@ function columnCells(key) {
   return [...(head ? [head] : []), ...document.querySelectorAll(`#grid tbody td.c-${key}`)];
 }
 
-function showWidth(key, px) {
-  for (const cell of columnCells(key)) widthOf(cell, px);
+// The tables whose columns resize: the table's id, the cells of one of its columns (header
+// first), the widths set, saving them, and drawing the saved ones again after a cancelled drag.
+const JOBS_TABLE = {
+  id: "grid",
+  cells: columnCells,
+  widths: () => state.widths,
+  save: () => saveLayout(state.layoutOrder, [...state.hidden], { widths: state.widths }),
+  redraw: () => renderGrid(),
+};
+const COMPANIES_TABLE = {
+  id: "company-grid",
+  cells: companyCells,
+  widths: () => state.companyWidths,
+  save: saveCompanyWidths,
+  redraw: showCompanyWidths,
+};
+
+function showWidth(key, px, table = JOBS_TABLE) {
+  for (const cell of table.cells(key)) widthOf(cell, px);
 }
 
-function setWidth(key, px) {
-  state.widths[key] = clampSize(px, COL_SIZE);
-  showWidth(key, state.widths[key]);
-  saveLayout(state.layoutOrder, [...state.hidden], { widths: state.widths });
+function setWidth(key, px, table = JOBS_TABLE) {
+  const widths = table.widths();
+  widths[key] = clampSize(px, COL_SIZE);
+  showWidth(key, widths[key], table);
+  table.save();
 }
 
 // As wide as the column's widest cell needs, header included.
-function fitColumn(key) {
-  const grid = $("#grid");
-  const cells = columnCells(key);
+function fitColumn(key, table = JOBS_TABLE) {
+  const grid = $(`#${table.id}`);
+  const cells = table.cells(key);
   if (!cells.length) return;
   grid.classList.add("fitting"); // the table at its contents' width, each cell on one line
   for (const cell of cells) Object.assign(cell.style, { width: "auto", minWidth: "0", maxWidth: "none" });
   const px = Math.ceil(cells[0].getBoundingClientRect().width);
   grid.classList.remove("fitting");
-  setWidth(key, px);
+  setWidth(key, px, table);
 }
 
 function askWidth(key, label) {
@@ -726,16 +758,20 @@ function resizeSelectedRow(by) {
 }
 
 // The edge that is dragged. at(e) reads the pointer along its axis, size() the size now, show(px)
-// draws a size while dragging, save(px) keeps the last one and fit() answers a double-click.
-function resizeHandle(props, limits, { at, size, show, save, fit }) {
+// draws a size while dragging, save(px) keeps the last one, undo() draws the saved sizes again
+// after a cancelled drag and fit() answers a double-click.
+function resizeHandle(props, limits, { at, size, show, save, undo, fit }) {
   let drag = null; // {from, size, px}: px is null until the pointer moves
   const end = (keep) => {
     if (!drag) return;
     const { px } = drag;
-    const redraw = resizing.redraw || (!keep && px !== null);
+    const { redraw } = resizing;
     drag = null;
     resizing = null;
-    if (keep && px !== null) save(px);
+    if (px !== null) {
+      if (keep) save(px);
+      else undo();
+    }
     if (redraw) renderGrid();
   };
   const handle = el("div", {
@@ -764,11 +800,11 @@ function resizeHandle(props, limits, { at, size, show, save, fit }) {
   return handle;
 }
 
-// A column's edge. The other columns' menus set a width from the keyboard; Apply has no menu, so
-// its edge takes the focus and the arrow keys.
-function columnHandle(key, label) {
-  const own = key === ACTIONS;
-  const width = () => columnCells(key)[0].getBoundingClientRect().width;
+// A column's edge. The Jobs table's column menus set a width from the keyboard; its Apply column
+// and the Companies table's have no menu, so their edges take the focus and the arrow keys.
+function columnHandle(key, label, table = JOBS_TABLE) {
+  const own = table !== JOBS_TABLE || key === ACTIONS;
+  const width = () => table.cells(key)[0].getBoundingClientRect().width;
   const handle = resizeHandle(
     {
       class: "col-resize",
@@ -781,9 +817,10 @@ function columnHandle(key, label) {
     {
       at: (e) => e.clientX,
       size: width,
-      show: (px) => showWidth(key, px),
-      save: (px) => setWidth(key, px),
-      fit: () => fitColumn(key),
+      show: (px) => showWidth(key, px, table),
+      save: (px) => setWidth(key, px, table),
+      undo: table.redraw,
+      fit: () => fitColumn(key, table),
     },
   );
   if (own) {
@@ -792,17 +829,19 @@ function columnHandle(key, label) {
       if (!by && e.key !== "Enter") return;
       e.preventDefault();
       e.stopPropagation(); // the table's arrow keys move its selected cell
-      if (by) setWidth(key, width() + by);
-      else fitColumn(key);
+      if (by) setWidth(key, width() + by, table);
+      else fitColumn(key, table);
     });
   }
   return handle;
 }
 
-function rowHandle(job) {
+// A row's edge: "row-resize" under its number for a mouse, and "row-resize-touch" under its tick
+// box for a touch screen, where the move buttons fill the number's cell (app.css shows one).
+function rowHandle(job, kind) {
   return resizeHandle(
     {
-      class: "row-resize",
+      class: kind,
       "aria-hidden": "true",
       title: "Drag to resize this row, or every ticked row if it is ticked; double-click for the standard height",
     },
@@ -812,6 +851,7 @@ function rowHandle(job) {
       size: () => rowElement(job.id).getBoundingClientRect().height,
       show: (px) => rowsWith(job.id).forEach((id) => showHeight(rowElement(id), px)),
       save: (px) => setHeights(rowsWith(job.id), px),
+      undo: renderGrid,
       fit: () => setHeights(rowsWith(job.id), null),
     },
   );
@@ -1135,9 +1175,9 @@ function rowFor(job, i, cols) {
       { class: "rownum sticky-0", draggable: "true", title: MOVE_HINT },
       el("span", { class: "rownum-n", text: String(i + 1) }),
       rowMoveButtons(job, i),
-      rowHandle(job),
+      rowHandle(job, "row-resize"),
     ),
-    el("td", { class: "sticky-1 center" }, box),
+    el("td", { class: "sticky-1 center" }, box, rowHandle(job, "row-resize-touch")),
     el("td", { class: "sticky-2 actions" }, el("div", { class: "row-actions" }, actionsFor(job))),
   );
   widthOf(tr.children[2], state.widths[ACTIONS]);
@@ -4793,11 +4833,40 @@ function renderCompanies() {
     rows.push(el("tr", {}, el("td", { class: "empty", colspan: 8, text })));
   }
   $("#company-list").replaceChildren(...rows);
+  showCompanyWidths();
   const checked = state.companies.filter((c) => c.selected).length;
   const total = plural(state.companies.length, "company", "companies");
   $("#companies-status").textContent =
     (shown.length === state.companies.length ? total : `${shown.length} of ${total} shown`) + ` · ${checked} checked`;
   $("#companies-count").textContent = state.companies.length ? String(state.companies.length) : "";
+}
+
+// One column's cells in the Companies table, its header first. The header (index.html) names each
+// column's key, in the order companyRow draws them.
+function companyCells(key) {
+  const heads = [...document.querySelectorAll("#company-grid thead th")];
+  const at = heads.findIndex((th) => th.dataset.key === key);
+  if (at < 0) return [];
+  const rows = [...document.querySelectorAll("#company-list tr[data-company]")];
+  return [heads[at], ...rows.map((tr) => tr.children[at])];
+}
+
+// Draw every column at the width the person gave it.
+function showCompanyWidths() {
+  for (const th of document.querySelectorAll("#company-grid thead th")) {
+    const { key } = th.dataset;
+    showWidth(key, (state.companyWidths || {})[key], COMPANIES_TABLE);
+  }
+}
+
+// The account's own widths, from the first load: only then can its columns be resized, since a
+// save replaces every width kept.
+function startCompanyWidths(widths) {
+  if (state.companyWidths) return;
+  state.companyWidths = { ...widths };
+  for (const th of document.querySelectorAll("#company-grid thead th")) {
+    th.append(columnHandle(th.dataset.key, th.textContent.trim() || "the buttons", COMPANIES_TABLE));
+  }
 }
 
 function companyRow(c) {
@@ -5273,6 +5342,7 @@ async function loadCompanies() {
   }
   if (!data) return;
   state.canRescan = data.can_rescan !== false;
+  startCompanyWidths(data.widths);
   if (showCompanies(data.companies || [])) await loadJobs();
 }
 
