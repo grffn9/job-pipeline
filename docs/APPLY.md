@@ -8,27 +8,26 @@ and Oracle need an account on each employer's site. Every hosted form also runs 
 
 Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
 (`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
-prefs filter out, jobs marked "similar to" a better one and, unless `--force`, jobs skipped for
-an AI rule are passed over). For each job, one at a time:
+prefs filter out and jobs marked "similar to" a better one are passed over). For each job, one at a time:
 
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
    can't be read, that file is a stub: paste the posting into it and run `apply` again. On a
    rerun job-pipeline refreshes its own unedited copy and keeps one you edited or pasted.
-2. **Check the application's rules.** A posting or form question that asks applicants not to
-   use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
-   and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
-   A skipped job stays `new` with the rule recorded on it: `list` and `export` show it ("AI
-   rule"), and `--top` passes over it (saying how many) unless you add `--force`. `apply <id>`
-   checks the posting again and clears the mark once the rule is gone. Boards whose form
-   job-pipeline can't read (Workday, `llm` and others) are noted as unchecked.
+2. **Show the application's rules on AI.** A posting or form question that asks applicants not
+   to use AI, or points to an AI policy for candidates, is quoted in the build's result and in
+   `notes.md`, for you to check before you submit. It never stops the build or its essay drafts
+   (`--force`, which used to be needed, changes nothing now). The check reads both your copy of
+   `job_description.md` and the fresh posting. The rule is recorded on the job: `list`, the ui
+   and `export` show it ("AI rule"). `apply <id>` checks the posting again and clears the mark
+   once the rule is gone. Boards whose form job-pipeline can't read (Workday, `llm` and others)
+   are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.
    With `--essays`, the letter prompt then runs once more in its questions mode on the form's
    required essay questions (label and help text), and the drafts go to `answers.md` (see
-   below). A posting with a rule on applicants using AI never gets drafted answers, even with
-   `--force`.
+   below).
 4. **Check the result and mark the job `ready`**, with its packet folder recorded, only when
    each .docx (and, with `--essays`, the answers) was written in this run and opens as a Word
    file. Otherwise the job stays `new` and its folder is kept, with the agent's logs in `.work/`.
@@ -259,8 +258,7 @@ is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
 real run would stop on. A job an earlier build or `--agent-fill` found a rule on applicants
-using AI for shows as skipped unless `--force` (the real run reads the posting again, so a rule
-taken down since doesn't stop it). `--open` opens a job's apply page and packet folder, after building it
+using AI for shows that rule. `--open` opens a job's apply page and packet folder, after building it
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
@@ -405,9 +403,9 @@ uv run job-pipeline apply 12 --agent-fill
 How it works:
 1. **Reads the form first**: The agent opens the job's application page in a visible browser and
    extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
-   form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
+   form questions (shown, never a reason to skip the job), and lets `--essays` draft required essay
    answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
-   now stops the fill and is recorded on the job, so `list`, the ui and `export` show
+   now is shown and recorded on the job, so `list`, the ui and `export` show
    `AI rule`. A new job's form is read during its build in the same browser and on the same
    profile the fill uses (`JOB_PIPELINE_BROWSER`, and `browser-profile/` or
    `JOB_PIPELINE_BROWSER_PROFILE`, an account's own with `--account`), so a board you signed in
@@ -439,8 +437,8 @@ still stays open for you to attach the resume and finish.
 
 **Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
 first, then have the agent fill each form in turn, each in its own tab of one browser that stays
-open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
-on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
+open until you close it. A job that can't be built, has no resume or stops on a blocker
+is reported, and the others still run. It exits 0 only when every job's form
 was filled cleanly.
 
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,

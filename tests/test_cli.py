@@ -1827,31 +1827,14 @@ def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
     assert [b.row["id"] for b in applying.built] == [ids["https://acme/2"]]
 
 
-def test_apply_top_passes_over_jobs_skipped_for_an_ai_rule_unless_forced(applying, capsys):
+@pytest.mark.parametrize("flags", [[], ["--force"]])  # --force: still taken, no longer needed
+def test_apply_top_picks_jobs_with_an_ai_rule(applying, capsys, flags):
     with JobDB(applying.db) as db:
         zeta, acme = (r["id"] for r in db.list())  # FDE first
         db.set_ai_rule(zeta, "Do not use AI")
-    assert run_apply(applying, "--top", "2") == 0
-    assert [b.row["id"] for b in applying.built] == [acme]
-    out = capsys.readouterr().out
-    assert (
-        "Passed over 1 new job whose posting has a rule on applicants using AI: "
-        "--force builds it anyway." in out
-    )
-    assert "filtered out by your prefs" not in out
-
-    applying.built.clear()
-    assert run_apply(applying, "--top", "2", "--force") == 0
+    assert run_apply(applying, "--top", "2", *flags) == 0
     assert [b.row["id"] for b in applying.built] == [zeta, acme]
-    assert "rule on applicants using AI" not in capsys.readouterr().out
-
-    applying.built.clear()
-    with JobDB(applying.db) as db:
-        db.set_ai_rule(acme, "No AI-written applications")
-    assert run_apply(applying, "--top", "2") == 0
-    out = capsys.readouterr().out
-    assert applying.built == [] and "No new jobs to apply to." in out
-    assert "Passed over 2 new jobs whose postings have a rule on applicants using AI" in out
+    assert "Passed over" not in capsys.readouterr().out
 
 
 def test_list_marks_jobs_whose_posting_has_an_ai_rule(tmp_path, capsys):
@@ -2143,7 +2126,6 @@ def test_apply_dry_run_with_essays_says_how_many_answers_would_be_drafted(applyi
     assert "-> 2_Zeta_ForwardDeployedEngineer (cover letter: none; essays: form not read)\n" in (
         out
     )
-    assert "an AI rule there skips the essay drafts" in out
     assert "form and AI-rule checks run only when building" in out
     assert applying.built == []
 
@@ -2170,22 +2152,19 @@ def test_apply_dry_run_without_essays_hints_at_a_stored_forms_essays(applying, c
         "-> 2_Zeta_ForwardDeployedEngineer (cover letter: none; 1 essay on the form: "
         "add --essays to draft it)\n"
     ) in out
-    assert "essay drafts" not in out  # the closing note's AI-rule line is for --essays
 
     _store_form(applying.db, 1, 0)
     assert run_apply(applying, "1", "--dry-run") == 0
     assert "-> 1_Acme_MLEngineer (cover letter: none)\n" in capsys.readouterr().out
 
 
-def test_apply_dry_run_says_essays_are_not_drafted_under_a_stored_ai_rule(applying, capsys):
+def test_apply_dry_run_counts_essays_to_draft_under_a_stored_ai_rule(applying, capsys):
     _store_form(applying.db, 1, 2)
     with JobDB(applying.db) as db:
         db.set_ai_rule(1, "No AI tools")
-    assert run_apply(applying, "1", "--dry-run", "--force", "--essays") == 0
+    assert run_apply(applying, "1", "--dry-run", "--essays") == 0
     out = capsys.readouterr().out
-    assert "(cover letter: none; essays: not drafted under its AI rule) · --force builds" in out
-    assert run_apply(applying, "1", "--dry-run", "--force") == 0
-    assert "add --essays" not in capsys.readouterr().out
+    assert "essays: 2 to draft) · the posting has a rule on applicants using AI" in out
 
 
 LETTER_WITH_AN_ARGUMENT = """\
@@ -2268,7 +2247,7 @@ def test_apply_passes_the_options_through(applying):
                      "--interactive", "--optional-letters", "--force", "--essays") == 0  # fmt: skip
     opts = applying.built[0].opts
     assert (opts.agent.name, opts.agent.model, opts.timeout) == ("copilot", "gpt-5", 90.0)
-    assert opts.interactive and opts.optional_letters and opts.force and not opts.rebuild
+    assert opts.interactive and opts.optional_letters and not opts.rebuild
     assert opts.essays
     assert run_apply(applying, "2") == 0
     assert applying.built[1].opts.essays is False
@@ -2883,22 +2862,6 @@ def test_apply_agent_fill_builds_new_job_reading_form_first(filling, monkeypatch
     assert len(agent_fill_calls) == 1
 
 
-def test_apply_agent_fill_skips_when_read_form_finds_ai_rule(filling, monkeypatch, capsys):
-    from job_pipeline import apply
-
-    filling.results[3] = apply.Outcome(
-        3,
-        "skipped",
-        "3_Acme_AIEngineer",
-        'the posting has a rule on applicants using AI: "Do not use AI".',
-    )
-
-    assert run_apply(filling, "3", "--agent-fill") == 0
-    out = capsys.readouterr().out
-    assert "the posting has a rule on applicants using AI" in out
-    assert "skipped" in out
-
-
 def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
     from job_pipeline import agent_fill
 
@@ -3079,16 +3042,14 @@ def ready(ns, job_id, name, resume=True):
     return folder
 
 
-@pytest.mark.parametrize("why", ["failed", "no resume", "blocker", "ruled build", "ruled read",
-                                 "agent error"])  # fmt: skip
+@pytest.mark.parametrize("why", ["failed", "no resume", "blocker", "skipped", "agent error"])
 def test_apply_agent_fill_goes_on_past_a_job_it_cannot_fill(several, monkeypatch, capsys, why):
-    from job_pipeline import agent_fill, apply
+    from job_pipeline import apply
 
     name = "3_Acme_AIEngineer"
     ready(several, 4, "4_Acme_AppliedScientist")
-    if why in ("failed", "ruled build"):
-        status = "failed" if why == "failed" else "skipped"
-        several.results[3] = apply.Outcome(3, status, name, f"the reason: {why}")
+    if why in ("failed", "skipped"):
+        several.results[3] = apply.Outcome(3, why, name, f"the reason: {why}")
         said = f"the reason: {why}"
     elif why == "no resume":
         ready(several, 3, name, resume=False)
@@ -3097,20 +3058,10 @@ def test_apply_agent_fill_goes_on_past_a_job_it_cannot_fill(several, monkeypatch
         ready(several, 3, name)
         several.stopped["77"] = [SIGN_IN]
         said = f"stopped by {SIGN_IN}"
-    elif why == "agent error":
+    else:
         ready(several, 3, name)
         several.stopped["77"] = [OSError("claude went away")]
         said = "claude went away"
-    else:
-        folder = ready(several, 3, name)
-        (folder / "notes.md").write_text("The application form wasn't read.", encoding="utf-8")
-
-        def fake_read_form(url, spec, log_dir, **kw):
-            assert several.browsers == []  # the shared browser would hold the profile
-            return [], "Do not use AI to complete this application.", None
-
-        monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
-        said = "a rule on applicants using AI"
     monkeypatch.setattr(cli, "_terminal", lambda: False)
     assert run_apply(several, "3", "4", "--agent-fill") == 1
     filled = {"77", "88"} if why in ("blocker", "agent error") else {"88"}
@@ -3400,13 +3351,16 @@ def test_apply_agent_fill_records_an_ai_rule_on_a_form_it_had_to_read(filling, m
     unread_form_packet("3_Acme_AIEngineer")
     page = "Apply to Acme.\nAI-generated applications will be rejected.\n"
     monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], page, None))
+    fills = []
 
-    def no_fill(*a, **kw):
-        raise AssertionError("must not fill a form with a rule on applicants using AI")
+    def fake_fill(*a, **kw):
+        fills.append(a)
+        return agent_fill.AgentFillResult(stopped=None, output="Filled OK", success=True)
 
-    monkeypatch.setattr(agent_fill, "run_agent_fill", no_fill)
+    monkeypatch.setattr(agent_fill, "run_agent_fill", fake_fill)
 
-    assert run_apply(filling, "3", "--agent-fill") == 1
+    assert run_apply(filling, "3", "--agent-fill") == 0
+    assert len(fills) == 1  # shown, never a reason to stop
     out = capsys.readouterr().out
     assert '"AI-generated applications will be rejected."' in out
     assert "recorded on the job" in out
@@ -3419,9 +3373,7 @@ def test_apply_agent_fill_records_an_ai_rule_on_a_form_it_had_to_read(filling, m
     assert line.endswith(" · AI rule")
 
 
-def test_apply_agent_fill_still_stops_when_the_rule_cannot_be_recorded(
-    filling, monkeypatch, capsys
-):
+def test_apply_agent_fill_still_shows_a_rule_it_cannot_record(filling, monkeypatch, capsys):
     from job_pipeline import agent_fill
     from job_pipeline.db import DBError
 
@@ -3430,46 +3382,27 @@ def test_apply_agent_fill_still_stops_when_the_rule_cannot_be_recorded(
     unread_form_packet("3_Acme_AIEngineer")
     page = "AI-generated applications will be rejected."
     monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], page, None))
-    monkeypatch.setattr(agent_fill, "run_agent_fill", lambda *a, **kw: 1 / 0)
+    done = agent_fill.AgentFillResult(stopped=None, output="Filled OK", success=True)
+    monkeypatch.setattr(agent_fill, "run_agent_fill", lambda *a, **kw: done)
 
     def locked(self, job_id, rule):
         raise DBError("database is locked")
 
     monkeypatch.setattr(JobDB, "set_ai_rule", locked)
-    assert run_apply(filling, "3", "--agent-fill") == 1
+    assert run_apply(filling, "3", "--agent-fill") == 0
     out = capsys.readouterr().out
     assert '"AI-generated applications will be rejected."' in out
     assert "couldn't record it: database is locked" in out
 
 
-def test_apply_dry_run_says_a_job_with_a_recorded_ai_rule_is_skipped_unless_forced(
-    applying, capsys
-):
+def test_apply_dry_run_shows_a_recorded_ai_rule_on_a_job_it_would_build(applying, capsys):
     with JobDB(applying.db) as db:
         db.set_ai_rule(2, "Do not use AI")
-        db.mark_ready(1, "1_Acme_MLEngineer")
-        db.set_ai_rule(1, "No AI-written applications")
     assert run_apply(applying, "2", "--dry-run") == 0
     out = capsys.readouterr().out
-    assert (
-        "  - #2 Zeta — Forward Deployed Engineer: skipped unless --force: last checked, the "
-        'posting had a rule on applicants using AI ("Do not use AI")'
-    ) in out
-    assert "-> 2_Zeta" not in out
-    assert "Dry run: would build 0 packets" in out
-
-    assert run_apply(applying, "2", "--dry-run", "--force") == 0
-    out = capsys.readouterr().out
     assert "  #2 Zeta — Forward Deployed Engineer -> 2_Zeta_ForwardDeployedEngineer " in out
-    assert '--force builds it despite its rule on applicants using AI ("Do not use AI")' in out
-
-    assert run_apply(applying, "1", "--dry-run", "--essays-only", "--force") == 0
-    out = capsys.readouterr().out
-    assert (
-        "  - #1 Acme — ML Engineer: skipped: last checked, the posting had a rule on applicants "
-        'using AI ("No AI-written applications"), and essays are never drafted under one'
-    ) in out
-    assert applying.built == []
+    assert '· the posting has a rule on applicants using AI: "Do not use AI"' in out
+    assert "Dry run: would build 1 packet" in out
 
 
 # --- --account: the command line on one ui account's own files ---
@@ -3963,9 +3896,10 @@ def test_apply_agent_fill_uses_a_saved_browser_read_for_a_packet_whose_form_was_
     agent_fill.save_form(kept, fields, url=url, text="Apply here.")
     assert run_apply(blocked, "3", "--agent-fill") == 0
     assert "using the browser's read of its form" in capsys.readouterr().out
-    agent_fill.save_form(kept, fields, url=url, rule="Do not use AI.")  # and its rule stops it
-    assert run_apply(blocked, "3", "--agent-fill") == 1
-    assert len(blocked.agent_runs) == 1
+    agent_fill.save_form(kept, fields, url=url, rule="Do not use AI.")
+    assert run_apply(blocked, "3", "--agent-fill") == 0  # its rule is shown and recorded
+    assert "Do not use AI." in capsys.readouterr().out
+    assert len(blocked.agent_runs) == 2
     with JobDB(blocked.db) as db:
         assert db.get(3)["ai_rule"] == "Do not use AI."
 

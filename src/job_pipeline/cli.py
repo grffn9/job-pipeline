@@ -695,7 +695,7 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · submitted {r['submitted']}"
     if r.get("packet"):  # the folder `job-pipeline apply` built, inside the applications folder
         line += f" · packet {r['packet']}"
-    if r.get("ai_rule"):  # apply found a rule on applicants using AI; --top passes over it
+    if r.get("ai_rule"):  # apply found a rule on applicants using AI
         line += " · AI rule"
     if r.get("removed"):  # you removed it (list --removed): scans leave it out
         line += f" · removed {r['removed']}"
@@ -1012,7 +1012,6 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             spec,
             interactive=getattr(args, "interactive", False),
             optional_letters=getattr(args, "optional_letters", False),
-            force=getattr(args, "force", False),
             essays=getattr(args, "essays", False),
             essays_only=getattr(args, "essays_only", False),
             rebuild=getattr(args, "rebuild", False),
@@ -1322,17 +1321,8 @@ def _several_agent_fills(args) -> bool:
 
 def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
     """The best-ranked --top new jobs, passing over jobs the prefs filter out, jobs similar to
-    a better one, jobs past --max-per-company and (unless --force) jobs apply skipped for a
-    rule on applicants using AI. A pick skipped later is not replaced."""
+    a better one and jobs past --max-per-company. A pick skipped later is not replaced."""
     rows = db.list(args.company, args.category, status="new")
-    if not args.force and (ruled := sum(1 for r in rows if r["ai_rule"])):
-        jobs = "job whose posting has" if ruled == 1 else "jobs whose postings have"
-        them = "it" if ruled == 1 else "them"
-        _print(
-            f"Passed over {ruled} new {jobs} a rule on applicants using AI: "
-            f"--force builds {them} anyway."
-        )
-        rows = [r for r in rows if not r["ai_rule"]]
     ranked = rank.rank_rows(rows, prefs)
     kept = [r for r in ranked if rank.verdict(r, prefs).keep]
     similar = rank.similar_to(kept)
@@ -1447,7 +1437,7 @@ def _build_packets(
     packets = "packet" if todo == 1 else "packets"
     where = f"with {_agent_line(setup['opts'])} in {applications}"
     if args.dry_run:
-        would = sum(1 for r, a, _ in plan if a == "build" and not _dry_rule(r, setup["opts"]))
+        would = sum(1 for r, a, _ in plan if a == "build")
         packets = "packet" if would == 1 else "packets"
         _print(f"Dry run: would build {would} {packets} {where}")
         return _dry_run(plan, todo, setup)
@@ -1659,8 +1649,8 @@ def _agent_form(
     spend: AgentSpend | None = None,
 ) -> _AgentForm | None:
     """The job's form, ready for the agent to fill, or None (said why). A form the build
-    couldn't read is read first, and a rule on applicants using AI found there stops the fill
-    and is recorded on the job, so `list`, the ui and `export` show why."""
+    couldn't read is read first, and a rule on applicants using AI found there is
+    shown and recorded on the job, so `list`, the ui and `export` show it too."""
     label = _label(row)
     resume = folder / apply.piece_file(folder, "resume")
     if not apply.plain_file(resume):
@@ -1712,10 +1702,7 @@ def _agent_form(
                 saved = "recorded on the job, so `list` and the ui show it"
             except DBError as e:
                 saved = f"couldn't record it: {e}"
-            _print(
-                f'  - {label}: the posting has a rule on applicants using AI: "{rule}" ({saved})'
-            )
-            return None
+            _print(f"  ! {label}: {apply.rule_note(rule)} ({saved})")
     return form
 
 
@@ -1944,24 +1931,10 @@ def _dry_letter(materials: str, optional_letters: bool) -> str:
     return "optional, not written (add --optional-letters)"
 
 
-def _dry_rule(row: dict, opts: apply.Options) -> str:
-    """Why the dry run expects a build to skip a job for the AI rule apply recorded on it last
-    time ("" when it builds). The build reads the posting again, so a rule taken down since
-    doesn't stop it."""
-    if not (rule := row.get("ai_rule")):
-        return ""
-    had = f'last checked, the posting had a rule on applicants using AI ("{rule}")'
-    if opts.essays_only:
-        return f"skipped: {had}, and essays are never drafted under one"
-    return "" if opts.force else f"skipped unless --force: {had}"
-
-
 def _dry_essays(row: dict, essays: bool) -> str:
     """The dry run's essays part ("" for none), from the form the database stored: with
     --essays how many answers would be drafted, without it a hint when the form has some."""
     n = row.get("essays", 0) if row.get("form_read") else 0
-    if row.get("ai_rule"):  # built only with --force, and essays are never drafted then
-        return "; essays: not drafted under its AI rule" if essays else ""
     if essays:
         if not row.get("form_read"):
             return "; essays: form not read"
@@ -1988,25 +1961,20 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
     optional_letters, essays = setup["opts"].optional_letters, setup["opts"].essays
     for row, action, why in plan:
-        if action == "build" and (ruled := _dry_rule(row, setup["opts"])):
-            _print(f"  - {_label(row)}: {ruled}")
-        elif action == "build" and setup["opts"].essays_only:
+        ruled = f" · {apply.rule_note(row['ai_rule'])}" if row.get("ai_rule") else ""
+        if action == "build" and setup["opts"].essays_only:
             packet = apply.packet_for(row)
-            _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
+            _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents){ruled}")
         elif action == "build":
             letter = _dry_letter(row["materials"], optional_letters) + _dry_essays(row, essays)
-            line = f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})"
-            if rule := row.get("ai_rule"):  # only with --force: _dry_rule skips it otherwise
-                line += f' · --force builds it despite its rule on applicants using AI ("{rule}")'
-            _print(line)
+            _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter}){ruled}")
         elif action == "open":
             _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
         else:
             _print(f"  - {_label(row)}: {why}")
-    rule = ", and an AI rule there skips the essay drafts" if essays else ""
     _print(
         "The application form and AI-rule checks run only when building, so a packet may "
-        f"still be skipped or get a cover letter{rule}."
+        "still be skipped or get a cover letter."
     )
     return 2 if problem else 0
 
@@ -3140,13 +3108,14 @@ def _packet_flags(p: argparse.ArgumentParser) -> None:
         "--optional-letters", action="store_true", help="write cover letters marked optional too"
     )
     p.add_argument(
-        "--force", action="store_true", help="build even when the posting has a rule on using AI"
+        "--force",
+        action="store_true",
+        help="no longer needed: a posting's rule on using AI is shown, never a reason to skip it",
     )
     p.add_argument(
         "--essays",
         action="store_true",
-        help="draft answers to the form's required essay questions into answers.md "
-        "(never for a posting with a rule on using AI)",
+        help="draft answers to the form's required essay questions into answers.md",
     )
 
 
