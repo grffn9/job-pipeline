@@ -32,6 +32,7 @@ _SOURCE_EFFORT = {
     "meta": 1,
     "phenom": 1,
     "google": 1,
+    "microsoft": 1,
     "llm": 1,
     "manual": 1,
 }

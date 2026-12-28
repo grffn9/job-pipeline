@@ -3,9 +3,9 @@
 How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
-   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Phenom, Google, Apple, Meta). Big boards are
+   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Phenom, Google, Apple, Meta, Microsoft). Big boards are
    searched with AI/ML keywords instead of listed in full. Companies with no public API
-   (Microsoft, L3Harris, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
+   (L3Harris, Bloomberg, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
    hybrid, onsite), countries and pay come from the board's own fields when it has them.
 2. **Prefilter** titles with broad regexes (AI/ML/FDE terms; drops senior, staff, lead,
    manager, intern and co-op titles). At AI-native companies every engineering title passes.
@@ -67,7 +67,11 @@ never tries to pass that check: it asks each Workday site at most once every 1.5
 a refused request again after 3 seconds, waiting longer (up to a minute) only while the refusals
 come in a row. After six for one request it stops trying the site, but for one request a minute,
 until the site answers again. A large Workday company can
-take a few minutes.
+take a few minutes. Microsoft's job API is asked the same way, once every 4 seconds; while it
+refuses, a posting's text comes from its own page instead, which leaves out the headings, so only
+the first minimum qualification there counts against you.
+Its list keeps some postings after they close: one whose text can't be read is saved only if its page
+names the job.
 
 Meta's site lists its postings by id alone, so each posting's page has to be read to know its
 title. What a scan reads is kept in `runs/postings/meta.json`, shared by every account

@@ -31,6 +31,7 @@ from .prefs import Prefs
 from .sources import SEARCH_QUERIES, Source, registry
 
 NOTHING_FOUND = "the AI found no postings on its careers site"
+_LATE_LISTS = frozenset({"microsoft"})  # boards whose list keeps postings a while after they close
 MAX_CANDIDATES = 250  # per company, after the title prefilter
 
 
@@ -438,10 +439,13 @@ def _link_problem(job: Job) -> str:
     there a moment ago; one the AI found by browsing has only its link to go by. A Workday
     or Apple posting whose text the scan has read needs no check, and another request only
     brings a rate limit closer: Workday's page is an empty shell filled by the same API that
-    just gave the text, and Apple's is the very page the text came from."""
+    just gave the text, and Apple's is the very page the text came from.
+    One with no text from a board that lists closed postings too (_LATE_LISTS) may be closed, so
+    its page must name it."""
     if job.source in ("workday", "apple") and job.description.strip():
         return ""
-    return link_check.problem(job, listed=job.source != "llm")
+    closed = job.source in _LATE_LISTS and not job.description.strip()
+    return link_check.problem(job, listed=job.source != "llm" and not closed)
 
 
 def _promote(

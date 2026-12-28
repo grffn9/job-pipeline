@@ -143,6 +143,7 @@ def registry() -> dict[str, Source]:
         ibm,
         lever,
         meta,
+        microsoft,
         oracle_hcm,
         phenom,
         smartrecruiters,
@@ -157,6 +158,7 @@ def registry() -> dict[str, Source]:
         workday.SOURCE,
         smartrecruiters.SOURCE,
         workable.SOURCE,
+        microsoft.SOURCE,  # before eightfold, which reads its older links as its own
         eightfold.SOURCE,
         oracle_hcm.SOURCE,
         amazon.SOURCE,

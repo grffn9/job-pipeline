@@ -41,7 +41,13 @@ _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: wort
 # pass: seconds between two requests to one of them, whichever threads make them. Workday did so
 # to 14 of 91 postings read one at a time, at random: the same address mostly answered a second
 # or two later. So a lone 429 costs a short wait, and only a run of them holds the site for long.
-SPACED_HOSTS = {"myworkdayjobs.com": 1.5, "metacareers.com": 0.5}
+# "host/path" spaces only the addresses under that path: Microsoft's API refused every request for
+# over 15 minutes after a quick run of them and 1 of 22 asked 4 seconds apart, its pages none.
+SPACED_HOSTS = {
+    "myworkdayjobs.com": 1.5,
+    "metacareers.com": 0.5,
+    "apply.careers.microsoft.com/api": 4.0,
+}
 # Seconds every request to a spaced host waits after its first 429 in a row, its second, ...
 BLOCKED_PAUSES = (3.0, 6.0, 15.0, 30.0, 60.0)
 LONGEST_PAUSE = 60.0  # the most it waits, whatever its Retry-After says
@@ -68,7 +74,7 @@ class _Spacing:
     def wait(self, url: str) -> bool:
         """Return once it is this request's turn to ask url's host: True, or at once False when
         the host is shut and still held, so there is no use asking."""
-        host = _host(url)
+        host = _spaced(url)
         gap = self._gap(host)
         while gap:
             with self._lock:
@@ -85,7 +91,7 @@ class _Spacing:
     def blocked(self, url: str, retry_after: str | None) -> bool:
         """Hold every request to url's host after a 429, longer for each in a row; False for a
         host that isn't spaced."""
-        host = _host(url)
+        host = _spaced(url)
         if not self._gap(host):
             return False
         asked = (retry_after or "").strip()
@@ -102,7 +108,7 @@ class _Spacing:
         one has used them all the site is shut until it answers: one request asks it after each
         hold and the rest fail at once, so a site that blocks everything doesn't keep a scan
         waiting at every posting."""
-        host = _host(url)
+        host = _spaced(url)
         with self._lock:
             if tries >= BLOCKED_TRIES:
                 self._shut.add(host)
@@ -110,7 +116,7 @@ class _Spacing:
 
     def answered(self, url: str) -> None:
         """url's host answered with something other than a 429: it isn't blocking."""
-        host = _host(url)
+        host = _spaced(url)
         with self._lock:
             self._row.pop(host, None)
             self._shut.discard(host)
@@ -121,6 +127,16 @@ def _host(url: str) -> str:
         return (urllib.parse.urlsplit(url).hostname or "").lower()
     except ValueError:  # a malformed address, refused before it is asked
         return ""
+
+
+def _spaced(url: str) -> str:
+    """What waits together: the SPACED_HOSTS entry with a path that url is under, else its host."""
+    host = _host(url)
+    for entry in SPACED_HOSTS:
+        name, _, path = entry.partition("/")
+        if path and host == name and urllib.parse.urlsplit(url).path.startswith(f"/{path}/"):
+            return entry
+    return host
 
 
 _spacing = _Spacing()

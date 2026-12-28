@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from job_pipeline import posting, qualify
+from job_pipeline import posting, qualify, scan
 from job_pipeline.comp import Pay
 from job_pipeline.forms import Field
 from job_pipeline.http import FetchError
@@ -23,6 +23,7 @@ from job_pipeline.sources import (
     greenhouse,
     ibm,
     lever,
+    microsoft,
     oracle_hcm,
     parse_board,
     parse_link,
@@ -1241,6 +1242,201 @@ def test_phenom_board_link_is_the_companys_own_site_only():
     assert not posting.ats_matches_company(link, "Globex")
 
 
+# ---------------------------------------------------------------- microsoft
+
+
+def ms_sitemap(*slugs):
+    urls = ["https://apply.careers.microsoft.com/careers?domain=microsoft.com"]
+    jobs = "https://apply.careers.microsoft.com/careers/job/"
+    urls += [f"{jobs}{n}-{slug}?domain=microsoft.com" for n, slug in enumerate(slugs, 700001)]
+    return "<urlset>" + "".join(f"<url><loc>{u}</loc></url>" for u in urls) + "</urlset>"
+
+
+def ms_job(**kw):
+    fields = {"title": "ml engineer ii", "location": "United States", "countries": ["US"]} | kw
+    return Job("Microsoft", url="", source="microsoft", job_id="microsoft:700001", **fields)
+
+
+def ms_detail(**kw):
+    return {"data": {
+        "name": "ML Engineer II (R&D)",
+        "locations": ["United States, Multiple Locations, Multiple Locations",
+                      "United States, Georgia, Atlanta"],
+        "workLocationOption": "onsite",
+        "jobDescription": "<b>Qualifications</b><br><p>2+ years of Python</p>",
+    } | kw}  # fmt: skip
+
+
+def ms_page(description, *addresses, title="ML Engineer II (R&D)"):
+    places = [{"@type": "Place", "address": a} for a in addresses]
+    places = places[0] if len(places) == 1 else places
+    posting = {"@type": "JobPosting", "title": title, "description": description,
+               "jobLocation": places}  # fmt: skip
+    return f'<script type="application/ld+json">\n{json.dumps(posting)}</script>'
+
+
+@pytest.mark.parametrize(
+    ("slug", "title", "place", "countries"),
+    [
+        ("ml-engineer-ii-united-states-washington-redmond", "ml engineer ii",
+         "Redmond, Washington, United States", ["US"]),
+        ("ai-lead--united-states-new-mexico-las-cruces", "ai lead",
+         "Las Cruces, New Mexico, United States", ["US"]),
+        ("engineer-united-states-georgia-atlanta", "engineer",
+         "Atlanta, Georgia, United States", ["US"]),
+        ("engineer-united-states-multiple-locations-multiple-locations", "engineer",
+         "United States", ["US"]),
+        ("engineer-united-states", "engineer", "United States", ["US"]),
+        ("ai-engineer-hong-kong-multiple-locations", "ai engineer", "Hong Kong", ["HK"]),
+        ("united-states-sales-lead-india-karnataka-bangalore", "united states sales lead",
+         "India", ["IN"]),
+        ("ing%C3%A9nieur-canada-qu%C3%A9bec-quebec-city", "ing\u00e9nieur", "Canada", ["CA"]),
+        ("ai-engineer-singapore-singapore-singapore", "ai engineer", "Singapore", ["SG"]),
+        ("ai-engineer-australia-new-south-wales-sydney", "ai engineer", "Australia", ["AU"]),
+        ("ai-engineer-freedonia-freedonia", "ai engineer freedonia freedonia", "", []),
+    ],
+)  # fmt: skip
+def test_microsoft_reads_title_and_place_from_the_sitemap(
+    monkeypatch, slug, title, place, countries
+):
+    fake = FakeHTTP(ms_sitemap(slug, slug))
+    monkeypatch.setattr(microsoft, "get_text", fake)
+    job, other = microsoft.fetch({}, ["ignored"])
+    assert (job.title, job.location, job.countries) == (title, place, countries)
+    assert (job.job_id, other.job_id) == ("microsoft:700001", "microsoft:700002")
+    assert job.url == "https://apply.careers.microsoft.com/careers/job/700001"
+    assert not job.description and len(fake.calls) == 1
+
+
+def test_microsoft_without_a_sitemap_is_an_error_not_an_empty_board(monkeypatch):
+    monkeypatch.setattr(microsoft, "get_text", FakeHTTP("<html>Moved</html>"))
+    with pytest.raises(FetchError):
+        microsoft.fetch({}, [])
+
+
+def test_microsoft_describe_fills_the_real_title_places_and_text(monkeypatch):
+    fake = FakeHTTP(ms_detail())
+    monkeypatch.setattr(microsoft, "get_json", fake)
+    job = ms_job()
+    assert microsoft.describe(job, {}) == "Qualifications\n2+ years of Python"
+    assert fake.calls[0][1]["position_id"] == "700001"
+    assert job.title == "ML Engineer II (R&D)"
+    assert (job.location, job.extra_locations) == (
+        "United States", ["Atlanta, Georgia, United States"])  # fmt: skip
+    assert (job.countries, job.workplace) == (["US"], "onsite")
+
+
+def test_microsoft_place_that_names_its_city_first_is_left_alone(monkeypatch):
+    fake = FakeHTTP(ms_detail(locations=["Mexico City, M\u00e9xico"]))
+    monkeypatch.setattr(microsoft, "get_json", fake)
+    job = ms_job()
+    microsoft.describe(job, {})
+    assert (job.location, job.countries) == ("Mexico City, M\u00e9xico", ["MX"])
+
+
+def test_microsoft_describe_keeps_a_title_the_person_corrected(monkeypatch):
+    monkeypatch.setattr(microsoft, "get_json", FakeHTTP(ms_detail()))
+    job = ms_job(title="My ML Job")
+    microsoft.describe(job, {})
+    assert job.title == "My ML Job"
+
+
+@pytest.mark.parametrize(
+    ("site", "workplace"),
+    [
+        (["0 days / week in-office \u2013 remote"], "remote"),
+        (["3 days / week in-office"], "hybrid"),
+        (["Fully on-site"], "onsite"),
+        (None, "onsite"),
+    ],
+)
+def test_microsoft_workplace_is_the_days_in_the_office(monkeypatch, site, workplace):
+    monkeypatch.setattr(microsoft, "get_json", FakeHTTP(ms_detail(efcustomTextWorkSite=site)))
+    job = ms_job()
+    microsoft.describe(job, {})
+    assert job.workplace == workplace
+
+
+REDMOND = {"addressLocality": "Redmond", "addressRegion": "WA,US",
+           "addressCountry": {"@type": "Country", "name": "US"}}  # fmt: skip
+VANCOUVER = {"addressLocality": "Vancouver", "addressRegion": "BC,CA",
+             "addressCountry": {"@type": "Country", "name": "CA"}}  # fmt: skip
+
+
+def ms_page_only(monkeypatch, page, error=None):
+    error = error or FetchError("HTTP 429", 429)
+    monkeypatch.setattr(microsoft, "get_json", FakeHTTP(error))
+    monkeypatch.setattr(microsoft, "get_text", FakeHTTP(page))
+
+
+@pytest.mark.parametrize(
+    ("asked", "why"),
+    [("2+ years", ""), ("8+ years", qualify.NEEDS_YEARS)],
+)
+def test_microsoft_busy_api_falls_back_to_the_page_whose_first_minimum_counts(
+    monkeypatch, asked, why
+):
+    text = (
+        f"Build models. Ship them. Bachelor's Degree in Computer Science AND {asked} technical "
+        "experience. OR Master's Degree in Computer Science AND 1+ year(s) technical experience "
+        "OR equivalent experience. Bachelor's Degree in Computer Science AND 9+ years technical "
+        "experience. 7+ years experience with Python."
+    ).replace("AND 1+ year(s)", f"AND {asked}")
+    ms_page_only(monkeypatch, ms_page(text, REDMOND))
+    job = ms_job()
+    described = microsoft.describe(job, {})
+    assert "9+ years" in described and described.startswith("Build models. Ship them.\n")
+    assert qualify.unmet(described, "entry", "BS") == why
+    assert (job.title, job.location) == ("ML Engineer II (R&D)", "Redmond, WA, United States")
+
+
+def test_microsoft_page_places_outside_the_us_leave_the_listed_place(monkeypatch):
+    ms_page_only(monkeypatch, ms_page("Build models.", VANCOUVER, REDMOND))
+    job = ms_job(location="Canada", countries=["CA"])
+    assert microsoft.describe(job, {}) == "Build models."
+    assert (job.location, job.countries) == ("Canada", ["CA"])
+
+
+@pytest.mark.parametrize(
+    ("source", "text", "listed"),
+    [("microsoft", "", False), ("microsoft", "Build models.", True), ("ibm", "", True)],
+)
+def test_a_microsoft_posting_with_no_text_may_be_closed_so_its_page_must_name_it(
+    monkeypatch, source, text, listed
+):
+    asked = []
+    monkeypatch.setattr(scan.link_check, "problem", lambda job, *, listed: asked.append(listed))
+    scan._link_problem(Job("Acme", "ML Engineer", "", source=source, description=text))
+    assert asked == [listed]
+
+
+def test_microsoft_tells_a_closed_posting_from_one_it_couldnt_read(monkeypatch):
+    ms_page_only(monkeypatch, "<title>Careers</title>", FetchError("HTTP 404", 404))
+    assert microsoft.describe(ms_job(), {}) == ""
+    for reply in (FetchError("HTTP 429", 429), {"data": None}, {"data": {"name": "ML Engineer"}}):
+        monkeypatch.setattr(microsoft, "get_json", FakeHTTP(reply))
+        with pytest.raises(FetchError):
+            microsoft.describe(ms_job(), {})
+
+
+@pytest.mark.parametrize(
+    ("url", "job_id"),
+    [
+        ("https://apply.careers.microsoft.com/careers/job/1970", "microsoft:1970"),
+        ("https://apply.careers.microsoft.com/careers/job/1970-ai-engineer?domain=microsoft.com",
+         "microsoft:1970"),
+        ("https://apply.careers.microsoft.com/careers?pid=1970&domain=microsoft.com",
+         "microsoft:1970"),
+        ("https://apply.careers.microsoft.com/careers/job/x", None),
+        ("https://apply.careers.microsoft.com/careers?query=ai", None),
+        ("https://apply.careers.microsoft.com.evil.example/careers/job/1970", None),
+    ],
+)  # fmt: skip
+def test_microsoft_links(url, job_id):
+    found = parse_link(url)
+    assert (found and (found.source, found.job_id)) == (job_id and ("microsoft", job_id))
+
+
 # ---------------------------------------------------------------- oracle hcm
 
 
@@ -2011,6 +2207,7 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
         "ibm",
         "meta",
         "apple",
+        "microsoft",
         "phenom",
         "google",
     }
