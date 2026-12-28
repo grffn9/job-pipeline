@@ -30,6 +30,7 @@ from .models import Company, Job
 from .prefs import Prefs
 from .sources import SEARCH_QUERIES, Source, registry
 
+NOTHING_FOUND = "the AI found no postings on its careers site"
 _LATE_LISTS = frozenset({"microsoft"})  # boards whose list keeps postings a while after they close
 MAX_CANDIDATES = 250  # per company, after the title prefilter
 
@@ -554,6 +555,8 @@ def scan_company(
             for j in jobs:
                 j.company = company.name
             res.fetched = len(jobs)
+            if not jobs:  # not the same as a site with no openings
+                res.notes.append(NOTHING_FOUND)
             cands = [j for j in jobs if _level_ok(j, target)]
         else:
             src = registry().get(company.source)

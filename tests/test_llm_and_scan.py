@@ -1863,3 +1863,10 @@ def test_c_cpp_and_c_sharp_jobs_at_one_company_stay_apart(monkeypatch):
     found = scan.scan_company(ACME, None, target=target).matches
     assert sorted((j.title, j.category) for j in found) == sorted(zip(titles, titles, strict=True))
     assert not any(j.variants or j.extra_locations for j in found)
+
+
+def test_a_careers_site_the_ai_found_nothing_on_says_so(monkeypatch):
+    company = Company("Acme", source="llm", params={"careers_url": "https://acme.com/careers"})
+    monkeypatch.setattr(llm, "scan_site", lambda *a, **k: [])
+    res = scan.scan_company(company, object())
+    assert (res.error, res.notes) == ("", [scan.NOTHING_FOUND])

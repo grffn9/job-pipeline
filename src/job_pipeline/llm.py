@@ -1543,6 +1543,9 @@ BOARD_HINTS = {
     "oracle_hcm": "host, site: from https://<host>/hcmUI/CandidateExperience/en/sites/<site>",
     "amazon": "no settings (Amazon's own jobs site)",
     "ibm": "no settings (IBM's own careers site)",
+    "phenom": "host, path: from https://<host>/<path>/search-results on the company's own site, "
+    "path being its country and language (us/en, global/en)",
+    "google": "no settings (Google's own careers site)",
     "microsoft": "no settings (Microsoft's own careers site)",
 }
 

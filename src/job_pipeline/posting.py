@@ -667,6 +667,8 @@ def ats_matches_company(url: str, company: str, entry: Mapping | None = None) ->
         return company_matches_host(company, host)
     if source == "eightfold":
         return _eightfold_matches(company, params)
+    if source == "phenom":  # the company's own site: nothing in the link but its host names it
+        return company_matches_host(company, str(params.get("host") or ""))
     return any(
         _name_matches_brand(company, re.sub(r"[^a-z0-9]", "", str(value).lower()))
         for key, value in params.items()

@@ -292,6 +292,7 @@ def test_merge_checklist_with_nothing_new_leaves_the_copy_unchanged():
         ("https://acme.bamboohr.com/careers", "Acme"),
         ("https://careers.ibm.com/careers/JobDetail?jobId=149655", "IBM"),
         ("https://www.ibm.com/careers/search", "IBM"),
+        ("https://www.google.com/about/careers/applications/jobs/results/", "Google"),
         ("https://apply.careers.microsoft.com/careers?query=ai", "Microsoft"),
     ],
 )

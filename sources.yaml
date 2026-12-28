@@ -157,11 +157,13 @@ Palantir:
   source: lever
   site: palantir
 
-# Workday tenant mitre/site MITRE on wd5 exists but its public jobs API returns 0 postings (probe OK 0), so not usable. Phenom search page confirmed to list real jobs (e.g. Intermediate AI Solutions Architect, Autonomous Systems Intern).
+# Phenom, on MITRE's own site. Probed OK: 359 postings. Its Workday board (mitre.wd5, site MITRE) lists none publicly.
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 MITRE:
-  source: llm
+  source: phenom
+  host: careers.mitre.org
+  path: us/en
   careers_url: https://careers.mitre.org/us/en/search-results?keywords=machine%20learning
-  hint: Phenom People front-end (careers.mitre.org) that renders job data server-side in embedded JSON (look for applyUrl / title fields); apply links go to mitre.wd5.myworkdayjobs.com/MITRE, but that Workday CXS API returns total 0 publicly, so browse the Phenom search-results page with keywords=artificial%20intelligence / machine%20learning / AI%20engineer.
 
 # Greenhouse board spacex; probe OK 2759 postings, 89 pass AI/ML filter (e.g. Application Software Engineer, Applied AI). May include xAI-related roles post-merger.
 SpaceX:
@@ -189,11 +191,13 @@ Northrop Grumman:
   tenant: ngc
   site: Northrop_Grumman_External_Site
 
-# No supported ATS. The site is Phenom with BrassRing behind it. Guessed Workday site baesystems.wd3/BAE_Systems_External_Career_Site returned HTTP 422. The keyword search URL returned real listings with totalHits=365 for 'machine learning' (a broad keyword match).
+# Phenom, on BAE's own site, with BrassRing behind it. Probed OK: 2,022 postings, nearly all in the US.
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 BAE Systems:
-  source: llm
+  source: phenom
+  host: jobs.baesystems.com
+  path: global/en
   careers_url: https://jobs.baesystems.com/global/en/search-results?keywords=machine%20learning
-  hint: Phenom People site (jobs.baesystems.com/global/en/search-results?keywords=...); results are embedded server-side in the phApp.ddo JSON (totalHits, jobs with title/location/applyUrl), and apply links go to Kenexa BrassRing (sjobs.brassring.com partnerid=25771 siteid=5403); also search keywords 'artificial intelligence', 'AI engineer', 'forward deployed'.
 
 # No supported ATS: Radancy front end with SuccessFactors behind it. Guessed Workday l3harris.wd5/External returned HTTP 422. The search URL returned 231 results for 'machine learning', including 'Lead, Artificial Intelligence'.
 L3Harris:
@@ -258,11 +262,12 @@ Microsoft:
   source: microsoft
   careers_url: https://apply.careers.microsoft.com/careers?query=machine%20learning
 
-# Confirmed with curl that the search URL returns real listings server-side (e.g. Machine Learning Engineer, Cloud AI Engineer). Total count not determined.
+# Google's own careers site (also YouTube and DeepMind), read from its public search pages. Probed OK: 154 postings from the probe's own queries, 13 passing the AI/ML title filter.
+# Set location to search other places than the United States (a place, a list of them, or '' for anywhere).
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 Google:
-  source: llm
+  source: google
   careers_url: https://www.google.com/about/careers/applications/jobs/results/?q=%22machine%20learning%22
-  hint: 'Custom Google Careers site. Results render server-side: titles are in <h3 class="QJPWVe"> and links are jobs/results/<id>-<slug>. Change the q= parameter (e.g. ''AI engineer'', ''forward deployed'', ''applied AI'') and use &page=N to paginate.'
 
 # Amazon's own amazon.jobs search API. Probe with --query engineer gave OK 300 postings (capped), 29 passing the AI/ML title filter; a machine learning query also returned ML Engineer roles.
 Amazon:
@@ -676,4 +681,49 @@ Midjourney:
 Black Forest Labs:
   source: ashby
   org: black-forest-labs
+  ai_native: true
+
+# The names below are the same employers as entries above, as the setup survey writes them. Names
+# are matched exactly, and a job is saved under the name its company has on the person's list.
+# Same board as Fidelity.
+Fidelity Investments:
+  source: workday
+  host: fmr.wd1.myworkdayjobs.com
+  tenant: fmr
+  site: FidelityCareers
+
+# Same board as Raytheon.
+RTX (Raytheon):
+  source: workday
+  host: globalhr.wd5.myworkdayjobs.com
+  tenant: globalhr
+  site: REC_RTX_Ext_Gateway
+
+# Same board as Dell.
+Dell Technologies:
+  source: oracle_hcm
+  host: enterpriseplatform.dell.com
+  site: careers
+
+# Same careers site as Lincoln Labs.
+MIT Lincoln Laboratory:
+  source: llm
+  careers_url: https://careers.ll.mit.edu/search?q=machine+learning
+  hint: SAP SuccessFactors; careers.ll.mit.edu/search?q=<keyword> renders job listings server-side (a.jobTitle-link anchors linking to /job/...). Also try q=artificial+intelligence and q=software+engineer.
+
+# Same board as Anduril.
+Anduril Industries:
+  source: greenhouse
+  board: andurilindustries
+
+# Same board as Cognition.
+Cognition AI:
+  source: ashby
+  org: cognition
+  ai_native: true
+
+# Same board as Modal.
+Modal Labs:
+  source: ashby
+  org: modal
   ai_native: true
