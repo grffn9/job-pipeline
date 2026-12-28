@@ -130,12 +130,16 @@ def clock(monkeypatch):
 WORKDAY = "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/Careers/jobs"
 
 
-def test_requests_to_a_workday_site_are_spaced_and_other_hosts_never_wait(clock):
+GLOBEX = WORKDAY.replace("acme.", "globex.")  # another company in the same data center
+
+
+def test_requests_to_a_workday_data_center_are_spaced_and_other_hosts_never_wait(clock):
     asked = []
-    for url in (WORKDAY, WORKDAY, WORKDAY.replace("acme.", "globex."), "https://a.example/"):
+    other_center = WORKDAY.replace("acme.wd1", "initech.wd5")
+    for url in (WORKDAY, GLOBEX, WORKDAY, other_center, "https://a.example/"):
         http._spacing.wait(url)
         asked.append(clock.now - 100)
-    assert asked == [0, 1.5, 1.5, 1.5]
+    assert asked == [0, 3, 6, 6, 6]
 
 
 def test_a_path_that_is_spaced_leaves_the_rest_of_its_host_alone(clock):
@@ -194,11 +198,20 @@ def test_a_429_holds_other_requests_to_the_site_too(clock, monkeypatch):
     assert clock.now == 103
 
 
+def test_429s_from_one_company_hold_the_others_in_its_workday_data_center(clock, monkeypatch):
+    site = Workday(clock, monkeypatch, *[429] * http.BLOCKED_TRIES, 200)
+    with pytest.raises(http.FetchError):
+        http.get_json(WORKDAY)
+    # The next company waits the hold out and is read, rather than failing at once or asking early.
+    assert http.get_json(GLOBEX) == {}
+    assert site.waits[-1] == 60
+
+
 def test_a_lone_429_from_workday_costs_a_short_wait_each_time(clock, monkeypatch):
     site = Workday(clock, monkeypatch, 429, 200, 429, 200)
     for _ in range(2):
         assert http.get_json(WORKDAY) == {}
-    assert site.waits == [3, 1.5, 3]
+    assert site.waits == [3, 3, 3]
 
 
 def test_a_link_check_outlasts_more_429s_than_its_own_retries(clock, monkeypatch):

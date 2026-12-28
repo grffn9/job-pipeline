@@ -63,11 +63,15 @@ How `scan` decides, per company:
    instead of added again. The company is ticked in `companies.md` so the next run skips it.
 
 Workday sites answer some requests with HTTP 429 and a browser check, often at random. The scan
-never tries to pass that check: it asks each Workday site at most once every 1.5 seconds, and tries
+never tries to pass that check: Workday refuses requests per data center (the `wd5` in a site's
+address), so it asks all the companies in one together at most once every 3 seconds, and tries
 a refused request again after 3 seconds, waiting longer (up to a minute) only while the refusals
 come in a row. After six for one request it stops trying the site, but for one request a minute,
-until the site answers again. A large Workday company can
-take a few minutes. Microsoft's job API is asked the same way, once every 4 seconds; while it
+until the site answers again; the next company in that data center waits out the pause first. A
+board of 200 postings or fewer is listed once rather than searched for each title. When a site stops
+answering part way through its list, the postings already listed are kept and the scan is marked
+partial. A large Workday company can take several minutes. A server's address is refused far more
+often than a home connection's, so a scan from a server can still fail on these sites. Microsoft's job API is asked the same way, once every 4 seconds; while it
 refuses, a posting's text comes from its own page instead, which leaves out the headings, so only
 the first minimum qualification there counts against you.
 Its list keeps some postings after they close: one whose text can't be read is saved only if its page

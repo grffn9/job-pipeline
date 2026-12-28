@@ -509,6 +509,52 @@ def wd_info(**kw):
 WD_PARAMS = {"host": "statestreet.wd1.myworkdayjobs.com", "tenant": "statestreet", "site": "Global"}
 
 
+class WorkdayBoard:
+    """Answers workday.post_json from {search: number of postings}, refusing from refuse_at on."""
+
+    def __init__(self, monkeypatch, totals, refuse_at=None):
+        self.totals, self.refuse_at, self.asked = totals, refuse_at, []
+        monkeypatch.setattr(workday, "post_json", self)
+
+    def __call__(self, url, body):
+        q, offset = body["searchText"], body["offset"]
+        if self.refuse_at == len(self.asked):
+            raise FetchError("HTTP 429", 429)
+        self.asked.append((q, offset))
+        numbers = range(offset, min(offset + body["limit"], self.totals[q]))
+        found = [{"title": f"{q} {n}", "externalPath": f"/job/{q}_{n}"} for n in numbers]
+        return {"total": self.totals[q] if not offset else 0, "jobPostings": found}
+
+
+def test_workday_lists_a_small_board_once_instead_of_searching_it(monkeypatch):
+    board = WorkdayBoard(monkeypatch, {"": 45})
+    jobs = workday.fetch(WD_PARAMS, ["AI", "ML"])
+    assert len(jobs) == 45
+    assert not getattr(jobs, "partial", "")
+    assert board.asked == [("", 0), ("", 20), ("", 40)]
+
+
+@pytest.mark.parametrize("total", [0, 201, 2000])
+def test_workday_searches_a_board_too_large_to_list(monkeypatch, total):
+    board = WorkdayBoard(monkeypatch, {"": total, "AI": 25, "ML": 1})
+    jobs = workday.fetch(WD_PARAMS, ["AI", "ML"])
+    assert len(jobs) == 26  # none from the listing it gave up on
+    assert board.asked == [("", 0), ("AI", 0), ("AI", 20), ("ML", 0)]
+
+
+def test_workday_keeps_what_it_listed_when_the_site_stops_answering(monkeypatch):
+    WorkdayBoard(monkeypatch, {"": 2000, "AI": 25, "ML": 1}, refuse_at=2)
+    jobs = workday.fetch(WD_PARAMS, ["AI", "ML"])
+    assert len(jobs) == 20
+    assert "HTTP 429" in jobs.partial
+
+
+def test_workday_that_never_lists_a_posting_fails(monkeypatch):
+    WorkdayBoard(monkeypatch, {"": 2000, "AI": 25}, refuse_at=1)
+    with pytest.raises(FetchError):
+        workday.fetch(WD_PARAMS, ["AI", "ML"])
+
+
 def wd_job():
     return Job(
         "State Street",

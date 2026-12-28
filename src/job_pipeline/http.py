@@ -41,13 +41,19 @@ _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: wort
 # pass: seconds between two requests to one of them, whichever threads make them. Workday did so
 # to 14 of 91 postings read one at a time, at random: the same address mostly answered a second
 # or two later. So a lone 429 costs a short wait, and only a run of them holds the site for long.
+# Refusals come per data center (_WORKDAY_CENTER), not per company: from a server, companies on wd1
+# not asked before were refused along with the others there while wd5 and wd504 went on answering.
+# They also depend on the address asking: a server that had asked a lot was refused most requests
+# even 10 seconds apart, while a home connection got 32 of 32 answered at 3 seconds. No pace here
+# clears that, so sources/workday.py also asks for less and keeps what it got.
 # "host/path" spaces only the addresses under that path: Microsoft's API refused every request for
 # over 15 minutes after a quick run of them and 1 of 22 asked 4 seconds apart, its pages none.
 SPACED_HOSTS = {
-    "myworkdayjobs.com": 1.5,
+    "myworkdayjobs.com": 3.0,
     "metacareers.com": 0.5,
     "apply.careers.microsoft.com/api": 4.0,
 }
+_WORKDAY_CENTER = re.compile(r"(?:^|\.)(wd\d+\.myworkdayjobs\.com)$")
 # Seconds every request to a spaced host waits after its first 429 in a row, its second, ...
 BLOCKED_PAUSES = (3.0, 6.0, 15.0, 30.0, 60.0)
 LONGEST_PAUSE = 60.0  # the most it waits, whatever its Retry-After says
@@ -58,7 +64,9 @@ AT_ONCE = {"metacareers.com": threading.BoundedSemaphore(2)}
 
 
 class _Spacing:
-    """Spaces this process's requests to each SPACED_HOSTS host, and holds them all after a 429."""
+    """Spaces this process's requests to each SPACED_HOSTS host, and holds them all after a 429.
+    Hosts that share a limit (_spaced) share the spacing and the hold, but each is shut on its own:
+    one company's site giving up doesn't fail the next company's at once."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -83,7 +91,7 @@ class _Spacing:
                 if due <= now:
                     self._next[host] = now + gap
                     return True
-                if host in self._shut:
+                if _host(url) in self._shut:
                     return False
             time.sleep(due - now)  # then look again: a 429 may have moved it meanwhile
         return True
@@ -108,7 +116,7 @@ class _Spacing:
         one has used them all the site is shut until it answers: one request asks it after each
         hold and the rest fail at once, so a site that blocks everything doesn't keep a scan
         waiting at every posting."""
-        host = _spaced(url)
+        host = _host(url)
         with self._lock:
             if tries >= BLOCKED_TRIES:
                 self._shut.add(host)
@@ -116,10 +124,9 @@ class _Spacing:
 
     def answered(self, url: str) -> None:
         """url's host answered with something other than a 429: it isn't blocking."""
-        host = _spaced(url)
         with self._lock:
-            self._row.pop(host, None)
-            self._shut.discard(host)
+            self._row.pop(_spaced(url), None)
+            self._shut.discard(_host(url))
 
 
 def _host(url: str) -> str:
@@ -130,8 +137,11 @@ def _host(url: str) -> str:
 
 
 def _spaced(url: str) -> str:
-    """What waits together: the SPACED_HOSTS entry with a path that url is under, else its host."""
+    """What waits together: a Workday site's data center, the SPACED_HOSTS entry with a path that
+    url is under, else url's host."""
     host = _host(url)
+    if center := _WORKDAY_CENTER.search(host):
+        return center[1]
     for entry in SPACED_HOSTS:
         name, _, path = entry.partition("/")
         if path and host == name and urllib.parse.urlsplit(url).path.startswith(f"/{path}/"):
