@@ -1,5 +1,6 @@
 import pytest
 
+from job_pipeline import location
 from job_pipeline.location import judge, parse
 from job_pipeline.prefs import Prefs
 
@@ -905,3 +906,27 @@ def test_parse_not_remote_beside_hybrid_is_hybrid():
 def test_parse_norway_code_before_remote_stays_remote(text):
     [place] = parse(text)
     assert (place.city, place.country, place.remote) == ("Oslo", "NO", True)
+
+
+def test_judging_many_jobs_reads_the_commute_table_once(monkeypatch):
+    """Reading it again for every job made a table of a few hundred jobs take ten seconds."""
+    built = []
+    index = location._Scale.__init__
+
+    def counted(self, prefs):
+        built.append(prefs)
+        index(self, prefs)
+
+    monkeypatch.setattr(location._Scale, "__init__", counted)
+    location._scale.cache_clear()
+    prefs = Prefs(commute=(("A", ("Portsmouth, NH",)), ("B", ("Boston, MA",))))
+    for _ in range(50):
+        assert judge(["Boston, MA"], prefs).bucket == "tier:B"
+    assert len(built) == 1
+    # Changed prefs are never judged by the earlier table.
+    assert judge(["Boston, MA"], Prefs(commute=(("C", ("Boston, MA",)),))).bucket == "tier:C"
+
+
+def test_parse_gives_each_caller_its_own_list():
+    parse("Boston, MA").clear()
+    assert where("Boston, MA") == [("Boston", "MA", "US")]
