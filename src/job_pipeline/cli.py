@@ -586,7 +586,7 @@ def _merge_data_file(var: str, target: Path, seed: Path) -> None:
         _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
         return
     if added:
-        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+        _print(f"Added or updated {', '.join(added)} in {target} from {seed} ({var})")
     if conflicts:
         _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
                f"differently ({var})")  # fmt: skip
