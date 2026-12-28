@@ -551,7 +551,7 @@ The questions, in order:
     into your order. A priorities answer saved before one of these was asked keeps its order,
     with the new one last.
 
-While you rank your priorities, the companies you kept are scanned in the background and their
+While you first rank your priorities, the companies you kept are scanned in the background and their
 matching postings are added to the job table; each company's row shows how many jobs it added,
 or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
