@@ -2062,6 +2062,76 @@ def test_an_unchecked_company_isnt_rescanned(site):
     assert site.rescan.calls == []
 
 
+BOARD = "/api/companies/board"
+ACME_BOARD = "https://boards.greenhouse.io/acme"
+
+
+def test_a_job_board_link_added_to_a_listed_company_is_kept_and_scanned(site):
+    list_companies(site)
+    post(site, "/api/companies/notes", {"name": "Acme", "notes": "met at the fair"})
+    status, _, data = post(site, BOARD, {"name": "acme", "url": f"  {ACME_BOARD} "})
+    assert status == 200 and data["queued"] == ["Acme"]
+    assert data["company"]["source"] == {"source": "greenhouse", "board": "acme"}
+    assert site.ws.effective_sources()["Acme"] == {"source": "greenhouse", "board": "acme"}
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Acme"]
+    got = companies_of(site)
+    assert list(got) == ["Acme", "Zeta"]  # the same entry, not a second one
+    assert (got["Acme"]["careers"], got["Acme"]["notes"]) == (ACME_BOARD, "met at the fair")
+    assert got["Acme"]["jobs"] == 4  # its saved jobs stay
+
+
+def test_a_careers_page_link_is_kept_for_the_ai_to_read(site):
+    list_companies(site)
+    url = "https://acme.example/careers"
+    status, _, data = post(site, BOARD, {"name": "Acme", "url": url})
+    assert status == 200
+    assert data["company"]["source"] == {"source": "llm", "careers_url": url}
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ({"name": "Nope", "url": ACME_BOARD}, 404),
+        ({"name": "Acme"}, 400),
+        ({"name": "Acme", "url": "  "}, 400),
+        ({"name": "Acme", "url": 7}, 400),
+        ({"url": ACME_BOARD}, 400),
+        ({"name": "Acme", "url": "https://www.linkedin.com/company/acme/jobs"}, 400),
+        ({"name": "Acme", "url": "http://127.0.0.1/careers"}, 400),
+        ({"name": "Acme", "url": "not a link"}, 400),
+    ],
+)
+def test_a_job_board_link_that_cant_be_used_changes_nothing(site, body, status):
+    list_companies(site)
+    before = companies_of(site)
+    got, _, data = post(site, BOARD, body)
+    assert got == status and data["error"]
+    assert companies_of(site) == before
+    assert site.rescan.calls == []
+
+
+def test_a_job_board_link_for_an_unchecked_company_is_kept_without_a_scan(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, BOARD, {"name": "Zeta", "url": "https://jobs.lever.co/zeta"})
+    assert status == 200 and data["queued"] == []
+    assert not data["company"]["selected"]
+    assert data["company"]["source"] == {"source": "lever", "site": "zeta"}
+
+
+def test_a_job_board_link_waits_for_a_scan_already_running(site):
+    # That scan read the old board, and a company being scanned isn't queued again.
+    list_companies(site)
+    site.rescan.release.clear()
+    post(site, "/api/companies/rescan", {"names": ["Acme"]})
+    wait_for(lambda: site.ws.company_scans.states() == {"acme": "running"})
+    status, _, data = post(site, BOARD, {"name": "Acme", "url": ACME_BOARD})
+    assert status == 409 and "being scanned" in data["error"]
+    assert "Acme" not in site.ws.book.sources_map()
+    site.rescan.release.set()
+    assert site.ws.company_scans.wait_idle(10)
+
+
 def test_rescanning_needs_a_server_that_can(site):
     list_companies(site)
     site.ws.company_scans = None
@@ -2136,6 +2206,7 @@ JOB_ROUTES = [
     ("POST", "/api/companies/notes", {"name": "Fidelity", "notes": "x"}),
     ("POST", "/api/companies/remove", {"name": "Fidelity"}),
     ("POST", "/api/companies/rescan", {"names": ["Fidelity"]}),
+    ("POST", "/api/companies/board", {"name": "Fidelity", "url": "https://jobs.lever.co/fidelity"}),
     ("POST", "/api/companies/refresh", {}),
 ]
 

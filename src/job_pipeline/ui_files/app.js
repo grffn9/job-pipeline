@@ -334,7 +334,7 @@ function statusOptions() {
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
 const DIALOGS = [
   "#add-job-dialog", "#discover-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog",
-  "#links-dialog", "#left-out-dialog", "#more-dialog",
+  "#links-dialog", "#left-out-dialog", "#more-dialog", "#board-dialog",
 ];
 
 function showError(message) {
@@ -4520,6 +4520,7 @@ function companyRow(c) {
       { class: "company-status" },
       el("span", { class: `badge ${look}`, text: label }),
       detail ? el("span", { class: "muted small", text: ` ${detail}` }) : null,
+      boardLine(c),
       leftOutLine(c),
     ),
     el("td", { class: "num", title: c.jobs ? `${c.new_jobs} new` : undefined, text: String(c.jobs) }),
@@ -4528,6 +4529,53 @@ function companyRow(c) {
     el("td", { class: "c-notes" }, notes),
     el("td", { class: "actions" }, el("div", { class: "row-actions" }, buttons)),
   );
+}
+
+// --- a company's job board link, added in place ---
+
+// The row's line under its status when its last scan found no job board, or failed (its link may
+// be the wrong one): a button that asks for the link.
+function boardLine(c) {
+  if (c.status !== "no_board" && c.status !== "failed") return null;
+  const label = c.source ? "Change job board link" : "Add job board link";
+  return el(
+    "div",
+    { class: "small" },
+    el("button", {
+      type: "button",
+      class: "link board-link",
+      title: "Paste the page that lists its open jobs, and scan it",
+      "aria-label": `${label} for ${c.name}`,
+      text: label,
+      onclick: () => openBoard(c),
+    }),
+  );
+}
+
+let boardFor = ""; // the company the Job board link dialog is open for
+
+function openBoard(c) {
+  boardFor = c.name;
+  $("#board-title").textContent = `Job board link for ${c.name}`;
+  $("#board-url").value = WEB_LINK.test(c.careers || "") ? c.careers : "";
+  openDialog($("#board-dialog"));
+  $("#board-url").select();
+}
+
+async function saveBoard(event) {
+  event.preventDefault();
+  const url = $("#board-url").value.trim();
+  if (!url || $("#board-save").disabled) return;
+  const name = boardFor;
+  $("#board-save").disabled = true;
+  const data = await companyChange(
+    "/api/companies/board",
+    { name, url },
+    (d) => `Saved ${name}'s job board link` + (d.queued && d.queued.length ? ": scanning it for jobs now" : ""),
+    false,
+  );
+  $("#board-save").disabled = false;
+  if (data && boardFor === name) closeDialog($("#board-dialog"));
 }
 
 // --- the jobs a company's last scan left out for their link (the server's left_out) ---
@@ -5537,6 +5585,8 @@ function wire() {
   $("#links-close").addEventListener("click", closeLinks);
   $("#left-out-close").addEventListener("click", () => closeDialog($("#left-out-dialog")));
   $("#links-dialog").addEventListener("close", stopLinks);
+  $("#board-form").addEventListener("submit", saveBoard);
+  $("#board-cancel").addEventListener("click", () => closeDialog($("#board-dialog")));
   $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);
   $("#cell-reset").addEventListener("click", () => {
