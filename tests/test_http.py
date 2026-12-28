@@ -138,6 +138,20 @@ def test_requests_to_a_workday_site_are_spaced_and_other_hosts_never_wait(clock)
     assert asked == [0, 1.5, 1.5, 1.5]
 
 
+def test_a_path_that_is_spaced_leaves_the_rest_of_its_host_alone(clock):
+    site = "https://apply.careers.microsoft.com"
+    api = f"{site}/api/pcsx/position_details?position_id=1"
+    http._spacing.wait(api)
+    http._spacing.wait(api)
+    assert clock.now == 104
+    assert http._spacing.blocked(api, "60")
+    assert not http._spacing.blocked(f"{site}/careers/job/1", None)
+    http._spacing.wait(f"{site}/careers/job/1")
+    assert clock.now == 104
+    http._spacing.wait(api)
+    assert clock.now == 164
+
+
 class Workday:
     """Answers each request with the next of statuses, then the last one for good."""
 
