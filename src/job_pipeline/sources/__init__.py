@@ -25,13 +25,15 @@ give it, or None when the link isn't one of this board's postings. site_link() d
 for a link on the company's own site, from its query and the company's sources.yaml entry.
 apply_page() gives the address of a posting's hosted application form, where the keys form()
 returns name its fields (as element ids or names), for `apply --fill`; None for boards whose
-form job-pipeline can't read.
+form job-pipeline can't read. A fetch() that couldn't read everything the board lists returns a
+Listing that says so, and one that got nothing usable raises FetchError: never a short list that
+looks whole.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -59,6 +61,14 @@ class Source:
     site_link: Callable[[dict[str, list[str]], dict], tuple[dict, str] | None] | None = None
     apply_page: Callable[[dict, str], str] | None = None  # (params, job_id) -> the form's URL
     read_one: Callable[[Job, dict, bool], tuple[Job | None, list[forms.Field] | None]] | None = None
+
+
+class Listing(list[Job]):
+    """What fetch() returns when some of the board may be missing: partial says what."""
+
+    def __init__(self, jobs: Iterable[Job], partial: str = "") -> None:
+        super().__init__(jobs)
+        self.partial = partial
 
 
 @dataclass(frozen=True)
@@ -132,6 +142,7 @@ def registry() -> dict[str, Source]:
         greenhouse,
         ibm,
         lever,
+        meta,
         oracle_hcm,
         phenom,
         smartrecruiters,
@@ -151,6 +162,7 @@ def registry() -> dict[str, Source]:
         amazon.SOURCE,
         apple.SOURCE,
         ibm.SOURCE,
+        meta.SOURCE,
         phenom.SOURCE,
         google.SOURCE,
     ]

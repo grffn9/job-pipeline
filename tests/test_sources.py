@@ -2009,6 +2009,7 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
         "oracle_hcm",
         "amazon",
         "ibm",
+        "meta",
         "apple",
         "phenom",
         "google",
