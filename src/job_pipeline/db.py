@@ -81,8 +81,8 @@ V3_COLUMNS = {
 # inside the applications folder ("" = none). Only apply sets it, so it is not in EDITABLE.
 V4_COLUMNS = {"packet": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 5: the rule on applicants using AI that `job-pipeline apply` last found
-# in the job's posting or form ("" = none found, or never checked). A job skipped for one stays
-# "new", and `apply --top` passes over it unless --force. Only apply sets it.
+# in the job's posting or form ("" = none found, or never checked). It is shown
+# to the person and never stops a build. Only apply and form reads set it.
 V5_COLUMNS = {"ai_rule": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 6: how many kinds of benefit the posting lists, 0-3 (benefits.score;
 # 0 = it lists none, so no signal). Scans set it, and `scan --rescan` fills it for older rows.

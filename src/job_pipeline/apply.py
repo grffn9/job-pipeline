@@ -276,6 +276,11 @@ def ai_rule(text: str, questions: Iterable[tuple[str, str]] = ()) -> str | None:
     return None
 
 
+def rule_note(rule: str) -> str:
+    """How a posting's ai_rule is shown to the person: it never stops or limits a build."""
+    return f'the posting has a rule on applicants using AI: "{rule}" Check it before you submit.'
+
+
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 # Word saves each text box twice: as DrawingML and as a VML fallback for old readers.
 _FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
@@ -1029,8 +1034,7 @@ class Options:
     agent: AgentSpec
     interactive: bool = False
     optional_letters: bool = False
-    force: bool = False  # build even when the posting has a rule on applicants using AI
-    essays: bool = False  # draft the form's required essay answers (never under an AI rule)
+    essays: bool = False  # draft the form's required essay answers
     essays_only: bool = False  # draft just those, for the documents the last build checked
     rebuild: bool = False
     # Whether the packet's copy of resume_dir takes in what links there lead to; False for an
@@ -1938,12 +1942,6 @@ def add(
     if piece == "answers" and not essays:
         out.message = "paste the essay questions the application form asks"
         return out
-    if piece == "answers" and (rule := row.get("ai_rule")):
-        out.message = (
-            f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
-            "doesn't draft its essays"
-        )
-        return out
     job = _Job(
         db=db,
         row=row,
@@ -2003,7 +2001,6 @@ class _Job:
     form_read: bool = False
     saved_read: agent_fill.SavedRead | None = None  # the form as the review's browser read it
     essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
-    rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
     first: int = 1  # the number answers.md gives the first of essays (more questions: after)
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
@@ -2157,24 +2154,10 @@ class _Job:
         if self.saved_read is not None:
             rule = rule or self.saved_read.rule or None
         unrecorded = self._record_rule(rule or "")
-        if rule and only:  # never drafted under an AI rule, --force or not
-            why = f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
-            return Outcome(self.id, "skipped", self.name, why + "doesn't draft its essays")
-        if rule and not self.opts.force:
-            why = (
-                f'the posting has a rule on applicants using AI: "{rule}". --force builds it '
-                "anyway; until then `apply --top` passes over it."
-            )
-            if unrecorded:
-                why += f" (couldn't record it, so `apply --top` picks it again: {unrecorded})"
-            return Outcome(self.id, "skipped", self.name, why)
         if unrecorded:
             self.flags.append(f"couldn't record the AI-rule check in the database: {unrecorded}")
-        if rule:
-            self.rule = rule
-            self.flags.append(
-                f'built with --force despite the posting\'s rule on applicants using AI: "{rule}"'
-            )
+        if rule:  # shown, never a reason to skip the job or its essays
+            self.flags.append(rule_note(rule))
         self.form_read = p.fields is not None
         if not self.form_read:
             self.flags.append("application form not read: AI rule and essay questions not checked")
@@ -2203,7 +2186,7 @@ class _Job:
             if want:
                 self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
-        if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
+        if (self.opts.essays or only) and self.essays:
             try:
                 self._draft_answers(resume)
             except _Failed as e:
@@ -2229,7 +2212,7 @@ class _Job:
 
     def _record_rule(self, rule: str) -> str:
         """Record the AI rule found now on the job's row ("" when there is none any more), so
-        `apply --top` passes over a job skipped for one. Written only when it changed. Why it
+        `list`, the ui and `export` show it. Written only when it changed. Why it
         couldn't be recorded, or "" when it was (or needed no write)."""
         if " ".join(rule.split()) == (self.row.get("ai_rule") or ""):
             return ""
@@ -2951,11 +2934,6 @@ class _Job:
                 lead = (
                     f"Drafts are in {ANSWERS}: check each, fill its blanks, then paste it into "
                     "the form."
-                )
-            elif self.rule:
-                lead = (
-                    "Write these yourself: the posting has a rule on applicants using AI, so "
-                    "job-pipeline doesn't draft them."
                 )
             else:
                 lead = (

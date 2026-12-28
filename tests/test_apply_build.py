@@ -535,14 +535,15 @@ def test_a_stub_is_replaced_once_the_posting_can_be_read(env):
 def test_an_existing_job_description_is_kept_and_used(env):
     desc = env.folder() / "job_description.md"
     desc.parent.mkdir(parents=True)
-    mine = "# Pasted by hand\n\nApplicants must not use AI tools to write their resume.\n"
+    mine = f"# Pasted by hand\n\n{POSTING} {BAN}\n"
     desc.write_text(mine, encoding="utf-8")
     out, _ = env.build()
-    assert out.status == "skipped"  # its text was checked for an AI rule, not just the board's
+    assert out.status == "built"
+    assert any(BAN in f for f in out.flags)  # its text was checked, not just the board's
     assert desc.read_text(encoding="utf-8") == mine
 
     desc.write_text("# Edited\n\n" + POSTING, encoding="utf-8")
-    out, _ = env.build()
+    out, _ = env.build(rebuild=True)
     assert out.status == "built"
     assert desc.read_text(encoding="utf-8") == "# Edited\n\n" + POSTING
 
@@ -550,10 +551,8 @@ def test_an_existing_job_description_is_kept_and_used(env):
 def test_a_rebuild_checks_the_posting_as_it_reads_now(env):
     env.build(FakeRunner([Run(("First",))]))
     env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")  # a rule added since
-    out, runner = env.build(rebuild=True)
-    assert out.status == "skipped" and BAN in out.message
-    assert runner.prompts == []
-    assert apply.docx_text(env.folder() / RESUME) == "First"
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built" and any(BAN in f for f in out.flags)
     assert (env.folder() / "job_description.md").read_text(encoding="utf-8") == fetched(
         f"{POSTING} {BAN}"
     )
@@ -583,7 +582,7 @@ def test_a_fetched_posting_you_edited_is_kept_but_the_fresh_one_is_still_checked
 
     env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
     out, _ = env.build(rebuild=True)
-    assert out.status == "skipped" and BAN in out.message
+    assert out.status == "built" and any(BAN in f for f in out.flags)
     assert desc.read_text(encoding="utf-8") == edited
 
 
@@ -593,9 +592,8 @@ def test_a_utf16_posting_is_checked_and_saved_back_as_utf8(env, codec, bom):
     desc.parent.mkdir(parents=True)
     mine = f"# Pasted by hand\n\n{POSTING} {BAN}\n"
     desc.write_bytes(bom + mine.encode(codec))  # PowerShell 5.1's > or Notepad's "Unicode"
-    out, runner = env.build()
-    assert out.status == "skipped" and BAN in out.message
-    assert runner.prompts == []
+    out, _ = env.build()
+    assert out.status == "built" and any(BAN in f for f in out.flags)
     assert desc.read_text(encoding="utf-8") == mine  # the agent reads what was checked
 
 
@@ -612,25 +610,16 @@ def test_a_posting_that_still_has_nuls_fails_with_a_hint(env):
 AI_FORM = [*RESUME_FORM, Field("Use of AI", "choice", True, "q1", "Did you use AI to apply?")]
 
 
-def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
+def test_an_ai_rule_on_the_form_is_shown_and_the_packet_still_built(env):
     env.posting = Posting(POSTING, AI_FORM, "describe")
-    out, runner = env.build()
-    assert out.status == "skipped"
-    assert out.message == (
-        'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?". '
-        "--force builds it anyway; until then `apply --top` passes over it."
+    out, _ = env.build()
+    assert out.status == "built" and env.row()["status"] == "ready"
+    assert env.row()["ai_rule"] == "Use of AI: Did you use AI to apply?"
+    flag = (
+        'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?" '
+        "Check it before you submit."
     )
-    assert runner.prompts == [] and env.row()["status"] == "new"
-    assert env.row()["ai_rule"] == "Use of AI: Did you use AI to apply?"  # recorded for --top
-    assert not (env.folder() / "resume").exists()
-
-    out, runner = env.build(force=True)
-    assert out.status == "built"
-    flag = next(f for f in out.flags if "rule on applicants using AI" in f)
-    assert flag == (
-        "built with --force despite the posting's rule on applicants using AI: "
-        '"Use of AI: Did you use AI to apply?"'
-    )
+    assert flag in out.flags
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     review = notes.split("## Review before you submit", 1)[1].split("\n## ", 1)[0]
     assert flag in review
@@ -639,9 +628,6 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
 def test_the_recorded_ai_rule_follows_the_posting_as_it_reads_now(env):
     env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
     out, _ = env.build()
-    assert out.status == "skipped" and env.row()["ai_rule"] == BAN
-
-    out, _ = env.build(force=True)  # built anyway: the rule is still there, and still recorded
     assert out.status == "built" and env.row()["ai_rule"] == BAN
 
     env.posting = Posting(POSTING, RESUME_FORM, "describe")
@@ -650,15 +636,15 @@ def test_the_recorded_ai_rule_follows_the_posting_as_it_reads_now(env):
     assert out.status == "built" and env.row()["ai_rule"] == ""
 
 
-def test_a_skip_still_says_why_when_the_rule_cannot_be_recorded(env, monkeypatch):
+def test_a_build_still_shows_a_rule_it_cannot_record(env, monkeypatch):
     def locked(self, job_id, rule):
         raise DBError("Job database jobs.db is locked by another program")
 
     monkeypatch.setattr(JobDB, "set_ai_rule", locked)
     env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
     out, _ = env.build()
-    assert out.status == "skipped" and BAN in out.message
-    assert "couldn't record it, so `apply --top` picks it again: Job database" in out.message
+    assert out.status == "built" and any(BAN in f for f in out.flags)
+    assert any("couldn't record the AI-rule check in the database" in f for f in out.flags)
 
 
 def test_an_unread_form_is_flagged_as_unchecked(env):
@@ -754,12 +740,11 @@ def test_agent_fill_uses_the_reviews_browser_read_and_says_so(env, monkeypatch):
     assert "The form as the browser read it on 20" in asks and "used again for this build" in asks
 
 
-def test_a_rule_on_using_ai_the_saved_read_found_stops_the_build(env, monkeypatch):
+def test_a_rule_on_using_ai_the_saved_read_found_is_shown(env, monkeypatch):
     folder = saved_read(env, Field("Resume", "file", True, "resume"), rule=BAN)
     env.posting = Posting(POSTING, None, "page")
-    out, runner = env.build(agent_fill=True, browser_forms=folder)
-    assert out.status == "skipped" and BAN in out.message
-    assert runner.prompts == []
+    out, _ = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "built" and any(BAN in f for f in out.flags)
 
 
 def test_agent_fill_reads_the_form_when_the_saved_read_is_another_pages(env, monkeypatch):
@@ -821,7 +806,7 @@ def test_agent_fill_leaves_a_form_read_stopped_by_a_blocker_unread_for_the_fill(
     assert not (env.folder() / apply.ANSWERS).exists()
 
 
-def test_agent_fill_skips_when_read_form_finds_ai_rule(env, monkeypatch):
+def test_agent_fill_builds_and_shows_an_ai_rule_its_form_read_finds(env, monkeypatch):
     from job_pipeline import agent_fill
 
     def fake_read_form(url, spec, log_dir, **kw):
@@ -844,9 +829,8 @@ def test_agent_fill_skips_when_read_form_finds_ai_rule(env, monkeypatch):
     monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
     env.posting = Posting(POSTING, None, "page")
     out, _ = env.build(agent_fill=True)
-    assert out.status == "skipped"
-    assert "the posting has a rule on applicants using AI: " in out.message
-    assert "AI Policy" in out.message
+    assert out.status == "built"
+    assert any('a rule on applicants using AI: "AI Policy' in f for f in out.flags)
 
 
 def test_a_clean_build_has_nothing_flagged(env):
@@ -969,11 +953,6 @@ def test_a_failed_rebuild_puts_the_last_packet_back(env):
     bad = folder / ".work" / "1_Acme_MLEngineer_Resume.docx"  # the failed one, for inspection
     assert bad.read_text(encoding="utf-8") == "not a docx"
     assert (env.row()["status"], env.row()["packet"]) == ("ready", "1_Acme_MLEngineer")
-
-    env.posting = Posting(POSTING, AI_FORM, "describe")
-    out, _ = env.build(rebuild=True)  # skipped now: the packet stays as it was too
-    assert out.status == "skipped"
-    assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "First"
 
 
 def set_back_to_new(env):
@@ -1338,9 +1317,8 @@ def test_a_pasted_posting_is_kept_over_what_the_page_says(env):
 def test_a_pasted_posting_still_gets_the_ai_rule_check(env):
     apply.save_posting(env.row(), f"{PASTED} {BAN}", env.apps)
     env.posting = Posting("", None, "")
-    out, runner = env.build()
-    assert out.status == "skipped" and "rule on applicants using AI" in out.message
-    assert runner.calls == []
+    out, _ = env.build()
+    assert out.status == "built" and any(BAN in f for f in out.flags)
 
 
 def test_a_posting_read_from_the_link_is_refreshed_but_survives_a_dead_page(env):
@@ -1535,17 +1513,12 @@ def test_answers_left_by_a_failed_run_are_not_taken_for_this_runs(env):
     assert out.message.startswith("the agent didn't save .work/answers.json; ")
 
 
-def test_a_posting_with_an_ai_rule_never_gets_drafted_answers_even_with_force(env):
+def test_a_posting_with_an_ai_rule_still_gets_drafted_answers(env):
     env.posting = Posting(POSTING, [*AI_FORM, ESSAY], "describe")
-    out, runner = env.build(essays=True, force=True)
-    assert out.status == "built" and len(runner.prompts) == 1 and out.drafted == 0
-    assert not (env.folder() / "answers.md").exists()
-    assert "the form has 1 required essay question to write yourself (see below)" in out.flags
-    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
-    assert questions_section(notes).startswith(
-        "Write these yourself: the posting has a rule on applicants using AI, so job-pipeline "
-        "doesn't draft them."
-    )
+    out, _ = env.build(essays=True)
+    assert out.status == "built" and out.drafted == 1
+    assert (env.folder() / "answers.md").is_file()
+    assert any("rule on applicants using AI" in f for f in out.flags)
 
 
 @pytest.mark.parametrize("form", [RESUME_FORM, None])
@@ -2118,20 +2091,13 @@ def test_essays_only_on_a_ready_job_without_a_record_points_to_a_rebuild(env):
     assert env.row()["status"] == "ready"
 
 
-@pytest.mark.parametrize("force", [False, True])
-def test_essays_only_never_drafts_under_an_ai_rule(env, force):
+def test_essays_only_drafts_under_an_ai_rule_and_shows_it(env):
     env.posting = Posting(POSTING, ESSAY_FORM, "describe")
-    env.build(essays=True)
+    env.build()
     env.posting = Posting(POSTING, [*AI_FORM, ESSAY], "describe")  # a rule added since
-    keep = lambda t: {k: v for k, v in t.items() if k != "job_description.md"}  # noqa: E731
-    before = keep(tree(env.folder()))
-    out, runner = env.build(essays_only=True, force=force)
-    assert (out.status, out.message) == (
-        "skipped",
-        'the posting has a rule on applicants using AI ("Use of AI: Did you use AI to apply?"), '
-        "so job-pipeline doesn't draft its essays",
-    )
-    assert runner.prompts == [] and keep(tree(env.folder())) == before
+    out, _ = env.build(essays_only=True)
+    assert out.status == "built" and out.drafted == 1
+    assert any("rule on applicants using AI" in f for f in out.flags)
 
 
 @pytest.mark.parametrize(
@@ -3113,13 +3079,12 @@ def test_adding_essays_needs_the_questions(env):
     assert runner.prompts == []
 
 
-def test_essays_are_never_added_under_a_rule_on_using_ai(env):
+def test_essays_are_added_under_a_rule_on_using_ai(env):
     built(env, form=RESUME_FORM)
     with JobDB(env.db_path, create=False) as db:
         db.set_ai_rule(1, BAN)
     out, runner = add(env, "answers", "Why Acme?")
-    assert out.status == "failed" and "rule on applicants using AI" in out.message
-    assert runner.prompts == []
+    assert out.status == "added" and len(runner.prompts) == 1
 
 
 def test_a_piece_the_packet_has_is_revised_not_added(env):
@@ -3727,13 +3692,12 @@ def test_a_failed_run_for_more_questions_leaves_the_answers_as_they_were(env):
     assert path.is_file()
 
 
-def test_more_questions_are_never_drafted_under_a_rule_on_using_ai(env):
+def test_more_questions_are_drafted_under_a_rule_on_using_ai(env):
     essays_built(env)
     with JobDB(env.db_path, create=False) as db:
         db.set_ai_rule(1, BAN)
     out, runner = add(env, "answers", "Why now?")
-    assert out.status == "failed" and "rule on applicants using AI" in out.message
-    assert runner.prompts == []
+    assert out.status == "added" and len(runner.prompts) == 1
 
 
 def test_a_rebuild_moves_the_kept_versions_aside_with_the_last_packet(env):

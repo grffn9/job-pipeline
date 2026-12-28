@@ -362,16 +362,13 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
 MORE_QUESTIONS = "More essay questions"
 
 
-def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]:
+def addable_pieces(pieces: list[dict]) -> list[dict]:
     """The pieces a packet lacks that the review offers to add, should the application form
     ask for them too ({piece, label}, in order), from review_pieces, and for a packet with
-    essay answers, more questions to draft after them ({..., "more": True}): never the essay
-    answers for a posting with a rule on applicants using AI, as a build never drafts them."""
+    essay answers, more questions to draft after them ({..., "more": True})."""
     have = {p["piece"] for p in pieces}
     found = []
     for piece, label in PIECE_LABELS.items():
-        if piece == "answers" and ai_rule:
-            continue
         if piece not in have:
             found.append({"piece": piece, "label": label})
         elif piece == "answers":
@@ -478,9 +475,7 @@ def _questions(n: int) -> str:
     return f"{n} essay question{'s' if n != 1 else ''}"
 
 
-def form_check(
-    fields: list[forms.Field] | None, pieces: list[dict], ai_rule: str | None = None
-) -> dict:
+def form_check(fields: list[forms.Field] | None, pieces: list[dict]) -> dict:
     """What a fresh read of the application form says a packet lacks, for the review's add
     section: {read, materials, missing, rule, message}. missing is each piece the form asks
     for that pieces (review_pieces) lacks, in order, as {piece, label, why, details}: details
@@ -488,13 +483,13 @@ def form_check(
     questions, each with its help text, as apply.essay_fields reads them back), never more
     than the add takes (MAX_REQUEST: the message names the questions left for a second pass).
     For a packet with essay answers, the required essays its answers.md doesn't answer yet
-    are More essay questions ({..., "more": True}). No essays under a rule on applicants using
-    AI: ai_rule (the job's recorded one), else one the form's questions state (rule). fields
-    None: the form wasn't read."""
+    are More essay questions ({..., "more": True}). rule is one on applicants using AI the
+    form's questions state ("" for none), which the message shows. fields None: the form
+    wasn't read."""
     if fields is None:
         return {"read": False, "materials": [], "missing": [], "rule": "", "message": FORM_UNREAD}
     materials = forms.summarize(fields).materials
-    rule = ai_rule or apply.ai_rule("", [(f.label, f.description) for f in fields]) or ""
+    rule = apply.ai_rule("", [(f.label, f.description) for f in fields]) or ""
     have = {p["piece"] for p in pieces}
     missing = []
     if "Resume" in materials and "resume" not in have:
@@ -510,7 +505,7 @@ def form_check(
     ask = unanswered or []
     more = "answers" in have
     left: list[forms.Field] = []
-    if ask and not rule:
+    if ask:
         details, left = _fit_essays(ask)
         why = f"The form asks {_questions(len(ask))}"
         if more:
@@ -531,16 +526,13 @@ def form_check(
             + (str(rest) if rest != 1 else "one")
             + f" ({named})."
         )
-    if ask and rule:
-        message += (
-            " It also asks essay questions, but the posting has a rule on applicants using AI, "
-            "so job-pipeline doesn't draft them."
-        )
-    elif more and essays and unanswered == []:
+    if more and essays and unanswered == []:
         n = len(essays)
         message += " Your essay answers already answer " + (
             f"all {n} of its essay questions." if n != 1 else "its essay question."
         )
+    if rule:
+        message += f" Also, {apply.rule_note(rule)}"
     return {
         "read": True,
         "materials": materials,
@@ -553,6 +545,16 @@ def form_check(
 def pdf_file(docx: str) -> str:
     """The name a packet .docx's PDF downloads as."""
     return f"{Path(docx).stem}.pdf"
+
+
+def packet_checks(row: Mapping, folder: Path) -> list[str]:
+    """review_checks, led by the job's recorded rule on applicants using AI when notes.md
+    doesn't show it (one found since the build, say)."""
+    checks = review_checks(folder)
+    rule = row.get("ai_rule")
+    return (
+        [apply.rule_note(rule), *checks] if rule and not any(rule in c for c in checks) else checks
+    )
 
 
 def review_checks(folder: Path) -> list[str]:
@@ -4330,10 +4332,10 @@ class Handler(BaseHTTPRequestHandler):
                 "kept": apply.kept_as_sent(row),  # why Revise with AI is off, "" while it isn't
                 "url": url,  # the apply page, a web link only
                 "skipped": skipped,  # a stored link left out for not being one, to say so
-                "checks": ([renamed] if renamed else []) + review_checks(folder),
+                "checks": ([renamed] if renamed else []) + packet_checks(row, folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
-                "addable": addable_pieces(pieces, row.get("ai_rule")),
+                "addable": addable_pieces(pieces),
                 "files": packet_files(folder),
             }
         )
@@ -4471,12 +4473,6 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
             )
-        if piece == "answers" and row.get("ai_rule"):
-            raise _Refused(
-                HTTPStatus.CONFLICT,
-                "the posting has a rule on applicants using AI, so job-pipeline doesn't draft "
-                "its essays",
-            )
         ws = self._ws()
         self._not_working(job_id)
         flags = ws.apply_args if ws.revise_args is None else ws.revise_args
@@ -4496,7 +4492,7 @@ class Handler(BaseHTTPRequestHandler):
         are now. A form the board can't serve is taken from the browser agent's last read of
         it, when there is one (source "board" or "browser"), and browser says whether the
         review may offer a (new) browser read. A rule on applicants using AI the form shows is
-        recorded on the job, as a build records it, so its essays are never drafted."""
+        recorded on the job, as a build records it."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
@@ -4514,7 +4510,7 @@ class Handler(BaseHTTPRequestHandler):
             fields = ws.browser_forms.fields(job_id)
             source = "browser" if fields is not None else ""
         browser = source != "board" and ws.browser_forms is not None and ws.may_read_in_browser()
-        check = form_check(fields, pieces, row.get("ai_rule"))
+        check = form_check(fields, pieces)
         if fields is None:
             if browser:
                 check["message"] = FORM_UNREAD_BROWSER
@@ -4526,7 +4522,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.set_ai_rule(job_id, check["rule"])
             except DBError as e:
                 logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
-        addable = addable_pieces(pieces, check["rule"] or row.get("ai_rule"))
+        addable = addable_pieces(pieces)
         return {**check, "source": source, "browser": browser, "addable": addable}
 
     def _read_form_in_browser(self, body) -> dict:

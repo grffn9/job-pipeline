@@ -451,17 +451,16 @@ def test_errors_strip_server_paths_and_validate_inputs(tmp_path):
     _assert_no_paths(body, tmp_path, folder)
 
 
-def test_ai_rule_skips_essay_answers_on_generate(tmp_path):
+def test_an_ai_rule_never_stops_essay_answers_on_generate(tmp_path):
     folder, job_id = _setup_user(tmp_path, "alice", ai_rule="do not use AI for essays")
-    ai = FakeAI(GENERATED_REPLY)
     status, body = packet_api.generate_packet(
         folder,
         {"job_id": job_id, "questions": ["Why Acme?"]},
-        ai=ai,
+        ai=FakeAI(GENERATED_REPLY),
         ai_configured=lambda: True,
     )
     assert status == HTTPStatus.OK
-    assert body["answers"]["present"] is False
+    assert body["answers"]["present"] is True
 
 
 def test_revise_never_approved_packet_then_approve_and_export(tmp_path):

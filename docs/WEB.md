@@ -223,9 +223,9 @@ the agent was told and answered, also for a read that failed, is kept in
 `runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`; `agent.out.log`, Claude Code's JSON
 result with the answer in `result`; and `agent.err.log`; an account's own `runs/` is in its profile
 folder). The server says at start whether it is on; the Docker image has the browser and
-docker-compose.yml turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting
-with a rule on
-applicants using AI, and a rule the form shows is recorded on the job.
+docker-compose.yml turns it on (see [DEPLOY.md](DEPLOY.md)). A rule on applicants
+using AI the form shows is recorded on the job and listed with the review's checks; it never
+stops the AI from drafting essays.
 **Download for submission** downloads the pieces in one zip, exactly as approved (one that changes
 while the zip is made stops the download until the packet is approved again), and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
