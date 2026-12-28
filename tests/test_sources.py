@@ -684,7 +684,8 @@ def google_row(number=700077, **kw):
             ["Ashford, ME, USA", ["1 Main St"], "Ashford", "04000", "ME", "US"],
             ["Tokyo, Japan", [], "Tokyo", None, None, "JP"],
         ],
-        10: "<p>About us.</p>The US base salary range is below.<br>US: $100000 - $150000 (USD) + bonus",
+        10: "<p>About us.</p>The US base salary range is below.<br>"
+        "US: $100000 - $150000 (USD) + bonus",
     }
     for i, v in (fields | {int(k[1:]): v for k, v in kw.items()}).items():
         row[i] = [None, v] if isinstance(v, str) and i > 1 else v
