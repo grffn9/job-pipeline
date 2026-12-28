@@ -2098,6 +2098,8 @@ def board_scanner(
             # far ones: only rated
             skipped = was_removed(save([*matches, *(getattr(result, "far", None) or [])]))
         message = _jobs(len(matches))
+        if partial := str(getattr(result, "partial", "") or ""):
+            message = f"{message} ({partial})"
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
         done = {"state": "done", "source": found["source"], "jobs": len(matches),
