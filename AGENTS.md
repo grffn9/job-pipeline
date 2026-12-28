@@ -297,7 +297,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   bundled `pick-references` prompt pick from the survey's by number (`_Job._pick_references`, a
   `references` piece the review can add, revise, undo and remove), and job-pipeline writes
   `references.md` with their email and phone, which no prompt may hold,
-  `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  `posting.py` re-reads a stored job's posting and form (the form at the person's own `apply_url`
+  when a job is applied to elsewhere: `posting.apply_link`, `form_board`; `JobDB.set_form` records
+  what it asks and scans leave that alone; the ui's Apply takes the link, and `Runs.submit(first=)`
+  has the browser agent read a page no board serves before the build, `Handler._forms_first`), `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive;

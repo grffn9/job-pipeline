@@ -276,6 +276,22 @@ or straight away when it is already `ready` (`--rebuild` builds a `ready` job ag
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
 
+## Applying through another page
+
+When a posting is applied to somewhere else, save that link and read its form before building:
+
+```
+uv run job-pipeline update 12 --apply-url https://airtable.com/app.../form
+uv run job-pipeline read-form 12 --out runs/forms/12.json
+uv run job-pipeline apply 12 --essays
+```
+
+`apply` uses a read kept there for a day. A link on a known job board needs no `read-form`: its
+form comes from the board. Without a read the packet is built from the posting alone, and its
+notes say the form wasn't read. `--open` and `notes.md` give the apply link, and `--fill` and
+`--agent-fill` fill the form there. The web page does all of this from its Apply dialog
+([WEB.md](WEB.md)).
+
 ## Word on a Mac
 
 LibreOffice is used first where it is installed. Without it, the one-page check and the review's

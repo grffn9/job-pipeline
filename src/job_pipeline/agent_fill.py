@@ -766,6 +766,15 @@ def saved_read(path: Path, url: str, now: datetime | None = None) -> SavedRead |
     return SavedRead(fields, str(data.get("text") or ""), str(data.get("rule") or ""), read)
 
 
+def read_url(path: Path) -> str:
+    """The page save_form's read at path was of; "" when there is none or it doesn't say."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("url") or "") if isinstance(data, dict) else ""
+
+
 def load_form(path: Path) -> list[forms.Field] | None:
     """The fields save_form kept at path; None when there is no read there or it can't be
     read back."""

@@ -1556,6 +1556,16 @@ dialog h2 {
   overflow: auto;
 }
 
+.apply-link:not([hidden]) {
+  display: grid;
+  gap: 6px;
+}
+
+.apply-link input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .apply-options {
   display: grid;
   gap: 8px;
