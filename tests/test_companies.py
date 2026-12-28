@@ -293,6 +293,7 @@ def test_merge_checklist_with_nothing_new_leaves_the_copy_unchanged():
         ("https://careers.ibm.com/careers/JobDetail?jobId=149655", "IBM"),
         ("https://www.ibm.com/careers/search", "IBM"),
         ("https://www.metacareers.com/jobs/700077/", "Meta"),
+        ("https://www.google.com/about/careers/applications/jobs/results/", "Google"),
     ],
 )
 def test_company_name_from_a_board_url_is_the_company_not_the_board_site(url, name):
