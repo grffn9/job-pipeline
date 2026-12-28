@@ -402,6 +402,7 @@ BOARDS = {
     "greenhouse": ({"board": "acme"}, "gh:acme:700077"),
     "ibm": ({}, "ibm:700077"),
     "lever": ({"site": "acme"}, "lever:acme:700077"),
+    "microsoft": ({}, "microsoft:700077"),
     "oracle_hcm": ({"host": "acme.example", "site": "CX_1"}, "ohcm:acme:700077"),
     "smartrecruiters": ({"company": "acme"}, "sr:acme:700077"),
     "workable": ({"account": "acme"}, "workable:acme:700077"),

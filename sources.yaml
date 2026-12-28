@@ -1,7 +1,7 @@
 # How job-pipeline fetches each company's postings. Generated 2026-11-14 by AI agents that
 # found each careers site's ATS and checked it with `job-pipeline probe`; edit freely.
 # source: greenhouse | lever | ashby | workday | smartrecruiters | workable | eightfold |
-#         oracle_hcm | amazon | llm (AI browses careers_url) | none (skipped)
+#         oracle_hcm | amazon | ibm | microsoft | llm (AI browses careers_url) | none (skipped)
 
 # Probe with --query engineer printed OK 200 postings (likely a page cap). 0 of those passed the AI/ML title filter, so a broader query like 'AI' or 'machine learning' may surface more.
 Fidelity:
@@ -251,11 +251,12 @@ OpenAI:
   org: openai
   ai_native: true
 
-# The eightfold source fails: the v2 API is blocked by PCSX (403). The page loads but job listings are JS-rendered, so they could not be verified server-side.
+# Microsoft's own careers site, through its sitemap and posting API (the eightfold source gets a 403 here).
+# Probed OK: about 1,890 postings, 1,090 in the US.
+# careers_url stays as it was when an AI browsed it, so servers' own copies of this file take this entry.
 Microsoft:
-  source: llm
+  source: microsoft
   careers_url: https://apply.careers.microsoft.com/careers?query=machine%20learning
-  hint: Microsoft moved to Eightfold PCSX (apply.careers.microsoft.com; the old jobs.careers.microsoft.com redirects there). Listings render client-side. The legacy /api/apply/v2/jobs returns 403 'Not authorized for PCSX'. The JSON endpoint /api/pcsx/search?domain=microsoft.com&query=<kw>&start=0 exists but rate-limited (429) to curl. Use WebSearch for 'site:apply.careers.microsoft.com machine learning engineer' as a fallback.
 
 # Confirmed with curl that the search URL returns real listings server-side (e.g. Machine Learning Engineer, Cloud AI Engineer). Total count not determined.
 Google:

@@ -101,6 +101,13 @@ _COUNTRY_NAMES = {
     }.items()
     for name in names
 }  # fmt: skip
+
+
+def country_code(name: str) -> str | None:
+    """The ISO code for a country written as its name ("hong kong"), else None."""
+    return _COUNTRY_NAMES.get(_key(name))
+
+
 # Upper-case ISO codes accepted as a country (ISO2 also needs to not be read as a US state).
 _ISO2 = frozenset(_COUNTRY_NAMES.values()) | {"UK"}
 _ISO3 = {

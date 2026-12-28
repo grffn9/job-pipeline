@@ -3,7 +3,7 @@
 How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
-   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM). Big boards are
+   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Microsoft). Big boards are
    searched with AI/ML keywords instead of listed in full. Companies with no public API
    (Google, Apple, Meta, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
    hybrid, onsite), countries and pay come from the board's own fields when it has them.
@@ -67,7 +67,9 @@ never tries to pass that check: it asks each Workday site at most once every 1.5
 a refused request again after 3 seconds, waiting longer (up to a minute) only while the refusals
 come in a row. After six for one request it stops trying the site, but for one request a minute,
 until the site answers again. A large Workday company can
-take a few minutes.
+take a few minutes. Microsoft's job API is asked the same way, once every 4 seconds; while it
+refuses, a posting's text comes from its own page instead, which leaves out the headings, so only
+the first minimum qualification there counts against you.
 
 ## AI models
 
