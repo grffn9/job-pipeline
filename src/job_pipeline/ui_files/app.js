@@ -2215,12 +2215,32 @@ function applyTo(jobs, rebuild = false) {
   $("#apply-link-box").hidden = n !== 1;
   $("#apply-link").value = link;
   $("#apply-essays").checked = state.applyOptions.essays === true || Boolean(link);
-  $("#apply-essays-only-row").hidden = !rebuild;
   $("#apply-essays-only").checked = false;
-  state.applying = { ids: jobs.map((j) => j.id), rebuild, link };
+  state.applying = { ids: jobs.map((j) => j.id), rebuild, link, jobs };
+  showApplyOptions();
   renderApplyMode();
   openDialog($("#apply-dialog"));
   $("#apply-go").focus();
+}
+
+// Whether the dialog has an option ("optional_letters" or "essays"): one of its jobs' forms may
+// ask for it (the server's offers). The form at a link typed here hasn't been read, so it may too.
+function applyOffers(key) {
+  const { jobs, link } = state.applying;
+  if (jobs.length === 1 && $("#apply-link").value.trim() !== link) return true;
+  return jobs.some((j) => !j.offers || j.offers[key] !== false);
+}
+
+// Show only the options the jobs' forms leave to choose, and no empty box when there are none.
+function showApplyOptions() {
+  const letters = applyOffers("optional_letters");
+  const essays = applyOffers("essays");
+  const only = essays && state.applying.rebuild;
+  $("#apply-optional-letters-row").hidden = !letters;
+  $("#apply-essays-row").hidden = !essays;
+  $("#apply-essays-only-row").hidden = !only;
+  if (!only) $("#apply-essays-only").checked = false;
+  $("#apply-options").hidden = !letters && !essays;
 }
 
 // What the dialog's run will do: build, rebuild or (ticked there) only redraft the essays, which
@@ -2251,6 +2271,8 @@ function applyLinkTyped() {
   const { link } = state.applying;
   const typed = $("#apply-link").value.trim();
   if (typed && typed !== link) $("#apply-essays").checked = true;
+  showApplyOptions();
+  renderApplyMode();
 }
 
 // What the toast adds on how the form at a job's apply link is read (the server's "form").
@@ -2265,6 +2287,9 @@ const FORM_READS = {
 async function startApply(event) {
   event.preventDefault();
   const applying = state.applying;
+  // read while the dialog is open: closing it forgets the jobs
+  const letters = Boolean(applying) && applyOffers("optional_letters");
+  const essays = Boolean(applying) && applyOffers("essays");
   closeDialog($("#apply-dialog"));
   if (!applying) return;
   const { ids, rebuild, link } = applying;
@@ -2274,8 +2299,9 @@ async function startApply(event) {
     ? { ids, essays_only: true }
     : {
         ids,
-        optional_letters: $("#apply-optional-letters").checked,
-        essays: $("#apply-essays").checked,
+        // one that isn't shown isn't sent: the run then gets the server's own setting
+        ...(letters ? { optional_letters: $("#apply-optional-letters").checked } : {}),
+        ...(essays ? { essays: $("#apply-essays").checked } : {}),
         ...(rebuild ? { rebuild: true } : {}),
       };
   if (typed !== link) body.apply_url = typed;
@@ -2571,7 +2597,24 @@ function packetBuildError(message) {
   error.hidden = !message;
 }
 
+// Whether the packet builder offers a piece: the packet has it, or the form may ask for it.
+function offersPiece(r, piece) {
+  const asks = r.data.asks || {};
+  return asks[piece] !== false || r.data.pieces.some((p) => p.piece === piece);
+}
+
+const REVISE_PIECES = { resume: "Resume", letter: "Cover letter", answers: "Answers" };
+
 function renderPacketBuild(r) {
+  const questions = offersPiece(r, "answers");
+  $("#packet-own-questions").hidden = !questions;
+  $("#packet-build-summary").textContent =
+    "Build the packet with your AI: upload a resume" + (questions ? ", or add your own questions" : "");
+  const revise = $("#packet-revise-piece");
+  const picked = revise.value;
+  const pieces = Object.keys(REVISE_PIECES).filter((p) => offersPiece(r, p));
+  revise.replaceChildren(...pieces.map((p) => el("option", { value: p, text: REVISE_PIECES[p] })));
+  revise.value = pieces.includes(picked) ? picked : "resume";
   const upload = r.upload;
   $("#packet-upload-status").textContent = r.uploading
     ? "Uploading…"
@@ -2858,9 +2901,13 @@ const ADD_DETAILS = {
 function renderReviewAdd() {
   const r = state.review;
   const addable = (r && r.data.addable) || [];
-  $("#review-add").hidden = !addable.length;
-  if (!addable.length) return;
-  if (!addable.some((p) => p.piece === r.addPiece)) r.addPiece = addable[0].piece;
+  // with a piece left out because the form doesn't ask for it, the form can still be checked again
+  const asks = (r && r.data.asks) || {};
+  const leftOut = asks.letter === false || asks.answers === false;
+  $("#review-add").hidden = !addable.length && !leftOut;
+  $("#review-add-form").hidden = !addable.length;
+  if ($("#review-add").hidden) return;
+  if (addable.length && !addable.some((p) => p.piece === r.addPiece)) r.addPiece = addable[0].piece;
   const select = $("#review-add-piece");
   select.replaceChildren(
     ...addable.map((p) => {
@@ -2964,6 +3011,10 @@ async function checkForm() {
     if (state.review !== r) return; // closed or another opened meanwhile
     r.formCheck = found;
     if (Array.isArray(found.addable)) r.data.addable = found.addable;
+    if (found.asks) {
+      r.data.asks = found.asks;
+      renderPacketBuild(r);
+    }
     const box = $("#review-add-details");
     const mine = box.value.trim() && box.value !== r.filled;
     const first = (found.missing || []).find((m) => r.data.addable.some((p) => p.piece === m.piece));

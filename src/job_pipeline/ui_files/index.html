@@ -302,11 +302,11 @@
           first, then prepares that.</p>
       </div>
       <p class="muted" id="apply-note"></p>
-      <fieldset class="apply-options">
+      <fieldset class="apply-options" id="apply-options">
         <legend>For this run</legend>
         <label class="toggle" id="apply-essays-only-row" hidden><input type="checkbox" id="apply-essays-only"> Only redraft the essays</label>
-        <label class="toggle"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
-        <label class="toggle"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
+        <label class="toggle" id="apply-optional-letters-row"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
+        <label class="toggle" id="apply-essays-row"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
       </fieldset>
       <div class="dialog-actions">
         <button type="button" id="apply-cancel">Cancel</button>
@@ -469,7 +469,7 @@
       <!-- Shown when an AI action finds no AI connected (app.js showAiSetup). -->
       <div class="ai-setup" id="packet-ai-setup" role="alert" hidden></div>
       <details class="packet-build" id="packet-build">
-        <summary>Build the packet with your AI: upload a resume, or add your own questions</summary>
+        <summary id="packet-build-summary">Build the packet with your AI: upload a resume, or add your own questions</summary>
         <label for="packet-upload">Upload your resume or CV to tailor (.docx, .pdf or .txt)</label>
         <input type="file" id="packet-upload" accept=".docx,.pdf,.txt">
         <p class="review-note muted" id="packet-upload-status" role="status"></p>
@@ -479,12 +479,14 @@
           <option value="upload">Tailor my uploaded resume</option>
         </select>
         <button type="button" id="packet-generate">Generate from my profile</button>
-        <h4>Your own application questions</h4>
-        <ul class="packet-questions" id="packet-questions"></ul>
-        <label for="packet-question-new">Add a question the application asks</label>
-        <input type="text" id="packet-question-new" maxlength="600">
-        <button type="button" id="packet-question-add">Add question</button>
-        <button type="button" id="packet-answer" disabled>Answer my questions</button>
+        <div id="packet-own-questions">
+          <h4>Your own application questions</h4>
+          <ul class="packet-questions" id="packet-questions"></ul>
+          <label for="packet-question-new">Add a question the application asks</label>
+          <input type="text" id="packet-question-new" maxlength="600">
+          <button type="button" id="packet-question-add">Add question</button>
+          <button type="button" id="packet-answer" disabled>Answer my questions</button>
+        </div>
       </details>
       <section class="review-packet" id="review-packet" aria-labelledby="review-packet-title" hidden>
         <h3 id="review-packet-title">Packet preview and approval</h3>

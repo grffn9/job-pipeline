@@ -151,7 +151,11 @@ several and **Rebuild N jobs** does them in one run. Its dialog also offers **On
 essays** (`--essays-only`), which keeps the packet's resume and letter.
 Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
 to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
-essay answers (`--essays`); they start ticked as `ui` was started. It then runs
+essay answers (`--essays`); they start ticked as `ui` was started. It shows only the options the
+jobs' application forms leave to choose: no letter option when the form has no cover letter field
+(or requires one, which is always written), and no essay options when it has no required essay
+question. A form that hasn't been read may ask for either, so both show for it, as they do for a
+link you paste in the dialog; for several jobs, an option shows when any of them has it. It then runs
 `job-pipeline apply <ids>` in the background exactly as you would, one run at a time in the order
 asked, with the page's `--llm`, `--model`, `--timeout` and `--sources`, and the account's own
 database and prefs (the agent is headless: `--interactive` needs a terminal, and `--force` is
@@ -213,6 +217,11 @@ runs it, and that read is used again for a day. If the form can't be read (it ne
 server has no browser agent) the packet is still built from the posting, and the page says to check the
 form yourself. The posting's own page stays the job's **Link**, and the packet is still tailored to it.
 **Open the apply page** opens the apply link, and you submit there yourself, then press **Mark applied**.
+
+The review leaves out what the form is known not to ask for: no cover letter to add or revise, and
+no essay answers or questions of your own, unless the packet already has that piece. If a scan
+misread the form, **Check the form again** brings them back; adding a cover letter to the job's
+**Materials** cell does too, for the letter.
 
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,

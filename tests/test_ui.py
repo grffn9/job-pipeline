@@ -4302,6 +4302,93 @@ def test_the_review_offers_to_add_what_the_packet_lacks(site):
     ]
 
 
+BOTH = {"optional_letters": True, "essays": True}
+
+
+@pytest.mark.parametrize(
+    ("row", "asks", "options"),
+    [
+        # a form nobody has read may ask for anything
+        ({"materials": "Resume"}, (True, True), BOTH),
+        ({"materials": "Resume", "form_read": True}, (False, False), {}),
+        ({"materials": "Resume", "form_read": True, "essays": 2}, (False, True), {"essays"}),
+        (
+            {"materials": "Resume, Cover Letter (optional)", "form_read": True},
+            (True, False),
+            {"optional_letters"},
+        ),
+        # a required letter is always written: there is nothing to choose
+        ({"materials": "Resume, Cover Letter", "form_read": True}, (True, False), {}),
+        (
+            {"materials": "Resume, Cover Letter (optional)", "form_read": True, "essays": 1},
+            (True, True),
+            BOTH,
+        ),
+        # what the person typed in counts as known, field by field
+        ({"materials": "Resume", "edited": ["materials"]}, (False, True), {"essays"}),
+        ({"materials": "Resume", "edited": ["essays"]}, (True, False), {"optional_letters"}),
+        # but not for the unread form at another apply link
+        (
+            {"materials": "Resume", "edited": ["materials", "essays"], "apply_url": "https://a.co"},
+            (True, True),
+            BOTH,
+        ),
+    ],
+)
+def test_only_what_the_form_may_ask_for_is_offered(row, asks, options):
+    assert ui.form_asks(row) == dict(zip(("letter", "answers"), asks, strict=True))
+    assert ui.apply_offers(row) == {k: k in options for k in BOTH}
+
+
+def set_form(site, job_id, materials, essays):
+    with site.ws.open_db() as db:
+        db.set_form(job_id, materials, essays)
+
+
+def test_the_jobs_list_says_which_apply_options_each_job_has(site):
+    set_form(site, site.ids.ml, ["Resume"], 0)
+    jobs = {j["id"]: j for j in call(site, "GET", "/api/jobs")[2]["jobs"]}
+    assert jobs[site.ids.ml]["offers"] == {"optional_letters": False, "essays": False}
+
+
+@pytest.mark.parametrize(
+    ("materials", "essays", "offered"),
+    [
+        (["Resume"], 0, ["references"]),
+        (["Resume"], 1, ["answers", "references"]),
+        (["Resume", "Cover Letter"], 0, ["letter", "references"]),
+        (["Resume", "Cover Letter (optional)"], 2, ["letter", "answers", "references"]),
+    ],
+)
+def test_the_review_offers_only_the_pieces_the_form_asks_for(site, materials, essays, offered):
+    packet(site, letter=False, answers=False)
+    set_form(site, site.ids.ready, materials, essays)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in data["addable"]] == offered
+    assert data["asks"] == {"letter": "letter" in offered, "answers": "answers" in offered}
+
+
+def test_a_packet_with_essay_answers_can_still_take_more_questions(site):
+    packet(site, letter=False)
+    set_form(site, site.ids.ready, ["Resume"], 0)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in data["addable"]] == ["answers", "references"]
+
+
+def test_checking_the_form_again_offers_what_that_read_found(site):
+    packet(site, letter=False, answers=False)
+    set_form(site, site.ids.ready, ["Resume"], 0)
+    site.ws.read_form = FakeForm(FORM)  # it asks for more than the scan saw
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
+    assert data["asks"] == {"letter": True, "answers": True}
+    set_form(site, site.ids.ready, ["Resume", "Cover Letter"], 2)
+    site.ws.read_form = FakeForm(FORM[:1])  # and here for less
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert [p["piece"] for p in data["addable"]] == ["references"]
+    assert data["asks"] == {"letter": False, "answers": False}
+
+
 def test_the_review_shows_a_rule_on_using_ai_and_still_offers_essays(site):
     folder = packet(site, letter=False, answers=False)
     rule = "Do not use AI to write your answers."
