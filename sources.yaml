@@ -274,11 +274,12 @@ NVIDIA:
   tenant: nvidia
   site: NVIDIAExternalCareerSite
 
-# Custom site, not a supported ATS. A curl of the search URL returned real listings such as 'Machine Learning Engineer 200694852'. The posting count was not measured.
+# Apple's own careers site, read from the data in its pages. Probed OK. Searches the US unless location names
+# another place as its search links do ("" for everywhere). careers_url stays as it was when an AI browsed it,
+# so servers' own copies of this file take this entry.
 Apple:
-  source: llm
+  source: apple
   careers_url: https://jobs.apple.com/en-us/search?search=machine%20learning&sort=relevance
-  hint: Apple's custom jobs.apple.com site renders listings server-side. Change the search= parameter (e.g. 'machine learning', 'AI engineer') and use &page=N to page through; job pages are at jobs.apple.com/en-us/details/<id>.
 
 # /jobs?q= redirects to /jobsearch/?q=, which loads (HTTP 200). The listings are client-rendered, so no job titles were found in the static HTML; not verified.
 Meta:

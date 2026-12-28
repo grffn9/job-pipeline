@@ -54,7 +54,7 @@ none is one you want; a job whose workplace isn't known is kept.
   When a posting lists several ranges, the one for its best place counts, else the lowest.
 - `effort`: less work to apply first. A cover letter or writing sample costs 2; a transcript,
   references or portfolio 1; each required essay on the application form 1 (at most 4 in
-  all); a Workday form 2; an Oracle, Amazon, IBM or unseen (`llm` or `add`) form 1. Essays are counted
+  all); a Workday form 2; an Oracle, Amazon, Apple, IBM or unseen (`llm` or `add`) form 1. Essays are counted
   only where the form was read: required long-text answers and short ones that ask for prose
   ("Why us?", "Describe a project"), plus take-home submissions. Names, links, yes/no and
   logistics questions don't count.
