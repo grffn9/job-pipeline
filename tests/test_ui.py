@@ -8526,14 +8526,20 @@ def column_item(page, key: str, text: str) -> None:
     page.wait_for_selector("#column-menu", state="hidden")
 
 
-def html5_drag(page, source: str, target: str) -> None:
-    """Drag source onto target with the HTML5 drag events app.js listens for, sharing one
-    DataTransfer. Playwright's mouse drag starts a native drag instead, which never finishes
-    between two headers in headless Chrome on macOS and hung the suite there."""
+def html5_drag(page, source: str, target: str, across: float) -> None:
+    """Drag source onto target, that share of the way across it (0 to 1), with the HTML5 drag
+    events app.js listens for, sharing one DataTransfer. Playwright's mouse drag starts a native
+    drag instead, which never finishes between two headers in headless Chrome on macOS and hung
+    the suite there."""
     data = page.evaluate_handle("() => new DataTransfer()")
     page.dispatch_event(source, "dragstart", {"dataTransfer": data})
-    page.dispatch_event(target, "dragover", {"dataTransfer": data})
-    page.dispatch_event(target, "drop", {"dataTransfer": data})
+    x = page.eval_on_selector(
+        target,
+        "(t, f) => { const b = t.getBoundingClientRect(); return b.left + b.width * f; }",
+        across,
+    )
+    page.dispatch_event(target, "dragover", {"dataTransfer": data, "clientX": x})
+    page.dispatch_event(target, "drop", {"dataTransfer": data, "clientX": x})
     page.dispatch_event(source, "dragend", {"dataTransfer": data})
 
 
@@ -8542,23 +8548,23 @@ def saved_layout(site) -> dict:
     return ColumnPrefs(site.onboarding).load()
 
 
-def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
+def test_dragging_a_header_puts_its_column_between_two_others(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
     a, b = shown[1], shown[3]
     assert page.get_attribute(f"#grid th[data-key='{a}']", "draggable") == "true"
-    html5_drag(page, f"#grid th[data-key='{a}']", f"#grid th[data-key='{b}']")
-    swapped = [b if k == a else a if k == b else k for k in shown]
+    html5_drag(page, f"#grid th[data-key='{a}']", f"#grid th[data-key='{b}']", across=0.75)
+    moved = [shown[0], shown[2], b, a, *shown[4:]]
     page.wait_for_function(
         "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
         ".map(t => t.dataset.key).join() === keys.join()",
-        arg=swapped,
+        arg=moved,
     )
-    assert header_keys(page) == swapped
-    wait_for(lambda: saved_layout(site)["order"] == swapped)  # kept with the account
+    assert header_keys(page) == moved
+    wait_for(lambda: saved_layout(site)["order"] == moved)  # kept with the account
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
-    assert header_keys(page) == swapped
+    assert header_keys(page) == moved
     column_item(page, a, "Reset columns")
     assert header_keys(page) == shown
     wait_for(lambda: saved_layout(site) == {"order": [], "hidden": []})
@@ -8567,7 +8573,27 @@ def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
     assert header_keys(page) == shown
 
 
-def test_the_column_menus_move_right_swaps_a_column_with_its_neighbour(site, browser):
+def test_dragging_a_header_marks_the_edge_its_column_would_go_in_at(site, browser):
+    page = jobs_page(site, browser)
+    keys = header_keys(page)
+    source, target = (f"#grid th[data-key='{k}']" for k in (keys[1], keys[3]))
+    data = page.evaluate_handle("() => new DataTransfer()")
+    box = page.eval_on_selector(
+        target, "t => { const b = t.getBoundingClientRect(); return [b.left, b.right]; }"
+    )
+    marked = "() => [...document.querySelectorAll('#grid th')].flatMap(t => [...t.classList])"
+    page.dispatch_event(source, "dragstart", {"dataTransfer": data})
+    page.dispatch_event(target, "dragover", {"dataTransfer": data, "clientX": box[0] + 2})
+    assert [c for c in page.evaluate(marked) if c.startswith("drop-")] == ["drop-before"]
+    page.dispatch_event(target, "dragover", {"dataTransfer": data, "clientX": box[1] - 2})
+    assert [c for c in page.evaluate(marked) if c.startswith("drop-")] == ["drop-after"]
+    page.dispatch_event(target, "dragleave", {"dataTransfer": data})
+    page.dispatch_event(source, "dragover", {"dataTransfer": data})  # nowhere to go: no mark
+    assert [c for c in page.evaluate(marked) if c.startswith("drop-")] == []
+    page.dispatch_event(source, "dragend", {"dataTransfer": data})
+
+
+def test_the_column_menus_move_right_puts_a_column_past_its_neighbour(site, browser):
     page = jobs_page(site, browser)
     before = header_keys(page)
     column_item(page, before[1], "Move right")
@@ -8653,7 +8679,10 @@ def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     shown = header_keys(page)
     a, b = "id", "status"
     at_b = shown.index(b)
-    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    onto = page.locator(f"#grid th[data-key='{b}']")
+    box = onto.bounding_box()
+    right = {"x": box["width"] * 0.75, "y": box["height"] / 2}  # its right half: to go after it
+    page.locator(f"#grid th[data-key='{a}']").drag_to(onto, target_position=right)
     page.wait_for_function(
         "([i, k]) => document.querySelectorAll('#grid thead th[data-key]')[i].dataset.key === k",
         arg=[at_b, a],
