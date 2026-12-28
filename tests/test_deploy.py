@@ -181,6 +181,9 @@ def test_scanning_doc_matches_the_bundled_openrouter_budget():
 
 def test_deploy_doc_explains_the_anthropic_gateway_boundary():
     doc = " ".join((REPO / "docs" / "DEPLOY.md").read_text(encoding="utf-8").split())
+    assert (
+        "reach your own Apply agent but never one that builds packets on an account's own AI" in doc
+    )
     assert "server's `ANTHROPIC_BASE_URL` applies only to server-owned credentials" in doc
     assert "neither the account's key nor its AI requests are sent to the server's gateway" in doc
 
