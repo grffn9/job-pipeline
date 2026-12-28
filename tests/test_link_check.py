@@ -397,6 +397,7 @@ def test_a_hand_added_company_site_link_is_good_only_while_ashby_lists_it(
 # Every board that can be asked about a saved job: its sources.yaml entry and the job's id there.
 BOARDS = {
     "amazon": ({}, "amazon:700077"),
+    "apple": ({}, "apple:700077"),
     "ashby": ({"org": "acme"}, "ashby:acme:700077"),
     "eightfold": ({"base": "https://acme.example", "domain": "acme.com"}, "ef:acme.com:700077"),
     "greenhouse": ({"board": "acme"}, "gh:acme:700077"),

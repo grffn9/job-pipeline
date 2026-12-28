@@ -329,6 +329,8 @@ def company_name_from_url(url: str) -> str:
     board = parse_board(text)
     if board is not None and board.source == "amazon":
         return "Amazon"
+    if board is not None and board.source == "apple":
+        return "Apple"
     if board is not None and board.source == "ibm":
         return "IBM"
     if board is not None and (key := _BOARD_NAME_KEYS.get(board.source)):

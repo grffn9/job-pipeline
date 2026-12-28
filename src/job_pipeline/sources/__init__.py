@@ -125,6 +125,7 @@ def parse_board(url: str) -> BoardRef | None:
 def registry() -> dict[str, Source]:
     from . import (
         amazon,
+        apple,
         ashby,
         eightfold,
         greenhouse,
@@ -146,6 +147,7 @@ def registry() -> dict[str, Source]:
         eightfold.SOURCE,
         oracle_hcm.SOURCE,
         amazon.SOURCE,
+        apple.SOURCE,
         ibm.SOURCE,
     ]
     return {s.name: s for s in sources}
