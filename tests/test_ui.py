@@ -250,7 +250,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "size_sort"}
     # position: the order the rows show in
-    not_shown = {"can_apply", "can_open", "started", "position"}
+    not_shown = {"can_apply", "can_open", "started", "position", "offers"}
     # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials),
     # every place the job lists (Location in full), and which fields were corrected by hand.
     within = {"filtered", "essays", "where_all", "edited"}
