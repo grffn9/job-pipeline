@@ -292,7 +292,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
   a packet's files may be an agent's work, so whatever reads one checks it with `apply.plain_file`
   (never `Path.is_file`, which follows links) or reads it with `apply.read_plain`,
-  `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  `posting.py` re-reads a stored job's posting and form (the form at the person's own `apply_url`
+  when a job is applied to elsewhere: `posting.apply_link`, `form_board`; `JobDB.set_form` records
+  what it asks and scans leave that alone; the ui's Apply takes the link, and `Runs.submit(first=)`
+  has the browser agent read a page no board serves before the build, `Handler._forms_first`), `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive;

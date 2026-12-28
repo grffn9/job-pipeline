@@ -295,6 +295,12 @@
     <form id="apply-form" class="apply-form" method="dialog">
       <h2 id="apply-title"></h2>
       <ul class="apply-jobs" id="apply-jobs"></ul>
+      <div class="apply-link" id="apply-link-box">
+        <label for="apply-link">Where you apply, if it isn't the posting's page</label>
+        <input id="apply-link" type="url" maxlength="2000" placeholder="https://…" autocomplete="off">
+        <p class="muted">Paste the link to the application form. The AI reads what it asks for
+          first, then prepares that.</p>
+      </div>
       <p class="muted" id="apply-note"></p>
       <fieldset class="apply-options">
         <legend>For this run</legend>

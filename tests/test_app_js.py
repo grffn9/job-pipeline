@@ -5563,3 +5563,50 @@ def test_a_change_during_a_restart_is_never_sent_twice():
     page = views([]) | {"/api/companies/add": RESTARTING}
     shown = run_page(page, clock=True, actions=[{"addCompany": "Acme"}, {"wait": 20_000}])
     assert requested(shown, "/api/companies/add") == 1
+
+
+# --- a job applied to somewhere other than its posting's page (its apply link) ---
+
+APPLY_LINK = "https://forms.example.com/apply/1"
+
+
+def apply_calls(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/apply"]
+
+
+def test_a_link_typed_in_the_apply_dialog_is_sent_and_drafts_its_essays():
+    page = views([job(12)]) | {"/api/apply": {"run": {"ids": [12]}, "form": "browser"}}
+    typed = {"type": "apply-link", "text": f" {APPLY_LINK} "}
+    shown = run_page(page, actions=["apply", typed, "apply-go"])
+    assert apply_calls(shown) == [
+        {"ids": [12], "optional_letters": False, "essays": True, "apply_url": APPLY_LINK}
+    ]
+    assert any("reads the form at your link first" in t for t in shown["text"])
+
+
+def test_a_saved_apply_link_is_shown_and_sent_only_when_changed():
+    linked = job(12, apply_url=APPLY_LINK)
+    page = views([linked]) | {"/api/apply": {"run": {"ids": [12]}, "form": "unread"}}
+    shown = run_page(page, actions=["apply", "apply-go"])
+    assert apply_calls(shown) == [{"ids": [12], "optional_letters": False, "essays": True}]
+    assert any("can't read the form at your link" in t for t in shown["text"])
+    cleared = {"type": "apply-link", "text": ""}
+    (sent,) = apply_calls(run_page(page, actions=["apply", cleared, "apply-go"]))
+    assert sent["apply_url"] == ""
+
+
+def test_the_apply_link_column_opens_it():
+    page = views([job(12, apply_url=APPLY_LINK, url="https://boards.example.com/1")])
+    page["/api/jobs"]["columns"].append({"key": "apply_url", "label": "Apply link"})
+    assert APPLY_LINK in run_page(page)["links"]
+
+
+def test_a_packet_built_without_its_links_form_says_why():
+    building = run(1, [12], "running", job=12)
+    built = run(1, [12], "done", results={"12": {"state": "built", "message": ""}},
+                unread={"12": "the browser agent stopped at a sign-in"})  # fmt: skip
+    page = views([job(12, apply_url=APPLY_LINK)]) | {
+        "/api/runs": [{"runs": [building]}, {"runs": [built]}]
+    }
+    shown = run_page(page, actions=["poll"])
+    assert "couldn't be read: the browser agent stopped at a sign-in" in shown["banner"]

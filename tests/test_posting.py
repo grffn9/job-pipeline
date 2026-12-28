@@ -9,7 +9,7 @@ from job_pipeline import posting
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.posting import Posting
-from job_pipeline.sources import Source
+from job_pipeline.sources import Link, Source
 
 LONG = " ".join(["Build agents with customers."] * 20)  # past posting.MIN_TEXT
 ENTRY = {"source": "fake", "board": "acme", "ai_native": True, "notes": "Probed in November."}
@@ -639,3 +639,41 @@ def test_resolve_canonical_url_needs_an_established_employer_or_board():
     )
     assert posting.resolve_canonical_url(redirect, company="Acme") is None
     assert posting.resolve_canonical_url(redirect) == "https://boards.greenhouse.io/globex/jobs/7"
+
+
+# --- a job applied to somewhere other than its posting's page (its apply link) ---
+
+OUTSIDE = "https://forms.example.com/apply/1"
+
+
+def test_a_job_applied_to_elsewhere_never_shows_its_boards_form(monkeypatch, page):
+    board = use(monkeypatch, Board(fields=FIELDS))
+    row = stored(apply_url=OUTSIDE)
+    assert posting.apply_url(row, ENTRY) == OUTSIDE
+    assert posting.read_form(row, ENTRY) is None
+    assert posting.form_board(row, ENTRY) is None
+    got = posting.read(row, ENTRY)
+    assert (got.text, got.fields) == (LONG, None)  # the posting is still its board's
+    assert "form" not in [c[0] for c in board.calls]
+
+
+def test_an_apply_link_on_a_known_board_is_read_from_that_board(monkeypatch, page):
+    board = use(monkeypatch, Board(fields=FIELDS))
+    asked = []
+    monkeypatch.setattr(
+        posting, "parse_link",
+        lambda url, entry=None: asked.append(url) or Link("fake", {"board": "other"}, "9"),
+    )  # fmt: skip
+    row = stored(apply_url="https://boards.example/other/jobs/9")
+    assert posting.read(row, ENTRY).fields == FIELDS
+    assert posting.read_form(row, None) == FIELDS
+    forms_asked = [(c[1].job_id, c[2]) for c in board.calls if c[0] == "form"]
+    assert forms_asked == [("9", {"board": "other"})] * 2
+
+
+def test_an_apply_link_that_is_the_jobs_own_link_changes_nothing(monkeypatch, page):
+    use(monkeypatch, Board(fields=FIELDS))
+    row = stored()
+    row["apply_url"] = row["url"]
+    assert posting.apply_link(row) == ""
+    assert posting.read_form(row, ENTRY) == FIELDS

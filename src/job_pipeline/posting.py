@@ -120,6 +120,33 @@ def board(row: dict, entry: dict | None) -> Board | None:
     return Board(src, job, params) if src else None
 
 
+def apply_link(row: dict) -> str:
+    """The link the person gave for where row is applied to (apply_url), when it is another page
+    than the job's own link; "" when they apply through the posting."""
+    link = str(row.get("apply_url") or "").strip()
+    return "" if link == str(row.get("url") or "").strip() else link
+
+
+def form_board(row: dict, entry: dict | None) -> Board | None:
+    """The board that serves the form row is applied through: the one its apply link names,
+    when it has one (None for a page of no known board), else the posting's own (board)."""
+    url = apply_link(row)
+    if not url:
+        return board(row, entry)
+    link = parse_link(url, entry)
+    if link is None:
+        return None
+    job = _job({**row, "url": url, "job_id": link.job_id}, link.source)
+    src = _board(job, {"source": link.source, **link.params}, link.params)
+    return Board(src, job, link.params) if src else None
+
+
+def form_on_board(row: dict, entry: dict | None) -> bool:
+    """Whether row's form is on a board that serves its forms, so reading it needs no browser."""
+    b = form_board(row, entry)
+    return b is not None and bool(b.source.form or b.source.read_one)
+
+
 def form(b: Board) -> list[forms.Field] | None:
     """The board's application form for the job, None when it can't be read."""
     return _form(b.source, b.job, b.params)
@@ -127,19 +154,20 @@ def form(b: Board) -> list[forms.Field] | None:
 
 def apply_url(row: dict, entry: dict | None) -> str:
     """Where row's application form is (a decoded DB row): its board's hosted form page when
-    the board has one, else the job's own link; "" when there is neither, or that
-    isn't to a public site (a browser on the server may open it)."""
-    b = board(row, entry)
+    the board has one, else the job's own link, or the apply link the person gave in its place
+    (form_board, apply_link); "" when there is neither, or that isn't to a public site (a
+    browser on the server may open it)."""
+    b = form_board(row, entry)
     if b is not None and b.source.apply_page:
         return b.source.apply_page(b.params, b.job.job_id)
-    url = str(row.get("url") or "")
+    url = apply_link(row) or str(row.get("url") or "")
     return url if is_public_url(url) else ""
 
 
 def read_form(row: dict, entry: dict | None) -> list[forms.Field] | None:
-    """row's application form (a decoded DB row) read again from its board, as read() finds
-    the board, and nothing else: no posting text and no page. None when it can't be read."""
-    b = board(row, entry)
+    """row's application form (a decoded DB row) read again from the board that serves it
+    (form_board), and nothing else: no posting text and no page. None when it can't be read."""
+    b = form_board(row, entry)
     if b is None:
         return None
     if b.source.form:
@@ -981,7 +1009,12 @@ def read(
     """row's posting (a decoded DB row) read again: the form (unless form=False) and text from
     its board, through the link of a job entered by hand or else the company's sources.yaml
     entry, then the posting's own page if the text is still short. A board that serves one
-    posting (read_one) is asked for just that one, so listings only helps the others."""
+    posting (read_one) is asked for just that one, so listings only helps the others. A job
+    with an apply link of its own (apply_link) gets that page's form, never its posting's."""
+    if form and apply_link(row):
+        out = read(row, entry, form=False, listings=listings)
+        out.fields = read_form(row, entry)
+        return out
     out = Posting()
     if (b := board(row, entry)) and b.source.read_one:
         out.fields, out.text, out.via, out.listed = _one(b, form)

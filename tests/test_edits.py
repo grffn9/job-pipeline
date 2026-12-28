@@ -218,3 +218,16 @@ def test_with_no_survey_titles_the_category_choices_are_unchanged():
     with pytest.raises(EditError, match="category"):
         read("category", "Financial Analyst")
     assert edits.spec("culture", ("Accountant",)) == edits.spec("culture")
+
+
+def test_the_apply_link_is_checked_as_the_jobs_own_link_is():
+    link = "https://airtable.com/app1/pag1/form"
+    assert read("apply_url", f" {link} ") == link
+    assert read("apply_url", "") == ""
+    with pytest.raises(EditError, match="Not a web link for the apply link"):
+        read("apply_url", "airtable.com/form")
+    with pytest.raises(EditError, match="aggregator"):
+        read("apply_url", "https://www.linkedin.com/jobs/view/123")
+    with pytest.raises(EditError, match="public site"):
+        read("apply_url", "http://127.0.0.1:8000/form")
+    assert "apply_url" in edits.TRACKING  # yours, never a correction to a scanned field
