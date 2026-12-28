@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from job_pipeline import posting
+from job_pipeline import posting, qualify
 from job_pipeline.comp import Pay
 from job_pipeline.forms import Field
 from job_pipeline.http import FetchError
@@ -16,6 +16,7 @@ from job_pipeline.prefs import Prefs
 from job_pipeline.qualify import NEEDS_YEARS, unmet
 from job_pipeline.sources import (
     amazon,
+    apple,
     ashby,
     eightfold,
     google,
@@ -666,6 +667,193 @@ def test_amazon_workplace_only_when_every_location_agrees(monkeypatch, kinds, wo
     [job] = amazon.fetch({}, ["ml"])
     assert job.workplace == workplace
     assert job.countries == ["CZ"]
+
+
+# ---------------------------------------------------------------- apple
+
+
+def apple_page(part, data):
+    """A page as the site serves it: its data as JSON text inside a script."""
+    text = json.dumps(json.dumps({"loaderData": {"root": {}, part: data}}))
+    return f"<script>window.__staticRouterHydrationData = JSON.parse({text});</script>"
+
+
+def apple_row(number=700077, place="Austin", suffix="0157", **kw):
+    return {
+        "id": f"{number}-{suffix}",
+        "positionId": str(number),
+        "postingTitle": "AI Engineer ",
+        "transformedPostingTitle": "ai-engineer",
+        "jobSummary": "Short.",
+        "homeOffice": False,
+        "locations": [apple_place(place, "", countryName="United States of America", city="")],
+        **kw,
+    }
+
+
+def apple_place(name, state, **kw):
+    return {
+        "id": f"postLocation-{name}",
+        "name": name,
+        "city": name,
+        "stateProvince": state,
+        "countryName": "United States",
+        "countryID": "iso-country-USA",
+        **kw,
+    }
+
+
+def apple_results(*rows):
+    return apple_page("search", {"searchResults": list(rows), "totalRecords": len(rows)})
+
+
+def apple_posting(**kw):
+    def pay(place, low, high):
+        text = f"The base pay range for this role is between ${low} and ${high}, and more."
+        parts = [{"name": "Pay & Benefits", "content": text}, {"name": "EEO", "content": "Equal."}]
+        return {"postLocationId": f"postLocation-{place}", "localizations": {"en_US": parts}}
+
+    data = {
+        "positionId": "700077",
+        "postingTitle": "AI Engineer",
+        "jobSummary": "Join us.",
+        "description": "Build models.",
+        "minimumQualifications": "Bachelor's degree.\n2+ years of experience with Python.",
+        "preferredQualifications": "PhD in Computer Science.\n8+ years of experience.",
+        "homeOffice": False,
+        "locations": [apple_place("Austin", "Texas"), apple_place("Seattle", "Washington")],
+        "postingFooters": [
+            pay("Austin", "120,000", "180,000"),
+            pay("Seattle", "130,000", "190,000"),
+        ],
+        **kw,
+    }
+    return apple_page("jobDetails", {"jobsData": data})
+
+
+def apple_job(url="", title="AI Engineer"):
+    return Job("Apple", title, url, source="apple", job_id="apple:700077")
+
+
+def test_apple_pages_until_a_short_one_and_merges_a_positions_places(monkeypatch):
+    first = [apple_row(n) for n in range(1, 21)]
+    fake = FakeHTTP(apple_results(*first), apple_results(apple_row(1, "Seattle", "3337")))
+    monkeypatch.setattr(apple, "get_text", fake)
+    jobs = apple.fetch({}, ["ai"])
+    assert [j.job_id for j in jobs] == [f"apple:{n}" for n in range(1, 21)]
+    assert [asked["page"] for _, asked in fake.calls] == [1, 2]
+    assert fake.calls[0][1]["location"] == "united-states-USA"
+    job = jobs[0]
+    assert (job.title, job.url) == (
+        "AI Engineer",
+        "https://jobs.apple.com/en-us/details/1-0157/ai-engineer",
+    )
+    assert (job.location, job.extra_locations) == (
+        "Austin, United States",
+        ["Seattle, United States"],
+    )
+    assert job.countries == ["US"] and not job.description and not job.workplace
+
+
+def test_apple_stops_at_its_page_limit(monkeypatch):
+    pages = [
+        apple_results(*(apple_row(100 * p + n) for n in range(20)))
+        for p in range(apple.MAX_PAGES + 1)
+    ]
+    fake = FakeHTTP(*pages)
+    monkeypatch.setattr(apple, "get_text", fake)
+    assert len(apple.fetch({}, ["ai"])) == 20 * apple.MAX_PAGES
+    assert len(fake.calls) == apple.MAX_PAGES
+
+
+@pytest.mark.parametrize(("place", "asked"), [("ireland-IRL", "ireland-IRL"), ("", None)])
+def test_apple_searches_the_place_its_entry_names(monkeypatch, place, asked):
+    fake = FakeHTTP(apple_results())
+    monkeypatch.setattr(apple, "get_text", fake)
+    assert apple.fetch({"location": place}, ["ai"]) == []
+    assert fake.calls[0][1].get("location") == asked
+
+
+def test_apple_names_an_area_by_its_city_and_reads_home_office(monkeypatch):
+    row = apple_row(place="San Diego Metro Area", homeOffice=True)
+    monkeypatch.setattr(apple, "get_text", FakeHTTP(apple_results(row)))
+    [job] = apple.fetch({}, ["ai"])
+    assert (job.location, job.workplace) == ("San Diego, United States", "remote")
+
+
+def test_apple_describe_fills_places_and_pay_and_keeps_preferences_apart(monkeypatch):
+    fake = FakeHTTP(apple_posting())
+    monkeypatch.setattr(apple, "get_text", fake)
+    job = apple_job("https://jobs.apple.com/en-us/details/700077-0157/ai-engineer", title="")
+    job.location = "Austin, United States"
+    text = apple.describe(job, {})
+    assert fake.calls[0][0] == job.url
+    assert "Build models." in text and "8+ years" in text and "Equal." not in text
+    assert qualify.unmet(text, "entry", "BS") == ""  # the PhD and 8 years are only preferred
+    assert job.title == "AI Engineer"
+    assert job.location == "Austin, Texas, United States"
+    assert job.extra_locations == ["Seattle, Washington, United States"]
+    assert [(p.min, p.location) for p in job.pays] == [
+        (120000, "Austin, Texas, United States"),
+        (130000, "Seattle, Washington, United States"),
+    ]
+
+
+def test_apple_minimum_qualifications_count(monkeypatch):
+    page = apple_posting(minimumQualifications="8+ years of experience with Python.")
+    monkeypatch.setattr(apple, "get_text", FakeHTTP(page))
+    assert qualify.unmet(apple.describe(apple_job(), {}), "entry", "BS") == qualify.NEEDS_YEARS
+
+
+def test_apple_tells_a_closed_posting_from_a_changed_site(monkeypatch):
+    monkeypatch.setattr(apple, "get_text", FakeHTTP(FetchError("HTTP 404", 404)))
+    assert apple.describe(apple_job(), {}) == ""
+    for page in (
+        "<html>Something else</html>",
+        apple_results(),  # the search page in the posting's place
+        apple_posting(positionId="1"),
+        apple_page("jobDetails", {}),
+        FetchError("HTTP 503", 503),
+    ):
+        monkeypatch.setattr(apple, "get_text", FakeHTTP(page))
+        with pytest.raises(FetchError):
+            apple.describe(apple_job(), {})
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<html>Something else</html>",
+        apple_page("search", {"results": []}),
+        apple_results({"title": "AI Engineer"}),
+    ],
+)
+def test_apple_search_that_changed_is_an_error_not_no_jobs(monkeypatch, page):
+    monkeypatch.setattr(apple, "get_text", FakeHTTP(page))
+    with pytest.raises(FetchError):
+        apple.fetch({}, ["ai"])
+
+
+@pytest.mark.parametrize(
+    ("url", "job_id"),
+    [
+        ("https://jobs.apple.com/en-us/details/700077-0157/ai-engineer", "apple:700077"),
+        ("https://jobs.apple.com/en-us/details/700077", "apple:700077"),
+        ("https://jobs.apple.com/en-us/details/700077x", None),
+        ("https://jobs.apple.com/en-us/search?search=ai", None),
+        ("https://jobs.apple.com.evil.example/en-us/details/700077", None),
+    ],
+)
+def test_apple_links(url, job_id):
+    found = parse_link(url)
+    assert (found and (found.source, found.job_id)) == (job_id and ("apple", job_id))
+
+
+def test_apple_board_link_keeps_the_place_searched():
+    site = "https://jobs.apple.com/en-us/search?search=ai"
+    assert parse_board(site).params == {}
+    assert parse_board(site + "&location=united-states-USA").params == {}
+    assert parse_board(site + "&location=ireland-IRL").params == {"location": "ireland-IRL"}
 
 
 # ---------------------------------------------------------------- google
@@ -1821,6 +2009,7 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
         "oracle_hcm",
         "amazon",
         "ibm",
+        "apple",
         "phenom",
         "google",
     }
