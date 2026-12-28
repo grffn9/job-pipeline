@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 from .prefs import WORKPLACES, Prefs, workplace_key
 
@@ -545,7 +546,13 @@ def _parse_alternatives(segment: str) -> list[Place]:
 def parse(text: str) -> list[Place]:
     """Every place in one location string, split on ; | / and " or ". A string with nothing
     recognisable gives one Place with only raw set."""
-    text = " ".join((text or "").split())
+    return list(_parse(text or ""))
+
+
+@lru_cache(maxsize=4096)
+def _parse(text: str) -> tuple[Place, ...]:
+    """parse(), kept: the job table reads the same strings again on every load."""
+    text = " ".join(text.split())
     # Keep separators inside parentheses from splitting: "Boston (Remote/Hybrid)".
     text = _PAREN_RE.sub(lambda m: "(" + re.sub(r"[;|/]", ",", m.group(1)) + ")", text)
     text = _ADDRESS_RE.sub("", text)
@@ -557,7 +564,7 @@ def parse(text: str) -> list[Place]:
     # except one already marked remote on its own.
     if any(p.hybrid and not p.city and not p.region for p in places):
         places = [p if p.remote else replace(p, hybrid=True) for p in places]
-    return places or [Place(text)]
+    return tuple(places) or (Place(text),)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -609,7 +616,7 @@ def _outside(p: Place, allowed: frozenset[str]) -> bool:
 class _Scale:
     """The prefs commute table indexed for lookups, plus the sort value of every bucket:
     remote, plain tiers, hybrid-only tiers when hybrid, unknown, hybrid-only tiers onsite,
-    other, dropped. Built per judge() call, so nothing shared is mutated."""
+    other, dropped. Shared between judge() calls (_scale), so nothing changes it once built."""
 
     def __init__(self, prefs: Prefs) -> None:
         self.prefs = prefs
@@ -679,6 +686,13 @@ class _Scale:
         return self.unknown, "unknown", ""
 
 
+@lru_cache(maxsize=32)
+def _scale(prefs: Prefs) -> _Scale:
+    """The prefs' _Scale, kept: indexing a commute table of a hundred towns takes milliseconds,
+    and ranking a job table judges every job several times."""
+    return _Scale(prefs)
+
+
 def _workplaces(p: Place, mode: str) -> set[str]:
     """The ways of working a place is known to offer: the structured mode, else its text's
     remote/hybrid/onsite markers (none: unknown). Hybrid work is partly onsite, so a hybrid
@@ -717,7 +731,7 @@ def judge(
     evidence against it, its known workplace not among prefs.workplace included; an unknown
     place always keeps it.
     """
-    scale = _Scale(prefs)
+    scale = _scale(prefs)
     mode = workplace_key(workplace or "")
     codes = frozenset(c.strip().upper() for c in countries if c and c.strip())
     fill = ""  # country for places the text leaves unplaced

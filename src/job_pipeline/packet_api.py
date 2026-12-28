@@ -1240,8 +1240,6 @@ def _generate(
         if not isinstance(raw_questions, list):
             raise _BadRequest("questions must be a list")
         questions = [str(q).strip() for q in raw_questions if str(q).strip()]
-        if row.get("ai_rule"):
-            questions = []
 
         include_letter_opt = _bool(body, "include_letter", None)
         if include_letter_opt is None:
@@ -1282,7 +1280,7 @@ def _generate(
             if include_letter
             else ""
         )
-        answers_md = "" if row.get("ai_rule") else _format_answers_md(parsed.get("answers"))
+        answers_md = _format_answers_md(parsed.get("answers"))
         # Only a piece the request itself left out goes: one the reply lacks, or the job
         # doesn't ask for, stays as it was.
         no_letter = include_letter_opt is False
@@ -1419,8 +1417,7 @@ def answer_questions(
     form), a repeat in other case or punctuation counting once; only the new ones are sent to
     the person's AI, and the packet's answers file then holds every answer, the earlier ones
     byte for byte as they were. Replies with the packet's preview and the merged ``questions``.
-    Refused (409) for a posting with a rule on applicants using AI, and for a job already
-    applied to that has a packet."""
+    Refused (409) for a job already applied to that has a packet."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1436,12 +1433,6 @@ def answer_questions(
 
         with _open_db(root) as db:
             row = db.get(job_id)
-        if row.get("ai_rule"):
-            raise _Refusal(
-                HTTPStatus.CONFLICT,
-                "This posting has a rule on applicants using AI, so no answers were drafted.",
-                code="ai_rule",
-            )
         packet_dir = _packet_dir_for(root, row)
         _need_free(packet_dir, job_id, working)
         _need_unsent(packet_dir, row)

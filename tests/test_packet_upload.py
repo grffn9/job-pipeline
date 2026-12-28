@@ -680,12 +680,11 @@ def test_questions_need_text_a_list_and_the_accounts_own_ai(tmp_path):
     assert ai.calls == [] and not (folder / "applications").exists()
 
 
-def test_no_answers_are_drafted_for_a_posting_with_a_rule_against_ai(tmp_path):
+def test_answers_are_drafted_for_a_posting_with_a_rule_on_using_ai(tmp_path):
     folder, job_id = _setup_user(tmp_path, "alice", ai_rule="No AI use by applicants.")
     ai = questions_ai(("Q?", "A."))
     status, body = ask(folder, job_id, ai, ["Q?"])
-    assert status == HTTPStatus.CONFLICT and body["code"] == "ai_rule"
-    assert ai.calls == [] and not (folder / "applications").exists()
+    assert status == HTTPStatus.OK and len(ai.calls) == 1
 
 
 def test_one_users_questions_never_touch_anothers_packet(tmp_path):

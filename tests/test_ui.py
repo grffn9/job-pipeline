@@ -4302,18 +4302,20 @@ def test_the_review_offers_to_add_what_the_packet_lacks(site):
     ]
 
 
-def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
-    packet(site, letter=False, answers=False)
-    set_ai_rule(site, site.ids.ready, "Do not use AI to write your answers.")
+def test_the_review_shows_a_rule_on_using_ai_and_still_offers_essays(site):
+    folder = packet(site, letter=False, answers=False)
+    rule = "Do not use AI to write your answers."
+    set_ai_rule(site, site.ids.ready, rule)
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
-    assert [p["piece"] for p in data["addable"]] == ["letter", "references"]
-    packet(site)  # no more questions either
-    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
-    assert [p["piece"] for p in data["addable"]] == ["references"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
+    note = apply.rule_note(rule)
+    assert data["checks"].count(note) == 1
+    (folder / "notes.md").write_text(
+        f"## Review before you submit\n\n- {note}\n", encoding="utf-8"
+    )  # a build's own notes already show it: not twice
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["checks"] == [note]
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
-    status, _, data = post(site, "/api/review/add", body)
-    assert status == 409 and "rule on applicants using AI" in data["error"]
-    assert site.launch.calls == []
+    assert post(site, "/api/review/add", body)[0] == 202
 
 
 def test_the_review_asks_the_ai_to_add_a_piece_the_form_asks_for(site):
@@ -4490,14 +4492,12 @@ def test_form_check_suggests_nothing_the_packet_already_has():
     assert ui.form_check([Field("Resume", "file", True)], HAS_RESUME)["missing"] == []
 
 
-def test_form_check_never_suggests_essays_under_a_rule_on_using_ai():
-    got = ui.form_check(FORM, HAS_RESUME, "Do not use AI to write your answers.")
-    assert [m["piece"] for m in got["missing"]] == ["letter"]
-    assert "rule on applicants using AI" in got["message"]
+def test_form_check_shows_a_rule_on_using_ai_and_still_suggests_essays():
     on_form = [*FORM, Field("AI policy", "choice", True, "q9",
                             "Do not use AI tools to write your application.")]  # fmt: skip
     got = ui.form_check(on_form, HAS_RESUME)
-    assert got["rule"] and [m["piece"] for m in got["missing"]] == ["letter"]
+    assert [m["piece"] for m in got["missing"]] == ["letter", "answers"]
+    assert got["rule"] and got["message"].endswith(apply.rule_note(got["rule"]))
 
 
 def test_a_form_that_cant_be_read_says_so():
@@ -4541,12 +4541,6 @@ def test_form_check_says_when_the_essay_answers_answer_every_question():
     assert ui.form_check(FORM[1:3], with_answers(ANSWERED_Q1))["message"].endswith(
         "Your essay answers already answer its essay question."
     )
-
-
-def test_form_check_never_offers_more_questions_under_a_rule_on_using_ai():
-    got = ui.form_check(FORM, with_answers(ANSWERED_Q1), "Do not use AI to write your answers.")
-    assert got["missing"] == []
-    assert "rule on applicants using AI" in got["message"]
 
 
 def test_form_check_leaves_essays_alone_when_answers_md_cant_be_read():
@@ -4612,16 +4606,16 @@ def test_check_the_form_again_suggests_what_the_packet_lacks(site):
     assert site.launch.calls == []  # a read of the form: no run, no agent
 
 
-def test_a_rule_the_form_shows_is_recorded_and_its_essays_not_offered(site):
+def test_a_rule_the_form_shows_is_recorded_and_its_essays_still_offered(site):
     packet(site, letter=False, answers=False)
     rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
     site.ws.read_form = FakeForm([*FORM, rule])
     data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
-    assert [p["piece"] for p in data["addable"]] == ["letter", "references"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers", "references"]
     with site.ws.open_db() as db:
         assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
-    assert post(site, "/api/review/add", body)[0] == 409
+    assert post(site, "/api/review/add", body)[0] == 202
 
 
 def test_the_form_check_backs_up_the_database_before_it_saves_a_rule(site):
@@ -4748,7 +4742,7 @@ def test_once_the_browser_read_is_done_the_check_marks_what_the_form_asks(site):
     agent_fill.save_form(kept, [*FORM, rule], url="https://apply.example/4")
     data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
     assert (data["read"], data["source"]) == (True, "browser")
-    assert [m["piece"] for m in data["missing"]] == ["letter"]  # no essays under the rule
+    assert [m["piece"] for m in data["missing"]] == ["letter", "answers"]
     assert data["missing"][0]["details"] == "Address it to the hiring team."
     assert data["browser"] is True  # it may be read again
     with site.ws.open_db() as db:
