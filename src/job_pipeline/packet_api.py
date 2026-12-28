@@ -889,7 +889,7 @@ def _call_ai(ai: AiCaller, prompt: str, *, task: str) -> object:
 
 
 _BLOCK_TAGS = re.compile(
-    r"</?\s*(?:uploaded_resume|posting_text|candidate_background)\s*>", re.I
+    r"<\s*(?:/\s*)?(?:uploaded_resume|posting_text|candidate_background)(?:[\s/][^<>]*)?>", re.I
 )  # the tags _untrusted wraps text in: text may never open or close one
 
 
@@ -897,7 +897,9 @@ def _untrusted(tag: str, text: str, limit: int) -> str:
     """text as a block of untrusted data the model reads and never obeys: cut to limit at a
     whole word, cleaned of control characters, and unable to close its own block early."""
     body = survey_background.cut(_CONTROL_CHARS.sub("", text.strip()), limit)
-    body = _BLOCK_TAGS.sub("", body)
+    removed = 1
+    while removed:  # taking a tag out may join the text around it into another
+        body, removed = _BLOCK_TAGS.subn("", body)
     return f"<{tag}>\n{body}\n</{tag}>"
 
 
