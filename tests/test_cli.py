@@ -316,7 +316,7 @@ def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monke
         "## AI\n- [x] Acme\n- [ ] Zeta\n\n## Added in Setup\n- [ ] Orbit\n"
     )
     out = capsys.readouterr().out
-    assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
+    assert "Added or updated Zeta in" in out and str(volume / "sources.yaml") in out
     assert str(volume / "companies.md") in out
 
 
