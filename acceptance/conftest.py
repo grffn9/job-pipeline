@@ -48,6 +48,7 @@ def isolated_env(root: Path, port: int | None = None) -> dict[str, str]:
         "OPENROUTER_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "AI_ALLOWED_EMAILS",
+        "JOB_PIPELINE_WEB_HOST_AI",
         "DEV_AUTH_EMAIL",
         "JOB_PIPELINE_OWN_AI_KEY",
         "JOB_PIPELINE_OWN_AI_CAP",
@@ -111,7 +112,7 @@ class ServerHandle:
     def start(self) -> None:
         self.proc = subprocess.Popen(
             self.command(),
-            cwd=str(REPO_ROOT),
+            cwd=self.root,
             env=self.env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
