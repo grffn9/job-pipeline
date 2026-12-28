@@ -3,9 +3,9 @@
 How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
-   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Phenom, Google). Big boards are
+   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Phenom, Google, Apple). Big boards are
    searched with AI/ML keywords instead of listed in full. Companies with no public API
-   (Apple, Meta, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
+   (Meta, Microsoft, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
    hybrid, onsite), countries and pay come from the board's own fields when it has them.
 2. **Prefilter** titles with broad regexes (AI/ML/FDE terms; drops senior, staff, lead,
    manager, intern and co-op titles). At AI-native companies every engineering title passes.
@@ -42,7 +42,7 @@ How `scan` decides, per company:
    JavaScript) counts against a job only when an AI found it; one its own job board just listed
    stays, as long as its link still points at that posting. When several postings were merged,
    the next one with a working link takes a dead one's place. Online discovery checks the jobs
-   it finds the same way. A Workday posting whose text the scan just read isn't opened again.
+   it finds the same way. A Workday or Apple posting whose text the scan just read isn't opened again.
    Links of jobs already in the database, and of those you add yourself,
    aren't checked.
 7. **Enrich** matches: required documents and essays from the job board's application form
