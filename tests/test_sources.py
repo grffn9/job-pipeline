@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from job_pipeline import posting
 from job_pipeline.comp import Pay
 from job_pipeline.forms import Field
 from job_pipeline.http import FetchError
@@ -24,6 +25,7 @@ from job_pipeline.sources import (
     oracle_hcm,
     parse_board,
     parse_link,
+    phenom,
     smartrecruiters,
     workable,
     workday,
@@ -904,6 +906,153 @@ def test_ibm_links(url, job_id):
     assert (found and (found.source, found.job_id)) == (job_id and ("ibm", job_id))
 
 
+# ---------------------------------------------------------------- phenom
+
+PHENOM = {"host": "careers.acme.example", "path": "us/en"}
+
+
+def phenom_row(number="R100", **kw):
+    return {
+        "jobId": number,
+        "title": "AI Engineer",
+        "location": "Springfield, Ohio, United States of America",
+        "multi_location": ["Springfield, Ohio, United States of America"],
+        "applyUrl": f"https://acme.wd5.myworkdayjobs.com/Acme/job/{number}/apply",
+        **kw,
+    }
+
+
+def phenom_reply(total, *rows):
+    return {"refineSearch": {"status": 200, "totalHits": total, "data": {"jobs": list(rows)}}}
+
+
+def phenom_page(**kw):
+    record = phenom_row(description="<p>Build models.</p><p>Needs 2 years.</p>", **kw)
+    data = json.dumps({"jobDetail": {"data": {"job": record}}})
+    return f"<script>var phApp = phApp || {{}}; phApp.ddo = {data}; phApp.x = {{}};</script>"
+
+
+def test_phenom_lists_again_until_it_has_every_posting(monkeypatch):
+    monkeypatch.setattr(phenom, "PAGE", 2)
+    r1, r2, r3 = map(phenom_row, ("R1", "R2", "R3"))
+    fake = FakeHTTP(phenom_reply(3, r1, r2), phenom_reply(3, r2),  # R3 slipped between pages
+                    phenom_reply(3, r3, r1), phenom_reply(3, r2))  # fmt: skip
+    monkeypatch.setattr(phenom, "post_json", fake)
+    jobs = phenom.fetch(PHENOM, ["ignored"])
+    assert [j.job_id for j in jobs] == [f"phenom:careers.acme.example:R{n}" for n in (1, 2, 3)]
+    assert [body["from"] for _, body in fake.calls] == [0, 2, 0, 2]
+    assert (fake.calls[0][1]["lang"], fake.calls[0][1]["country"]) == ("en_us", "us")
+    assert jobs[0].url == "https://careers.acme.example/us/en/job/R1"  # never the apply link
+    assert jobs[0].countries == ["US"] and not jobs[0].description
+
+
+def test_phenom_never_passes_off_part_of_a_listing_as_all_of_it(monkeypatch):
+    short = [phenom_reply(40, phenom_row())] * phenom.MAX_PASSES
+    monkeypatch.setattr(phenom, "post_json", FakeHTTP(*short))
+    with pytest.raises(FetchError, match="only 1 of its 40"):
+        phenom.fetch(PHENOM, [])
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{}, [], {"refineSearch": {"status": 500}}, {"refineSearch": {"totalHits": 1, "data": None}},
+     {"refineSearch": {"totalHits": None, "data": {"jobs": []}}}],
+)  # fmt: skip
+def test_phenom_a_changed_search_is_an_error_not_no_jobs(monkeypatch, reply):
+    monkeypatch.setattr(phenom, "post_json", FakeHTTP(reply))
+    with pytest.raises(FetchError):
+        phenom.fetch(PHENOM, [])
+
+
+def test_phenom_a_site_with_no_openings_lists_none(monkeypatch):
+    monkeypatch.setattr(phenom, "post_json", FakeHTTP(phenom_reply(0)))
+    assert phenom.fetch(PHENOM, []) == []
+
+
+def test_phenom_keeps_every_place_and_states_countries_only_when_all_are_known(monkeypatch):
+    abroad = phenom_row("R1", multi_location=["Austin, Texas, United States", "Berlin, Germany"])
+    unknown = phenom_row("R2", multi_location=["Austin, Texas, United States", "Client site"])
+    monkeypatch.setattr(phenom, "post_json", FakeHTTP(phenom_reply(2, abroad, unknown)))
+    first, second = phenom.fetch(PHENOM, [])
+    assert (first.location, first.extra_locations) == (
+        "Austin, Texas, United States", ["Berlin, Germany"])  # fmt: skip
+    assert first.countries == ["US", "DE"] and second.countries == []
+
+
+@pytest.mark.parametrize(
+    ("fields", "workplace"),
+    [
+        ({"workLocationType": "Onsite"}, "onsite"),
+        ({"physicalLocation": "Full-time onsite"}, "onsite"),
+        ({"physicalLocation": "Hybrid"}, "hybrid"),
+        ({"physicalLocation": "Hybrid or remote"}, ""),
+        ({}, ""),
+    ],
+)
+def test_phenom_describe_reads_the_posting_from_its_page(monkeypatch, fields, workplace):
+    places = [{"location": "Austin, Texas, United States"}, {"location": "Akron, Ohio"}]
+    page = phenom_page(multi_location=places, recruitingCoordinatorEmail="pat@acme.example",
+                       **fields)  # fmt: skip
+    asked = []
+    monkeypatch.setattr(phenom, "get_text", lambda url: asked.append(url) or page)
+    job = Job("Acme", "", "", source="phenom", job_id="phenom:careers.acme.example:R100")
+    text = phenom.describe(job, PHENOM)
+    assert "Build models." in text and "Needs 2 years." in text
+    assert asked == ["https://careers.acme.example/us/en/job/R100"]
+    assert (job.title, job.workplace) == ("AI Engineer", workplace)
+    assert [job.location, *job.extra_locations] == ["Austin, Texas, United States", "Akron, Ohio"]
+    assert "pat@" not in repr(job) and "myworkdayjobs" not in repr(job)
+
+
+def test_phenom_tells_a_closed_posting_from_a_changed_site(monkeypatch):
+    job = Job("Acme", "AI Engineer", "", source="phenom", job_id="phenom:careers.acme.example:R100")
+
+    def answers(status):
+        def get(url):
+            raise FetchError(f"HTTP {status}", status)
+
+        monkeypatch.setattr(phenom, "get_text", get)
+
+    answers(410)
+    assert phenom.describe(job, PHENOM) == ""
+    answers(503)
+    with pytest.raises(FetchError):
+        phenom.describe(job, PHENOM)
+    for page in ("<h1>Welcome</h1>", "phApp.ddo = {}", "phApp.ddo = {broken"):
+        monkeypatch.setattr(phenom, "get_text", lambda url, page=page: page)
+        with pytest.raises(FetchError):
+            phenom.describe(job, PHENOM)
+
+
+@pytest.mark.parametrize(
+    ("url", "path", "number"),
+    [
+        ("https://careers.acme.example/us/en/job/R100/AI-Engineer", "us/en", "R100"),
+        ("https://careers.acme.example/global/en/job/130BR", "global/en", "130BR"),
+        ("https://careers.acme.example/us/en/job", None, None),
+        ("https://careers.acme.example/us/en/jobs/R100", None, None),
+        ("https://careers.acme.example/careers/en/job/R100", None, None),
+        ("https://careers.acme.example/us/en/job/..%2Fx", None, None),
+    ],
+)
+def test_phenom_links(url, path, number):
+    found = parse_link(url)
+    if number is None:
+        assert found is None
+    else:
+        assert found.params == {"host": "careers.acme.example", "path": path}
+        assert found.job_id == f"phenom:careers.acme.example:{number}"
+
+
+def test_phenom_board_link_is_the_companys_own_site_only():
+    url = "https://careers.acme.example/us/en/search-results?keywords=ai"
+    assert parse_board(url).params == PHENOM
+    assert parse_board("https://careers.acme.example/us/en") is None
+    link = "https://careers.acme.com/us/en/job/R100"
+    assert posting.ats_matches_company(link, "Acme")
+    assert not posting.ats_matches_company(link, "Globex")
+
+
 # ---------------------------------------------------------------- oracle hcm
 
 
@@ -1672,5 +1821,6 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
         "oracle_hcm",
         "amazon",
         "ibm",
+        "phenom",
         "google",
     }

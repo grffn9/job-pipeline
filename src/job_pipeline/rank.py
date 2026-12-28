@@ -28,6 +28,7 @@ _SOURCE_EFFORT = {
     "oracle_hcm": 1,
     "amazon": 1,
     "ibm": 1,
+    "phenom": 1,
     "google": 1,
     "llm": 1,
     "manual": 1,
