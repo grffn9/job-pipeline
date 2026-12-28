@@ -3,9 +3,9 @@
 How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
-   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM). Big boards are
+   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon, IBM, Meta). Big boards are
    searched with AI/ML keywords instead of listed in full. Companies with no public API
-   (Google, Apple, Meta, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
+   (Google, Apple, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
    hybrid, onsite), countries and pay come from the board's own fields when it has them.
 2. **Prefilter** titles with broad regexes (AI/ML/FDE terms; drops senior, staff, lead,
    manager, intern and co-op titles). At AI-native companies every engineering title passes.
@@ -68,6 +68,13 @@ a refused request again after 3 seconds, waiting longer (up to a minute) only wh
 come in a row. After six for one request it stops trying the site, but for one request a minute,
 until the site answers again. A large Workday company can
 take a few minutes.
+
+Meta's site lists its postings by id alone, so each posting's page has to be read to know its
+title. What a scan reads is kept in `runs/postings/meta.json`, shared by every account
+(`JOB_PIPELINE_POSTINGS`), and later scans read only the new ones, plus up to 100 a scan that were
+last read over 14 days ago. The first scan takes about 20 minutes, and one that is stopped carries
+on where it was. When a few pages can't be read, the company's result says it is partial and it
+isn't ticked; a refusal, a login page or a changed site fails the scan of that company.
 
 ## AI models
 

@@ -331,6 +331,8 @@ def company_name_from_url(url: str) -> str:
         return "Amazon"
     if board is not None and board.source == "ibm":
         return "IBM"
+    if board is not None and board.source == "meta":
+        return "Meta"
     if board is not None and (key := _BOARD_NAME_KEYS.get(board.source)):
         val = str(board.params.get(key) or "")
         label = val.split(".", 1)[0] if key == "domain" else val

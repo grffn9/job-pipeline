@@ -1511,4 +1511,12 @@ def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
     from job_pipeline.sources import registry
 
     without = {name for name, src in registry().items() if src.apply_page is None}
-    assert without == {"workday", "smartrecruiters", "eightfold", "oracle_hcm", "amazon", "ibm"}
+    assert without == {
+        "workday",
+        "smartrecruiters",
+        "eightfold",
+        "oracle_hcm",
+        "amazon",
+        "ibm",
+        "meta",
+    }

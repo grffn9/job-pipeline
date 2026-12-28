@@ -26,6 +26,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
 ## Layout
 
 - `src/job_pipeline/sources/` — one module per job-board API; register new ones in `sources/__init__.py`.
+  A fetch that couldn't read all its board lists returns a `sources.Listing` saying so
+  (`scan.Result.partial`, shown with the outcome; such a scan is never ticked). `posting_cache.py`
+  keeps the postings of a board read a page at a time (`sources/meta.py`) in `cli.postings_folder()`,
+  which every account shares.
 - `match.py` regex prefilter and clearance rules, `llm.py` the AI prompts (classification/
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
@@ -60,7 +64,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   redirect and what each name resolves to included; raw spaces and accents after the host are
   percent-encoded first, as a browser does; `http.SPACED_HOSTS` are asked at a set pace across
   threads, a 429 is tried again after a pause that grows only while they come in a row,
-  `BLOCKED_PAUSES`, never working around a browser check), entered and edited links are refused by it,
+  `BLOCKED_PAUSES`, never working around a browser check, and `http.AT_ONCE` caps the requests a site has open), entered and edited links are refused by it,
   and a test with its own server on localhost takes the `localhost_is_public` fixture,
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
