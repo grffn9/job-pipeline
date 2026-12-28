@@ -62,9 +62,11 @@ How `scan` decides, per company:
    (same URL, a known variant, same title, or a near-duplicate title) is folded into its row
    instead of added again. The company is ticked in `companies.md` so the next run skips it.
 
-Workday sites answer a quick run of requests with HTTP 429 and a browser check. The scan never
-tries to pass that check: it asks each Workday site at most once every 1.5 seconds, and after a
-429 it leaves the site alone for 15 to 60 seconds before trying again. A large Workday company can
+Workday sites answer some requests with HTTP 429 and a browser check, often at random. The scan
+never tries to pass that check: it asks each Workday site at most once every 1.5 seconds, and tries
+a refused request again after 3 seconds, waiting longer (up to a minute) only while the refusals
+come in a row. After six for one request it stops trying the site, but for one request a minute,
+until the site answers again. A large Workday company can
 take a few minutes.
 
 ## AI models

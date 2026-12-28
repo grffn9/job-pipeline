@@ -36,13 +36,15 @@ _UNENCODED = re.compile(r"[ \u00a0-\U0010ffff]+")
 _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: worth another try
 
 
-# Hosts that answer a quick run of requests with HTTP 429 and a browser check nothing here should
-# try to pass: seconds between two requests to one of them, whichever threads make them. Workday
-# blocked a site's scan several times within 55-70 requests at full speed; at this pace, at most
-# once in 77, and it answered again after BLOCKED_PAUSE.
+# Hosts that answer some requests with HTTP 429 and a browser check nothing here should try to
+# pass: seconds between two requests to one of them, whichever threads make them. Workday did so
+# to 14 of 91 postings read one at a time, at random: the same address mostly answered a second
+# or two later. So a lone 429 costs a short wait, and only a run of them holds the site for long.
 SPACED_HOSTS = {"myworkdayjobs.com": 1.5}
-BLOCKED_PAUSE = 15.0  # seconds every request to a spaced host waits after its first 429 ...
-LONGEST_PAUSE = 60.0  # ... and the most it waits, whatever its Retry-After says
+# Seconds every request to a spaced host waits after its first 429 in a row, its second, ...
+BLOCKED_PAUSES = (3.0, 6.0, 15.0, 30.0, 60.0)
+LONGEST_PAUSE = 60.0  # the most it waits, whatever its Retry-After says
+BLOCKED_TRIES = 6  # tries a request to a spaced host gets while the answer is 429
 
 
 class _Spacing:
@@ -51,14 +53,17 @@ class _Spacing:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._next: dict[str, float] = {}  # when a host may be asked again
+        self._row: dict[str, int] = {}  # 429s in a row from a host, over all its requests
+        self._shut: set[str] = set()  # hosts a request gave up on, until one answers again
 
     @staticmethod
     def _gap(host: str) -> float:
         ends = (g for end, g in SPACED_HOSTS.items() if host == end or host.endswith("." + end))
         return next(ends, 0.0)
 
-    def wait(self, url: str) -> None:
-        """Return once it is this request's turn to ask url's host."""
+    def wait(self, url: str) -> bool:
+        """Return once it is this request's turn to ask url's host: True, or at once False when
+        the host is shut and still held, so there is no use asking."""
         host = _host(url)
         gap = self._gap(host)
         while gap:
@@ -67,21 +72,44 @@ class _Spacing:
                 due = self._next.get(host, 0.0)
                 if due <= now:
                     self._next[host] = now + gap
-                    return
+                    return True
+                if host in self._shut:
+                    return False
             time.sleep(due - now)  # then look again: a 429 may have moved it meanwhile
+        return True
 
-    def blocked(self, url: str, attempt: int, retry_after: str | None) -> bool:
-        """Hold every request to url's host after a 429, longer at each attempt; False for a
+    def blocked(self, url: str, retry_after: str | None) -> bool:
+        """Hold every request to url's host after a 429, longer for each in a row; False for a
         host that isn't spaced."""
         host = _host(url)
         if not self._gap(host):
             return False
         asked = (retry_after or "").strip()
         seconds = float(asked) if asked.isdecimal() else 0.0
-        pause = min(max(seconds, BLOCKED_PAUSE * (attempt + 1)), LONGEST_PAUSE)
         with self._lock:
+            row = self._row[host] = self._row.get(host, 0) + 1
+            pause = BLOCKED_PAUSES[min(row, len(BLOCKED_PAUSES)) - 1]
+            pause = min(max(seconds, pause), LONGEST_PAUSE)
             self._next[host] = max(self._next.get(host, 0.0), time.monotonic() + pause)
         return True
+
+    def try_again(self, url: str, tries: int) -> bool:
+        """Whether a request to a spaced host answered 429 on each of its tries gets another. Once
+        one has used them all the site is shut until it answers: one request asks it after each
+        hold and the rest fail at once, so a site that blocks everything doesn't keep a scan
+        waiting at every posting."""
+        host = _host(url)
+        with self._lock:
+            if tries >= BLOCKED_TRIES:
+                self._shut.add(host)
+            return host not in self._shut
+
+    def answered(self, url: str) -> None:
+        """url's host answered with something other than a 429: it isn't blocking."""
+        host = _host(url)
+        with self._lock:
+            self._row.pop(host, None)
+            self._shut.discard(host)
 
 
 def _host(url: str) -> str:
@@ -212,25 +240,31 @@ def _reply(
     hdrs.update(headers or {})
     address = _encoded(url)
     last: Exception | None = None
-    for attempt in range(retries):
+    attempt = blocks = 0  # tries that failed, and those a spaced host answered with a 429
+    while attempt < retries:
         req = urllib.request.Request(address, data=data, headers=hdrs, method=method)
         try:
             _require_public(address)
-            _spacing.wait(address)
+            if not _spacing.wait(address):
+                raise FetchError(f"HTTP 429 for {url}", 429)
             with _opener().open(req, timeout=timeout) as resp:
+                _spacing.answered(address)
                 body = _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
                 return body, resp.geturl()
         except addresses.NotPublicError as e:
             raise FetchError(f"Refused {url}: {e}") from e
         except urllib.error.HTTPError as e:
             last = e
-            held = e.code == 429 and _spacing.blocked(
-                address, attempt, e.headers.get("Retry-After") if e.headers else None
-            )
+            if e.code != 429:
+                _spacing.answered(address)
+            elif _spacing.blocked(address, e.headers.get("Retry-After") if e.headers else None):
+                blocks += 1
+                if _spacing.try_again(address, blocks):
+                    continue  # the next try waits its turn, as every other request there does
+                raise FetchError(f"HTTP 429 for {url}", 429) from e
             if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
-                if held:  # the next try waits its turn, as every other request there does
-                    continue
-                time.sleep(2 * (attempt + 1))
+                attempt += 1
+                time.sleep(2 * attempt)
                 continue
             raise FetchError(f"HTTP {e.code} for {url}", e.code) from e
         except (
@@ -241,8 +275,9 @@ def _reply(
             *_BAD_GZIP,
         ) as e:
             last = e
-            if attempt < retries - 1:
-                time.sleep(2 * (attempt + 1))
+            attempt += 1
+            if attempt < retries:
+                time.sleep(2 * attempt)
                 continue
         # Must follow the clause above: RemoteDisconnected is a BadStatusLine and a ConnectionError,
         # and a hang-up is worth retrying. The name alone, as these carry raw server bytes.
