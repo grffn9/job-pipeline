@@ -2903,6 +2903,13 @@ def test_saving_a_column_layout_is_returned_by_jobs(site):
     assert jobs_layout(site) == body
 
 
+def test_saved_widths_and_heights_are_returned_by_jobs(site):
+    body = {"order": [], "hidden": [], "widths": {"actions": 170}, "heights": {"3": 90}}
+    status, _, data = post(site, "/api/columns", body)
+    assert status == 200 and data == {"layout": body}
+    assert jobs_layout(site) == body
+
+
 def test_the_jobs_sort_is_saved_with_the_layout_until_it_is_cleared(site):
     body = {"order": [], "hidden": [], "sort": {"key": "company", "dir": -1}}
     status, _, data = post(site, "/api/columns", body)
@@ -2933,6 +2940,8 @@ def test_an_unreadable_saved_layout_still_shows_the_jobs(site, text):
         {"order": [], "hidden": "url"},
         {"order": [1], "hidden": []},
         {"order": [], "hidden": [None]},
+        {"order": [], "hidden": [], "widths": ["pay"]},
+        {"order": [], "hidden": [], "heights": {"3": "tall"}},
         {"order": [], "hidden": [], "sort": "company"},
         {"order": [], "hidden": [], "sort": {"key": 1, "dir": 1}},
         {"order": [], "hidden": [], "sort": {"key": "company", "dir": 2}},
@@ -8571,6 +8580,151 @@ def test_dragging_a_header_puts_its_column_between_two_others(site, browser):
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert header_keys(page) == shown
+
+
+def size_of(page, selector: str) -> dict:
+    return page.locator(selector).bounding_box()
+
+
+def drag_edge(page, handle: str, dx: int = 0, dy: int = 0) -> None:
+    """Drag a column's or row's resize handle with the mouse."""
+    page.locator(handle).scroll_into_view_if_needed()
+    box = size_of(page, handle)
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + dx / 2, y + dy / 2)
+    page.mouse.move(x + dx, y + dy)
+    page.mouse.up()
+
+
+APPLY_HEAD = "#grid thead th.sticky-2"
+
+
+def test_dragging_a_columns_edge_resizes_it_and_is_remembered(site, browser):
+    page = jobs_page(site, browser)
+    order = header_keys(page)
+    title = "#grid th[data-key='title']"
+    apply_was, title_was = size_of(page, APPLY_HEAD)["width"], size_of(page, title)["width"]
+    drag_edge(page, f"{APPLY_HEAD} .col-resize", dx=-150)
+    drag_edge(page, f"{title} .col-resize", dx=60)
+
+    def resized():
+        assert size_of(page, APPLY_HEAD)["width"] == pytest.approx(apply_was - 150, abs=2)
+        assert size_of(page, "#grid tbody td.actions >> nth=0")["width"] == pytest.approx(
+            apply_was - 150, abs=2
+        )
+        assert size_of(page, title)["width"] == pytest.approx(title_was + 60, abs=2)
+
+    resized()
+    assert header_keys(page) == order  # not dragged onto another column, nor sorted by
+    assert page.get_attribute(title, "aria-sort") == "none"
+    wait_for(lambda: set(saved_layout(site).get("widths", {})) == {"actions", "title"})
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    resized()
+    column_item(page, "title", "Reset columns")
+    assert size_of(page, APPLY_HEAD)["width"] == pytest.approx(apply_was, abs=2)
+    wait_for(lambda: saved_layout(site) == {"order": [], "hidden": []})
+
+
+def test_double_clicking_a_columns_edge_fits_it_to_its_contents(site, browser):
+    page = jobs_page(site, browser)
+    drag_edge(page, f"{APPLY_HEAD} .col-resize", dx=200)
+    wide = size_of(page, APPLY_HEAD)["width"]
+    page.dblclick(f"{APPLY_HEAD} .col-resize")
+    fitted = size_of(page, APPLY_HEAD)["width"]
+    assert fitted < wide
+    drag_edge(page, f"{APPLY_HEAD} .col-resize", dx=-200)
+    assert size_of(page, APPLY_HEAD)["width"] < fitted
+    page.dblclick(f"{APPLY_HEAD} .col-resize")
+    assert size_of(page, APPLY_HEAD)["width"] == pytest.approx(fitted, abs=2)
+    cut = page.eval_on_selector_all(
+        "#grid td.actions", "tds => tds.filter(t => t.scrollWidth > t.clientWidth).length"
+    )
+    assert cut == 0  # every row's buttons show whole
+
+
+def test_the_apply_column_resizes_from_the_keyboard(site, browser):
+    page = jobs_page(site, browser)
+    before = size_of(page, APPLY_HEAD)["width"]
+    page.focus(f"{APPLY_HEAD} .col-resize")
+    page.keyboard.press("ArrowLeft")
+    page.keyboard.press("ArrowLeft")
+    assert size_of(page, APPLY_HEAD)["width"] == pytest.approx(before - 20, abs=2)
+
+
+def test_the_column_menu_sets_a_width_in_pixels(site, browser):
+    page = jobs_page(site, browser)
+    page.once("dialog", lambda dialog: dialog.accept("222"))
+    column_item(page, "company", "Column width…")
+    assert size_of(page, "#grid th[data-key='company']")["width"] == pytest.approx(222, abs=2)
+    page.once("dialog", lambda dialog: dialog.accept("wide"))
+    column_item(page, "company", "Column width…")
+    assert size_of(page, "#grid th[data-key='company']")["width"] == pytest.approx(222, abs=2)
+    column_item(page, "company", "Fit to contents")
+    assert size_of(page, "#grid th[data-key='company']")["width"] < 222
+
+
+def row_height(page, job_id: int) -> float:
+    return size_of(page, f"#grid tr[data-id='{job_id}']")["height"]
+
+
+def test_dragging_a_rows_edge_resizes_it_wraps_its_text_and_is_remembered(site, browser):
+    long = "met them at a fair and they asked me to write again in the spring " * 5
+    post(site, "/api/update", {"id": site.ids.ml, "notes": long})
+    page = jobs_page(site, browser)
+    ids = row_ids(page)
+    ml, other = site.ids.ml, next(i for i in ids if i != site.ids.ml)
+    was = row_height(page, ml)
+    drag_edge(page, f"#grid tr[data-id='{ml}'] .row-resize", dy=40)
+    assert row_height(page, ml) == pytest.approx(was + 40, abs=2)
+    assert row_height(page, other) == pytest.approx(was, abs=2)
+    assert size_of(page, f"#grid tr[data-id='{ml}'] td.c-notes .cell-text")["height"] > 40
+    assert row_ids(page) == ids  # not moved
+    wait_for(lambda: list(saved_layout(site).get("heights", {})) == [str(ml)])
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert row_height(page, ml) == pytest.approx(was + 40, abs=2)
+    drag_edge(page, f"#grid tr[data-id='{ml}'] .row-resize", dy=-200)
+    assert row_height(page, ml) == pytest.approx(26, abs=2)  # as short as a row gets
+    page.dblclick(f"#grid tr[data-id='{ml}'] .row-resize")
+    assert row_height(page, ml) == pytest.approx(was, abs=2)
+    wait_for(lambda: "heights" not in saved_layout(site))
+
+
+def test_resizing_a_ticked_row_resizes_every_ticked_row(site, browser):
+    page = jobs_page(site, browser)
+    ids = row_ids(page)
+    was = row_height(page, ids[0])
+    for i in ids[:2]:
+        page.check(f"#grid tr[data-id='{i}'] .sticky-1 input")
+    drag_edge(page, f"#grid tr[data-id='{ids[0]}'] .row-resize", dy=30)
+    heights = [row_height(page, i) for i in ids[:3]]
+    assert heights == pytest.approx([was + 30, was + 30, was], abs=2)
+
+
+def test_alt_shift_and_an_arrow_resize_the_selected_row(site, browser):
+    page = jobs_page(site, browser)
+    ids = row_ids(page)
+    was = row_height(page, ids[0])
+    page.click(f"#grid tr[data-id='{ids[0]}'] td.c-company")
+    page.keyboard.press("Alt+Shift+ArrowDown")
+    assert row_height(page, ids[0]) == pytest.approx(was + 10, abs=2)
+    page.keyboard.press("Alt+Shift+ArrowUp")
+    assert row_height(page, ids[0]) == pytest.approx(was, abs=2)
+    assert row_ids(page) == ids
+
+
+def test_a_cell_of_a_resized_row_is_still_edited_in_place(site, browser):
+    page = jobs_page(site, browser)
+    drag_edge(page, f"#grid tr[data-id='{site.ids.ml}'] .row-resize", dy=40)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-notes"
+    page.dblclick(cell)
+    page.fill(f"{cell} input", "called Jane")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"{cell}:not(:has(input))")
+    assert page.inner_text(cell) == "called Jane"
 
 
 def test_dragging_a_header_marks_the_edge_its_column_would_go_in_at(site, browser):

@@ -7,6 +7,7 @@ import pytest
 
 from job_pipeline import file_retry
 from job_pipeline.column_prefs import ColumnPrefs
+from job_pipeline.onboarding import SurveyError
 
 LAYOUT = {"order": ["company", "title"], "hidden": ["pay"]}
 
@@ -52,6 +53,48 @@ def test_a_reset_windows_refuses_while_the_layout_is_read_is_tried_again(prefs, 
     prefs.save([], [])
     assert refused
     assert not prefs.path.exists()
+
+
+SIZES = {"widths": {"actions": 170, "pay": 240}, "heights": {"7": 80}}
+
+
+def test_widths_and_heights_are_kept_with_the_layout(prefs):
+    assert prefs.save(**LAYOUT, **SIZES) == LAYOUT | SIZES
+    assert prefs.load() == LAYOUT | SIZES
+
+
+def test_a_save_without_sizes_keeps_the_ones_there(prefs):
+    prefs.save(**LAYOUT, **SIZES)
+    prefs.save(["title"], [])  # a column moved or hidden
+    assert prefs.load() == {"order": ["title"], "hidden": []} | SIZES
+    prefs.save([], [], widths={})  # Reset columns: the row heights stay
+    assert prefs.load() == {"order": [], "hidden": [], "heights": SIZES["heights"]}
+    prefs.save([], [], heights={})
+    assert not prefs.path.exists()
+
+
+@pytest.mark.parametrize(
+    "sizes", [[], {"pay": "9"}, {"pay": True}, {"pay": 0}, {"pay": 5000}, {"pay": 1.5}]
+)
+@pytest.mark.parametrize("kind", ["widths", "heights"])
+def test_a_size_that_is_not_a_number_of_pixels_is_refused(prefs, kind, sizes):
+    with pytest.raises(SurveyError):
+        prefs.save([], [], **{kind: sizes})
+    assert prefs.load() == LAYOUT
+
+
+def test_broken_sizes_in_the_file_are_left_out(prefs):
+    saved = LAYOUT | {"widths": {"pay": "wide", "title": 90}, "heights": [1]}
+    prefs.path.write_text(json.dumps(saved), encoding="utf-8")
+    assert prefs.load() == LAYOUT | {"widths": {"title": 90}}
+
+
+def test_a_sort_and_the_sizes_are_saved_side_by_side(prefs):
+    sort = {"key": "pay", "dir": -1}
+    prefs.save(**LAYOUT, sort=sort, **SIZES)
+    assert prefs.load() == LAYOUT | SIZES | {"sort": sort}
+    prefs.save(**LAYOUT)  # the sort cleared
+    assert prefs.load() == LAYOUT | SIZES
 
 
 def test_a_broken_saved_sort_is_left_out_and_the_columns_kept(prefs):

@@ -2004,7 +2004,7 @@ class Workspace:
     # Where the browser agent's reads of forms the board can't serve go, and their runs'
     # flags; None: this server can't run the browser agent (agent_fill.unavailable).
     browser_forms: BrowserForms | None = None
-    # The Jobs table's saved column order and hidden columns; None: kept with its survey.
+    # The Jobs table's saved column order, hidden columns and sizes; None: kept with its survey.
     columns: ColumnPrefs | None = None
     # Server sources.yaml (read-only base) and optional test/discovery seams.
     sources: Callable[[], Mapping[str, Mapping]] = lambda: {}
@@ -4877,11 +4877,11 @@ class Handler(BaseHTTPRequestHandler):
         """Save the Jobs table's column order, hidden columns and sort for the signed-in account:
         {"order": [column key, ..., left to right], "hidden": [column key, ...], "sort": {"key":
         column key, "dir": 1 | -1}}; [] for either list resets it to the server's own order, and
-        no sort means the jobs aren't sorted by a column (ColumnPrefs.save)."""
-        order = body.get("order") if isinstance(body, dict) else None
-        hidden = body.get("hidden") if isinstance(body, dict) else None
-        sort = body.get("sort") if isinstance(body, dict) else None
-        return {"layout": self._ws().columns.save(order, hidden, sort)}
+        no sort means the jobs aren't sorted by a column. "widths" ({column key: pixels}) and
+        "heights" ({job id: pixels}) are kept as they are when left out (ColumnPrefs.save)."""
+        body = body if isinstance(body, dict) else {}
+        keys = ("order", "hidden", "sort", "widths", "heights")
+        return {"layout": self._ws().columns.save(*(body.get(k) for k in keys))}
 
     def _validate_manual_url(self, body) -> str:
         """Validate and resolve a manual job's URL before profile-completion gating.

@@ -30,8 +30,14 @@ The page has three tabs:
   status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
   left or right, show a hidden column again or reset the columns; or drag a header onto the left or
   right half of another to put its column on that side; the others move over and keep their order.
-  The columns you hide and their order are kept with your account (so on any
-  computer) until Reset columns puts them back. Click a cell to read all of
+  Resize the table as in a spreadsheet: drag the right edge of a column's header
+  (Apply's too) to make it narrower or wider, or double-click that edge to fit its contents; a
+  column's menu has Fit to contents and Column width… as well. Drag the bottom edge of a row's
+  number to change its height, and its text wraps onto the lines that fit; dragging a ticked row
+  resizes every ticked row, a double-click puts the standard height back, and Alt+Shift+↑ and
+  Alt+Shift+↓ resize the selected cell's row. The columns you hide, their order and the sizes you
+  set are kept with your account (so on any computer); Reset columns puts the columns back, widths
+  included. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells, and Enter edits the selected cell or, on a focused
   link, follows it. Jobs the prefs filter out are greyed, and jobs

@@ -908,6 +908,79 @@ main {
   box-shadow: inset -3px 0 0 var(--accent);
 }
 
+/* Resizing (app.js resizeHandle): a column by its header's right edge, a row by the bottom edge
+   of its number. */
+.grid .col-resize,
+.grid .row-resize {
+  position: absolute;
+  touch-action: none;
+  user-select: none;
+}
+
+.grid .col-resize {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  border-right: 2px solid transparent;
+}
+
+.grid .row-resize {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  cursor: row-resize;
+  border-bottom: 2px solid transparent;
+}
+
+.grid th:hover .col-resize {
+  border-color: var(--line);
+}
+
+.grid .col-resize:hover,
+.grid .col-resize:active,
+.grid .col-resize:focus-visible,
+.grid .row-resize:hover,
+.grid .row-resize:active {
+  border-color: var(--accent);
+}
+
+.grid.fitting {
+  width: max-content;
+  min-width: 0;
+}
+
+.grid tr.sized td:not(.multi-open) {
+  height: var(--row-h);
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.grid tr.sized .cell-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--row-lines);
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 18px;
+}
+
+.grid.fitting tr.sized .cell-text {
+  display: block;
+  white-space: nowrap;
+}
+
+/* what a cell holds never sticks out of a column made narrower than it */
+.grid td.set-width .status-picker,
+.grid td.set-width .cell-edit,
+.grid td.set-width .cell-select {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .grid th[aria-sort="ascending"],
 .grid th[aria-sort="descending"] {
   color: var(--accent);
@@ -989,6 +1062,11 @@ main {
   }
 
   .grid td.rownum .rownum-n {
+    display: none;
+  }
+
+  /* the move buttons fill the number's cell: its edge would take their taps */
+  .grid .row-resize {
     display: none;
   }
 
