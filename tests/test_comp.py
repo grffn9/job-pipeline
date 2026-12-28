@@ -407,9 +407,9 @@ def test_from_greenhouse_pay_input_ranges():
         {"min_cents": 15000000, "max_cents": 20000000, "currency_type": "CAD", "title": ""},
     ]  # fmt: skip
     assert from_greenhouse(ranges_) == [
-        Pay(190_800, 267_100, basis="structured", location="Zone 1 Pay Range"),
-        Pay(171_700, 240_400, basis="structured", location="Zone 2 Pay Range"),
-        Pay(40, 55, interval="hour", basis="structured", location="Hourly"),
+        Pay(190_800, 267_100, basis="structured", location="Zone 1"),
+        Pay(171_700, 240_400, basis="structured", location="Zone 2"),
+        Pay(40, 55, interval="hour", basis="structured"),
         Pay(150_000, 200_000, currency="CAD", basis="structured"),
     ]
 
@@ -520,11 +520,11 @@ def test_choose_has_equity_if_any_range_offers_it():
             "(annualized USD).",
             [(99_000, 225_000, "USD", "year")],
         ),
-        # Fellowship stipend and compute budget are not salary
+        # A fellowship's weekly stipend is its pay; its compute budget is not
         (
             "Weekly stipend of 4,615 USD / 3,440 GBP / 6,470 CAD / 4,110 EUR + benefits\n"
             "Funding for compute (~$15k/month) and other research expenses",
-            [],
+            [(4_615, 4_615, "USD", "week")],
         ),
     ],
 )
@@ -759,3 +759,78 @@ def test_choose_does_not_match_city_in_another_state():
     assert choose([Pay(150_000, 180_000, location="Portland")], ["Portland, ME"]).location == (
         "Portland"
     )  # label without a state still matches by city
+
+
+# ---------------------------------------------------------------- weekly pay and range labels
+
+
+@pytest.mark.parametrize(
+    "text, lo, hi",
+    [
+        ("Pay: $2,000 per week", 2000, 2000),
+        ("Pay: $1,500/week - $2,000/week", 1500, 2000),
+        ("Weekly salary: $1,500 - $2,000", 1500, 2000),
+        ("Fellows receive a weekly stipend of $3,850 and mentorship.", 3850, 3850),
+        ("You get a $2,100 weekly stipend.", 2100, 2100),
+        ("The base stipend is 3,850 USD / 2,310 GBP / 4,300 CAD per week, 40 hours per week.",
+         3850, 3850),
+    ],
+)  # fmt: skip
+def test_weekly_pay(text, lo, hi):
+    pay = choose(parse_pay(text))
+    assert (pay.min, pay.max, pay.interval) == (lo, hi, "week")
+    assert pay.annual_min == lo * 52
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Benefits: weekly travel stipend of $500.",
+        "A $500 weekly bonus.",
+        "A stipend for housing of $600 per week.",
+        "Monthly stipend of $3,000.",
+    ],
+)
+def test_weekly_perks_are_not_pay(text):
+    assert parse_pay(text) == []
+
+
+@pytest.mark.parametrize(
+    "text, interval",
+    [
+        ("40 hours per week, salary $150,000", "year"),
+        ("3 days in the office per week, salary $150,000", "year"),
+        ("Hourly rate for 20 hours per week: $45 - $55", "hour"),
+        ("Monthly salary for 40 hours per week: $5,000", "month"),
+    ],
+)
+def test_hours_per_week_is_not_a_pay_interval(text, interval):
+    assert [p.interval for p in parse_pay(text)] == [interval]
+
+
+def test_structured_weekly_pay():
+    week = {"min_cents": 385000, "max_cents": 385000, "currency_type": "USD"}
+    assert from_greenhouse([week | {"title": "Weekly Stipend:"}]) == [
+        Pay(3850, 3850, interval="week", basis="structured")
+    ]
+    lever = {"min": 1500, "max": 2000, "currency": "USD", "interval": "per-week-salary"}
+    assert from_lever(lever)[0].interval == "week"
+
+
+@pytest.mark.parametrize(
+    "label, place",
+    [
+        ("Annual Salary:", ""),
+        ("Annual Base Salary Range (USD)", ""),
+        ("The annual salary range for this role is", ""),
+        ("Hourly", ""),
+        ("Zone 1 Pay Range", "Zone 1"),
+        ("Pay Range - New York, NY", "New York, NY"),
+        ("Salary range for San Francisco:", "San Francisco"),
+        ("Remote (Regardless of Location)", "Remote (Regardless of Location)"),
+        ("USA, WA, Seattle", "USA, WA, Seattle"),
+        (None, ""),
+    ],
+)
+def test_a_range_label_keeps_only_its_place(label, place):
+    assert Pay.from_dict({"min": 1, "max": 2, "location": label}).location == place

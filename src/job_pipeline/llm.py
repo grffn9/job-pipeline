@@ -1149,7 +1149,7 @@ def scan_site(
         "For each posting also give:\n"
         '- workplace: "remote", "hybrid" or "onsite" as the posting states it, else "".\n'
         '- pay: the stated base pay range as {"min": 120000, "max": 150000, "currency": "USD", '
-        '"interval": "year"} (interval is year, hour or month), or null when none is stated. '
+        '"interval": "year"} (interval is year, month, week or hour), or null when none is stated. '
         "Never estimate pay.\n"
         '- clearance: "active" if a security clearance must already be held at start, '
         '"obtainable" if it can be obtained after hire or is only preferred, "none" if not '
@@ -1205,6 +1205,7 @@ def scan_site(
 _INTERVAL_WORDS = {
     "year": "year", "yearly": "year", "annual": "year", "annually": "year", "annum": "year",
     "hour": "hour", "hourly": "hour", "hr": "hour",
+    "week": "week", "weekly": "week", "wk": "week",
     "month": "month", "monthly": "month",
 }  # fmt: skip
 
@@ -1297,7 +1298,7 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
         '"obtainable" if it can be obtained after hire or is only preferred, "none" if not '
         'needed or not mentioned, "unclear" if mentioned without saying which.\n'
         '- pay: the base pay range as {"min": 120000, "max": 150000, "currency": "USD", '
-        '"interval": "year"} (interval is year, hour or month), or null. Never estimate.\n'
+        '"interval": "year"} (interval is year, month, week or hour), or null. Never estimate.\n'
         + culture.ASK
         + "\n"
         'Reply with ONLY a JSON object: {"is_posting": true, "company": "", "title": "", '

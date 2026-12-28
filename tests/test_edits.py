@@ -84,6 +84,9 @@ def test_pay_is_read_from_the_way_people_write_it():
     )  # fmt: skip
     assert pay["has_equity"] is True and pay["basis"] == "manual"
     assert read("pay", "$45/hour")["interval"] == "hour"
+    for typed in ("$3,850/week", "$3,850 USD/week", "3,850 USD weekly", "$3850 per week"):
+        weekly = read("pay", typed)
+        assert (weekly["min"], weekly["interval"]) == (3850, "week"), typed
     assert read("pay", "") is None  # unknown
     with pytest.raises(EditError, match="pay range"):
         read("pay", "competitive")

@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields, replace
 
 _HOURS_PER_YEAR = 2080
-_PER_YEAR = {"year": 1, "hour": _HOURS_PER_YEAR, "month": 12}
+_PER_YEAR = {"year": 1, "hour": _HOURS_PER_YEAR, "week": 52, "month": 12}
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class Pay:
     min: float
     max: float
     currency: str = "USD"
-    interval: str = "year"  # year | hour | month
+    interval: str = "year"  # year | hour | week | month
     basis: str = "text"  # structured | text | llm
     has_equity: bool = False
     location: str = ""  # location label the range applies to, if stated
@@ -42,6 +42,7 @@ class Pay:
         kw = {k: v for k, v in d.items() if k in known}
         kw["min"] = float(kw["min"])
         kw["max"] = float(kw["max"])
+        kw["location"] = place_label(kw.get("location"))  # saved before labels were cleaned
         return cls(**kw)
 
 
@@ -66,7 +67,7 @@ _TOKEN_RE = re.compile(
     rf"(?:\s?(?P<code2>{_CODE})\b)?"
 )
 # An interval may be written on both ends: "$50/hour - $60/hour".
-_UNIT = r"(?:(?:/\s*|\bper\s+|\ban?\s+)(?:hour|hr|year|yr|annum|month|mo)\b\.?)"
+_UNIT = r"(?:(?:/\s*|\bper\s+|\ban?\s+)(?:hour|hr|week|wk|year|yr|annum|month|mo)\b\.?)"
 _SEP_RE = re.compile(rf"\s*{_UNIT}?\s*(?P<sep>-|–|—|‒|−|~|\bto\b|\band\b)\s*", re.I)
 _LEADING_UNIT_RE = re.compile(rf"\s*{_UNIT}", re.I)
 _DOT_THOUSANDS_RE = re.compile(r"\d{1,3}(?:\.\d{3})+")
@@ -77,6 +78,12 @@ _PAY_KEYWORD_RE = re.compile(
     re.I,
 )
 _HOUR_RE = re.compile(r"(?:/\s*|\bper\s+|\ban?\s+)(?:hour|hr)\b|\bhourly\b", re.I)
+# Not how long or how often the work is: "40 hours per week", "3 days a week", "paid bi-weekly".
+_WEEK_RE = re.compile(
+    r"(?<!hours)(?<!hours )(?<!hrs)(?<!hrs )(?<!days)(?<!days )"
+    r"(?:/\s*|\bper\s+|\ba\s+)(?:week|wk)\b|(?<!bi-)(?<!bi )(?<!hours )\bweekly\b",
+    re.I,
+)
 _MONTH_RE = re.compile(r"(?:/\s*|\bper\s+|\ba\s+)(?:month|mo)\b|\bmonthly\b", re.I)
 _YEAR_RE = re.compile(
     r"(?:/\s*|\bper\s+|\ba\s+)(?:year|yr|annum)\b|\bannual(?:ly)?\b|\byearly\b", re.I
@@ -114,7 +121,7 @@ _NON_BASE_AFTER_RE = re.compile(
     re.I,
 )
 _NON_BASE_BRACKET_RE = re.compile(rf"^\s*[(\[]\s*{_NON_BASE_ADJ}{_NON_BASE_NOUN}\s*[)\],;]", re.I)
-_INTERVALS = (("hour", _HOUR_RE), ("month", _MONTH_RE), ("year", _YEAR_RE))
+_INTERVALS = (("hour", _HOUR_RE), ("week", _WEEK_RE), ("month", _MONTH_RE), ("year", _YEAR_RE))
 # Words that may stand between an amount and its interval: "$25 - $30 USD (base pay) per hour".
 _BEFORE_INTERVAL_RE = re.compile(
     rf"(?:[\s,:()\[\]+*–—-]|\b(?:{_CODE}|base|salary|pay|wages?|rate|compensation|gross|doe"
@@ -127,6 +134,19 @@ _SENTENCE_END_RE = re.compile(r"[.!?;](?=\s|$)")
 _OTHER_PAY_RE = re.compile(
     rf"{_SENTENCE_END_RE.pattern}|\s\+\s|\b(?:plus|with|and(?!\s+up\b))\b"
     rf"|\b(?:hourly|monthly|annual|yearly)\s+{_NON_BASE_ADJ}(?:{_NON_BASE_NOUN}|equity\b)",
+    re.I,
+)
+# A fellowship's weekly stipend is its pay; one for a cost ("weekly travel stipend") is a perk.
+_PERK = (
+    r"(?:housing|relocation|travel|commut\w+|transport\w*|parking|meals?|food|lunch|learning"
+    r"|education|wellness|equipment|internet|phone|office|childcare)"
+)
+_STIPEND_BEFORE_RE = re.compile(
+    rf"(?<!\w)(?P<perk>{_PERK}\s+)?stipends?\b(?!\s+(?:for|towards?)\s+{_PERK})[^.;\n]*$", re.I
+)
+_STIPEND_AFTER_RE = re.compile(
+    rf"^\s{{0,3}}{_UNIT}?\s*(?:(?:weekly|base)\s+)*stipends?\b"
+    rf"(?!\s+(?:for|towards?)\s+{_PERK})",
     re.I,
 )
 _EQUITY_RE = re.compile(
@@ -180,15 +200,17 @@ def _interval(text: str, start: int, end: int, top: float, floor: int, ceil: int
     for name, rx in _INTERVALS:
         if rx.match(after, skipped):
             return name
+    # Further off, "week" may be about the hours, so it counts only for an amount that fits it.
+    intervals = [(n, rx) for n, rx in _INTERVALS if n != "week" or _plausible(top, top, n)]
     line_start = text.rfind("\n", 0, start) + 1
     before = text[max(line_start, start - 80, floor) : start]
     sentence = max((m.end() for m in _SENTENCE_END_RE.finditer(before)), default=0)
-    found = [(m.start(), name) for name, rx in _INTERVALS for m in rx.finditer(before)]
+    found = [(m.start(), name) for name, rx in intervals for m in rx.finditer(before)]
     if found and max(found)[0] >= sentence:
         return max(found)[1]
     if top >= _MIN_ANNUAL:
         return "year"
-    later = [(m.start(), name) for name, rx in _INTERVALS for m in [rx.search(after[:30])] if m]
+    later = [(m.start(), name) for name, rx in intervals for m in [rx.search(after[:30])] if m]
     if later:
         return min(later)[1]
     if found:
@@ -226,6 +248,20 @@ def _is_base(text: str, start: int, end: int) -> bool:
     last_base = max((m.end() for m in _BASE_RE.finditer(before)), default=-1)
     last_other = max((m.end() for m in _NON_BASE_RE.finditer(before)), default=-1)
     return last_other < last_base or last_other == -1
+
+
+def _is_stipend(text: str, start: int, end: int) -> bool:
+    """Whether the amount is a stipend paid as the wage, not one towards some cost."""
+    if _STIPEND_AFTER_RE.search(text[end : end + 60]):
+        return True
+    before = text[max(0, start - 80) : start]
+    others = [m for m in _NON_BASE_RE.finditer(before)]
+    if not others or others[-1][0].lower() != "stipend":
+        return False
+    m = _STIPEND_BEFORE_RE.search(before)
+    after = text[end : end + 40]
+    other_after = _NON_BASE_AFTER_RE.search(after) or _NON_BASE_BRACKET_RE.search(after)
+    return bool(m and not m["perk"] and not other_after)
 
 
 def _has_keyword(text: str, start: int, end: int) -> bool:
@@ -270,11 +306,39 @@ def _label(text: str, start: int) -> str:
     return seg if placeish else ""
 
 
+_PAY_WORD = (
+    r"(?:annual(?:ized|ly)?|yearly|monthly|weekly|hourly|salary|salaries|pay|compensation|wages?"
+    r"|stipends?)"
+)
+_PAY_FILLER = (
+    r"(?:the|our|base|total|target|estimated|expected|starting|gross|cash|full[- ]time"
+    r"|ranges?|rates?|bands?)"
+)
+_PAY_WORDING_RE = re.compile(
+    rf"\b(?:{_PAY_FILLER}\s+)*{_PAY_WORD}(?:\s+(?:{_PAY_FILLER}|{_PAY_WORD}))*\b", re.I
+)
+_LABEL_CODE_RE = re.compile(rf"\b(?:{_CODE})\b")
+_EMPTY_BRACKETS_RE = re.compile(r"\(\s*\)|\[\s*\]")
+
+
+def place_label(label: object) -> str:
+    """The place or zone a board's title for a range names, without its pay wording:
+    "Annual Salary:" -> "", "Zone 1 Pay Range" -> "Zone 1", "Austin" -> "Austin"."""
+    text = " ".join(str(label or "").split())
+    left = _PAY_WORDING_RE.sub(" ", text)
+    if left != text:
+        left = _EMPTY_BRACKETS_RE.sub(" ", _LABEL_CODE_RE.sub(" ", left))
+        left = re.sub(r"^[\s:,;–—-]*(?:for|in)\s+", "", left, flags=re.I)
+        if not re.search(r"[A-Z]", left):
+            return ""  # the rest of a sentence, "for this role is"
+    return " ".join(left.split()).strip(" -–—:,;|/")
+
+
 def parse_pay(text: str, *, typed: bool = False) -> list[Pay]:
     """Every base-pay range stated in text (single values become min == max).
 
-    typed: the person wrote text as the pay itself, so any positive hourly amount counts; in a
-    posting one too low or too high to be a wage is some other amount.
+    typed: the person wrote text as the pay itself, so any positive hourly or weekly amount
+    counts; in a posting one too low or too high to be a wage is some other amount.
     """
     toks = _tokens(text)
     out: list[Pay] = []
@@ -285,7 +349,24 @@ def parse_pay(text: str, *, typed: bool = False) -> list[Pay]:
         if unit := _LEADING_UNIT_RE.match(text, floor):
             floor = unit.end()  # "$40/hr; salary: ..." - "/hr" belongs to $40
         ceil = min((t.start for t in toks[j + 1 :] if t.currency), default=len(text))
-        pay = _make(text, toks[i], toks[j] if j > i else None, floor, ceil, typed)
+        # "3,850 USD / 2,310 GBP / 4,300 CAD per week": one interval for the whole list.
+        k = j
+        while (
+            k + 1 < len(toks)
+            and toks[k].currency
+            and toks[k + 1].currency not in ("", toks[k].currency)
+            and text[toks[k].end : toks[k + 1].start].strip() == "/"
+        ):
+            k += 1
+        unit_at = toks[j].end
+        if k > j:
+            stop = min((t.start for t in toks[k + 1 :] if t.currency), default=len(text))
+            if any(
+                rx.match(text[:stop], _BEFORE_INTERVAL_RE.match(text, toks[k].end, stop).end())
+                for _, rx in _INTERVALS
+            ):
+                unit_at, ceil = toks[k].end, stop
+        pay = _make(text, toks[i], toks[j] if j > i else None, floor, unit_at, ceil, typed)
         if pay and pay not in out:
             out.append(pay)
         return pay
@@ -306,8 +387,15 @@ def parse_pay(text: str, *, typed: bool = False) -> list[Pay]:
 
 
 def _make(
-    text: str, first: _Tok, second: _Tok | None, floor: int, ceil: int, typed: bool
+    text: str,
+    first: _Tok,
+    second: _Tok | None,
+    floor: int,
+    unit_at: int,
+    ceil: int,
+    typed: bool,
 ) -> Pay | None:
+    """The range as Pay, its interval read from unit_at on; None when it isn't base pay."""
     start, end = first.start, (second or first).end
     lo, hi = first.value, (second or first).value
     if "big" in (first.mult, second.mult if second else ""):
@@ -315,12 +403,15 @@ def _make(
     if second and second.mult == "k" and not first.mult and lo < 1000:
         lo *= 1e3  # "$150-200K"
     currency = _currency(text, start, first, second)
-    if not currency or not _has_keyword(text, start, end) or not _is_base(text, start, end):
+    if not currency:
         return None
-    interval = _interval(text, start, end, hi, floor, ceil)
+    interval = _interval(text, start, unit_at, hi, floor, ceil)
     if interval is None:
         return None
-    any_wage = typed and interval == "hour" and 0 < lo <= hi and math.isfinite(hi)
+    base = _has_keyword(text, start, end) and _is_base(text, start, end)
+    if not base and not (interval == "week" and _is_stipend(text, start, end)):
+        return None
+    any_wage = typed and interval in ("hour", "week") and 0 < lo <= hi and math.isfinite(hi)
     if not any_wage and not _plausible(lo, hi, interval):
         return None
     return Pay(
@@ -335,10 +426,11 @@ def _make(
 
 # ---------------------------------------------------------------- structured ATS fields
 
-_ASHBY_INTERVALS = {"1 YEAR": "year", "1 HOUR": "hour", "1 MONTH": "month"}
+_ASHBY_INTERVALS = {"1 YEAR": "year", "1 HOUR": "hour", "1 WEEK": "week", "1 MONTH": "month"}
 _LEVER_INTERVALS = {
     "per-year-salary": "year",
     "per-hour-wage": "hour",
+    "per-week-salary": "week",
     "per-month-salary": "month",
 }
 
@@ -374,7 +466,7 @@ def _ashby_pays(components: list, label: str) -> list[Pay]:
             c.get("currencyCode"),
             _ASHBY_INTERVALS.get(c.get("interval", "")),
             has_equity=equity,
-            location=label,
+            location=place_label(label),
         )
         if pay:
             out.append(pay)
@@ -410,13 +502,16 @@ def from_greenhouse(pay_input_ranges: list[dict] | None) -> list[Pay]:
         top = hi if hi is not None else lo
         if top is None:
             continue
+        title = str(r.get("title") or "")
         interval = "year" if top >= 1000 else "hour"
+        if _WEEK_RE.search(title) and _plausible(top, top, "week"):
+            interval = "week"
         pay = _structured(
             lo,
             hi,
             r.get("currency_type"),
             interval,
-            location=r.get("title") or "",
+            location=place_label(title),
         )
         if pay:
             out.append(pay)
