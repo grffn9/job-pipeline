@@ -8215,6 +8215,7 @@ def set_up_profile(site, *, last: bool = True) -> None:
             store.answer(step_id, value)
     store.save_file("resume", "My CV.docx", DOCX)
     store.skip("cover_letter")
+    store.answer("references", [])  # Next with none added
 
 
 def open_page(browser, site, **context_options):
@@ -9560,7 +9561,7 @@ def test_a_requirement_the_build_missed_is_added_from_the_review(site, browser):
     page.wait_for_selector("#review-add", state="visible")
     assert "Found another application requirement?" in page.inner_text("#review-add")
     assert page.locator("#review-add-piece option").all_inner_texts() == [
-        "Cover letter", "Essay answers"
+        "Cover letter", "Essay answers", "References"
     ]  # fmt: skip
     page.select_option("#review-add-piece", "answers")
     assert page.inner_text("#review-add-details-label") == "Paste the form's essay questions"
