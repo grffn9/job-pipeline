@@ -1,5 +1,6 @@
 """The saved column layout's file, and the moments Windows refuses to open or remove it."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -51,3 +52,8 @@ def test_a_reset_windows_refuses_while_the_layout_is_read_is_tried_again(prefs, 
     prefs.save([], [])
     assert refused
     assert not prefs.path.exists()
+
+
+def test_a_broken_saved_sort_is_left_out_and_the_columns_kept(prefs):
+    prefs.path.write_text(json.dumps(LAYOUT | {"sort": {"key": "pay", "dir": "up"}}), "utf-8")
+    assert prefs.load() == LAYOUT
