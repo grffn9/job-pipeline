@@ -257,7 +257,6 @@ PRIORITIES = (
     ("mission", "Mission and impact"),
     ("stability", "Job security"),
     ("culture", "Team and culture"),
-    ("titles", "Job title fit"),
     ("size", "Company size"),
     ("fit", "Fit with your experience"),
 )
@@ -272,13 +271,15 @@ PRIORITY_RANK = {
     "culture": "culture",
     "mission": "mission",
     "stability": "stability",
-    "titles": "title",
     "size": "size",
     "fit": "fit",
 }
 # Priorities asked since the survey first shipped: a priorities answer saved before one was
 # asked ranks it after the ones it ordered, where the survey now shows it.
-NEWER_PRIORITIES = ("titles", "size", "fit")
+NEWER_PRIORITIES = ("size", "fit")
+# Priorities the survey no longer asks (job title fit, which fit now covers): one in an answer
+# saved before is left out as the answers are read.
+RETIRED_PRIORITIES = ("titles",)
 
 
 # The kinds of company the person ranks before the AI drafts their company list (the values
@@ -423,8 +424,7 @@ STEPS: list[dict] = [
         "question": "Which job titles are you looking for?",
         "help": "Suggestions follow the fields you picked; an AI drafts them for a field you "
         "added yourself. Add any title you like, then put the ones you picked in order, the one "
-        "you want most first: with job title fit among your priorities, jobs with the titles at "
-        "the top rank first.",
+        "you want most first.",
         "options": _general_titles(),
         "suggestions": TITLE_SUGGESTIONS,
         "custom": True,
@@ -1332,8 +1332,12 @@ class Onboarding:
             # a draft that failed on an earlier version may still name a path or an AI key
             commute = commute | {"error": redact.saved(redact.paths(commute["error"]))}
         synced, variants = data.get("synced"), data.get("title_variants")
+        answers = data["answers"]
+        if isinstance(ranked := answers.get("priorities"), list):
+            kept = [p for p in ranked if p not in RETIRED_PRIORITIES]
+            answers = answers | {"priorities": kept}
         return {
-            "answers": data["answers"],
+            "answers": answers,
             "suggested": _counted(data.get("suggested")),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
@@ -1898,15 +1902,15 @@ def prefs_for_answers(
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model. Pay, location, benefits,
-    career growth, work-life balance, team and culture, mission, job security, job title fit and
-    company size map to the ranker's comp, location, benefits, growth, balance, culture,
-    mission, stability, title and size keys (PRIORITY_RANK), and the causes answer becomes the
+    career growth, work-life balance, team and culture, mission, job security, company size
+    and fit map to the ranker's comp, location, benefits, growth, balance, culture,
+    mission, stability, size and fit keys (PRIORITY_RANK), and the causes answer becomes the
     mission prefs the AI judges jobs against (a blank one keeps base's own); the established
     preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
     priorities answer saved before a priority was asked ranks it after the ones it ordered, as
-    the survey shows it. The job titles, in the person's order, are what the title key ranks
-    by. A home in the basics that isn't base's own brings its commute tiers: those drafted
-    around it (commute), else just the home.
+    the survey shows it. The job titles are kept in the person's order.
+    A home in the basics that isn't base's own brings its commute tiers: those drafted around
+    it (commute), else just the home.
     The ways of working picked (workplace) become the workplace filter. The company types, in
     the person's order, and the kind each listed company was drafted as are what the size key
     ranks by.

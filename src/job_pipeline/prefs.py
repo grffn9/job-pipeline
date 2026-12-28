@@ -44,7 +44,8 @@ class Prefs:
     # The causes the person wants their work to serve, in their own words ("climate; public
     # health"): the AI judges each job against them for the mission rank key. "" = none.
     mission: str = ""
-    # Job titles wanted, most wanted first: the title rank key ranks jobs by the first they fit.
+    # Job titles wanted, most wanted first: what a scan looks for, and what the fde
+    # rank key puts first.
     titles: tuple[str, ...] = ()
     # Fields or industries wanted, in order.
     fields: tuple[str, ...] = ()
@@ -110,9 +111,11 @@ RANK_KEYS = (
     "fit",
     "balance",
     "stability",
-    "title",
     "size",
 )
+# Rank keys earlier versions had: a file that still lists one loads, and it ranks nothing.
+# `title` (how well the job title fit) went when `fit` came to judge the whole posting.
+RETIRED_RANK_KEYS = ("title",)
 # The kinds of company the size rank key ranks by, as the setup survey's company types name
 # them: large enterprises, mid-size companies, scale-ups, startups, small businesses and
 # government, nonprofits and universities.
@@ -365,12 +368,15 @@ def _rank(value: object) -> tuple[str, ...]:
     keys: list[str] = []
     for item in value:
         key = str(item).strip().lower()
+        if key in RETIRED_RANK_KEYS:
+            continue
         if key not in RANK_KEYS:
             raise PrefsError(f"rank: unknown key '{item}'; use any of {', '.join(RANK_KEYS)}")
         if key in keys:
             raise PrefsError(f"rank: '{key}' is listed twice")
         keys.append(key)
-    return tuple(keys)
+    # A rank of retired keys alone ranks as one never set.
+    return tuple(keys) if keys or not value else Prefs().rank
 
 
 def _prompt_name(value: object, default: str, where: str) -> str:

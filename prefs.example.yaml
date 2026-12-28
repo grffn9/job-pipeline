@@ -70,7 +70,6 @@ filters:
 #             two, not last)
 #   culture   postings whose team and culture the AI read as good signs first, warning signs
 #             last (a posting with no culture signal ranks with the ordinary ones)
-#   title     jobs fitting a title higher in `titles` (below) first, then jobs fitting none
 #   size      jobs at a kind of company higher in `company_types` (below) first; a company
 #             of unknown kind ranks in the middle, a kind left out last
 #   growth    postings listing more of mentorship, a learning budget, an early-career program
@@ -88,9 +87,8 @@ rank: [location, fde, comp, effort]
 
 # The causes you want your work to serve, in your own words, for the mission rank key.
 # mission: climate and clean energy; public health
-# Job titles you want, most wanted first, for the `title` rank key. A job fits the title the AI
-# classified it as, or the first one whose every word is in its title. Empty: `title` ranks
-# every job the same.
+# Job titles you want, most wanted first. The `fde` rank key puts jobs the AI classified as
+# one of them first, in this order.
 # titles: [Forward Deployed Engineer, Machine Learning Engineer, AI Engineer]
 # Your level (internship, entry, mid, senior, lead or any) and highest degree. A scan drops jobs
 # that need a higher degree, or more than 2 years of experience at entry level (5 at mid).

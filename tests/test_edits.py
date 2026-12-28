@@ -9,7 +9,7 @@ def test_tracking_and_scanned_fields_are_editable_but_identity_and_derived_ones_
     for key in ("status", "notes", "title", "company", "url", "pay", "materials", "deadline",
                 "locations", "workplace", "culture", "essays"):  # fmt: skip
         assert key in edits.FIELDS
-    for key in ("id", "rank", "job_id", "source", "scan_date", "effort", "where", "title_fit",
+    for key in ("id", "rank", "job_id", "source", "scan_date", "effort", "where",
                 "similar_to", "filtered", "packet", "ai_rule", "form_read", "variants",
                 "reason"):  # fmt: skip
         assert key not in edits.FIELDS
