@@ -910,9 +910,10 @@ main {
 }
 
 /* Resizing (app.js resizeHandle): a column by its header's right edge, a row by the bottom edge
-   of its number. */
+   of its number, or on a touch screen of its tick box's cell. */
 .grid .col-resize,
-.grid .row-resize {
+.grid .row-resize,
+.grid .row-resize-touch {
   position: absolute;
   touch-action: none;
   user-select: none;
@@ -934,6 +935,10 @@ main {
   height: 6px;
   cursor: row-resize;
   border-bottom: 2px solid transparent;
+}
+
+.grid .row-resize-touch {
+  display: none;
 }
 
 .grid th:hover .col-resize {
@@ -1066,9 +1071,33 @@ main {
     display: none;
   }
 
-  /* the move buttons fill the number's cell: its edge would take their taps */
+  /* the move buttons fill the number's cell: its edge would take their taps, so the row's edge
+     is under its tick box instead, with a line to show it, as nothing hovers here */
   .grid .row-resize {
     display: none;
+  }
+
+  .grid .row-resize-touch {
+    display: block;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 12px;
+  }
+
+  .grid .row-resize-touch::after {
+    content: "";
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 3px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--line);
+  }
+
+  .grid .row-resize-touch:active::after {
+    background: var(--accent);
   }
 
   .grid td.rownum .row-move {
@@ -1410,6 +1439,18 @@ main {
   margin: -2px 0;
   font: inherit;
   resize: vertical;
+}
+
+.companies-grid td.set-width textarea.company-notes {
+  min-width: 0;
+}
+
+/* a note box is as wide as its column, so fitting the column measures the note itself */
+.companies-grid.fitting textarea.company-notes {
+  width: auto;
+  min-width: 0;
+  white-space: pre;
+  field-sizing: content;
 }
 
 .statusbar {

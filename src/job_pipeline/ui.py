@@ -2002,6 +2002,7 @@ COMPANY_POSTS = frozenset(
         "/api/companies/rescan",
         "/api/companies/refresh",
         "/api/companies/board",
+        "/api/companies/widths",
     }
 )
 # a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
@@ -3111,6 +3112,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._refresh_companies(body), HTTPStatus.ACCEPTED)
         elif path == "/api/companies/board":
             self._json(self._set_board(body))
+        elif path == "/api/companies/widths":
+            self._json(self._save_company_widths(body))
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/validate":
@@ -3945,6 +3948,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "companies": company_rows(companies, ws.book.entries(), rows, busy, removed),
             "can_rescan": ws.company_scans is not None,
+            "widths": ws.columns.company_widths(),
         }
 
     @staticmethod
@@ -5053,6 +5057,12 @@ class Handler(BaseHTTPRequestHandler):
         body = body if isinstance(body, dict) else {}
         keys = ("order", "hidden", "sort", "widths", "heights")
         return {"layout": self._ws().columns.save(*(body.get(k) for k in keys))}
+
+    def _save_company_widths(self, body) -> dict:
+        """Save the Companies table's column widths for the signed-in account, apart from the
+        Jobs table's: {"widths": {column key: pixels}}; {} resets them."""
+        widths = body.get("widths") if isinstance(body, dict) else None
+        return {"widths": self._ws().columns.save_company_widths(widths)}
 
     def _validate_manual_url(self, body) -> str:
         """Validate and resolve a manual job's URL before profile-completion gating.

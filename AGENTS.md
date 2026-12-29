@@ -128,7 +128,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) with its column order, hidden
-  columns, sort, column widths and row heights saved per account (`column_prefs.py`'s `ColumnPrefs`, `/api/columns`, a columns.json
+  columns, sort, column widths and row heights saved per account (`column_prefs.py`'s `ColumnPrefs`, `/api/columns`, a columns.json,
+  which also keeps the Companies table's widths, `/api/companies/widths`,
   beside the survey's companies.json; a layout from before this was saved per account is moved
   there once from the browser's localStorage and the localStorage keys are then removed,
   `app.js`'s `loadJobs`) and
