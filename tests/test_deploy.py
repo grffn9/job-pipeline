@@ -127,6 +127,44 @@ def test_the_apparmor_profile_allows_no_mount_outside_bubblewraps_paths():
         assert target in places or target.startswith("/newroot/"), rule
 
 
+def _apparmor_regex(glob: str) -> re.Pattern:
+    """An AppArmor path glob as a regex: `*` and `?` stop at a slash, `**` doesn't, `{a,b}` is
+    either one. Its `[...]` classes are written as a regex's."""
+    as_regex = {"**": ".*", "*": "[^/]*", "?": "[^/]", "{": "(?:", ",": "|", "}": ")"}
+    parts = re.findall(r"\[[^]]*\]|\*\*|.", glob)
+    return re.compile("".join(p if len(p) > 2 else as_regex.get(p, re.escape(p)) for p in parts))
+
+
+def _read_denied(path: str) -> bool:
+    """Whether the AppArmor profile denies reading this path (a folder's ends with a slash)."""
+    text = (REPO / "deploy" / "apparmor-job-pipeline").read_text(encoding="utf-8")
+    rules = re.findall(r"^  deny (/\S+) (\w+),$", text, re.MULTILINE)
+    return any("r" in modes and _apparmor_regex(glob).fullmatch(path) for glob, modes in rules)
+
+
+@pytest.mark.parametrize("root", ["/", "/newroot/", "/oldroot/"])
+@pytest.mark.parametrize("cpu", ["cpu0", "cpu7", "cpu12", "cpu255"])
+def test_the_apparmor_profile_denies_cpu_thermal_throttle(root, cpu):
+    folder = f"{root}sys/devices/system/cpu/{cpu}/thermal_throttle/"
+    assert _read_denied(folder)
+    assert _read_denied(folder + "core_throttle_count")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "online",
+        "cpu0/",
+        "cpu0/topology/core_id",
+        "cpufreq/",
+        "cpufreq/policy0/scaling_cur_freq",
+    ],
+)
+def test_the_apparmor_profile_leaves_the_rest_of_the_cpu_folder_readable(path):
+    assert not _read_denied(f"/sys/devices/system/cpu/{path}")
+
+
 DOCKERFILE = (REPO / "Dockerfile").read_text(encoding="utf-8")
 
 
