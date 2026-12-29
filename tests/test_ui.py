@@ -12048,8 +12048,9 @@ def test_probe_a_tap_after_a_touch_drag(site, browser):
         const names = ['pointerdown', 'pointerup', 'pointercancel', 'touchstart', 'touchend',
             'touchcancel', 'gotpointercapture', 'lostpointercapture', 'mousedown', 'click',
             'dblclick', 'contextmenu', 'scroll'];
-        for (const n of names) document.addEventListener(n, (e) => window.seen.push(
-            `${Math.round(performance.now())} ${n} ${e.target.className ?? e.target.nodeName}`), true);
+        const note = (e) => window.seen.push(
+            `${Math.round(performance.now())} ${e.type} ${e.target.className || "?"}`);
+        for (const n of names) document.addEventListener(n, note, true);
     }"""
     report = []
     for pause, dy, taps in ((0, 40, 1), (1000, 40, 1), (0, 40, 2), (1000, 0, 1)):
