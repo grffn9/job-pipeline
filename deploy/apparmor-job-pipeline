@@ -60,4 +60,5 @@ profile job-pipeline flags=(attach_disconnected,mediate_deleted) {
   deny /{,newroot/,oldroot/}proc/{bus,fs,irq,sys}/** wklx,
   deny /{,newroot/,oldroot/}sys/firmware/{,**} rwklx,
   deny /{,newroot/,oldroot/}sys/devices/virtual/powercap/{,**} rwklx,
+  deny /{,newroot/,oldroot/}sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/{,**} rwklx,
 }
