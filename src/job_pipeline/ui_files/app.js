@@ -2569,7 +2569,7 @@ function renderReview() {
   const remove = $("#review-remove");
   remove.hidden = !(piece && piece.remove);
   remove.textContent = piece ? `Remove this ${piece.label.toLowerCase()}` : "";
-  $("#review-form").hidden = !piece;
+  $("#review-form").hidden = !piece || Boolean(piece.follows); // one made from another piece changes with it
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
   renderReviewAdd();
@@ -3124,6 +3124,12 @@ function pdfPath(id, piece) {
 // With no PDF, it also says what the drawn page leaves out (docx_page's notes).
 function pdfNote(data, piece, pdf) {
   if (!piece || !piece.file.endsWith(".docx")) return "";
+  const from = data.pieces.find((p) => p.piece === piece.follows);
+  const about = from ? `Made from your ${from.label.toLowerCase()}, for a form that takes them as a file: change them there and this follows. ` : "";
+  return (about + pdfState(data, piece, pdf)).trim();
+}
+
+function pdfState(data, piece, pdf) {
   const missing = ((piece.page && piece.page.notes) || []).map((note) => ` ${note}`).join("");
   const shown = piece.page
     ? "this is the page drawn from the document, and Word may break a line or page a little differently"

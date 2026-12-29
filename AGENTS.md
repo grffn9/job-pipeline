@@ -296,7 +296,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`forms.asks_references`, also what keeps such a field from being an essay) the build has the
   bundled `pick-references` prompt pick from the survey's by number (`_Job._pick_references`, a
   `references` piece the review can add, revise, undo and remove), and job-pipeline writes
-  `references.md` with their email and phone, which no prompt may hold,
+  `references.md` with their email and phone, which no prompt of a build or revision may hold, and,
+  for a form that takes them as a file, the `_References.docx` made from it
+  (`references.write_document`; `apply.REFERENCES_DOC`, no piece of its own: whatever changes
+  `references.md` writes it again; `docx_write.py` is the writer `packet_api` shares), whose path is
+  then all `--agent-fill`'s prompt gets,
   `posting.py` re-reads a stored job's posting and form (the form at the person's own `apply_url`
   when a job is applied to elsewhere: `posting.apply_link`, `form_board`; `JobDB.set_form` records
   what it asks and scans leave that alone; the ui's Apply takes the link, and `Runs.submit(first=)`

@@ -170,7 +170,8 @@ or skip them. The build then runs the AI again with your answers and finishes. A
 minutes for answers, then goes on without them and says so in the review.
 
 **Review** opens a built packet over the page: what to check before you submit (notes.md's
-list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
+list), and the resume, cover letter, essay answers and references to read one at a time (with
+the references document, when the form takes them as a file, which changes with them). Under each, ask the
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers|references --request "..."`), checks it as a build
 does (blanks left to fill; for essay answers also one over its limit or left without a draft), and

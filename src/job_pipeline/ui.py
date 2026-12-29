@@ -327,17 +327,20 @@ PIECE_LABELS = {
     "letter": "Cover letter",
     "answers": "Essay answers",
     "references": "References",
+    apply.REFERENCES_DOC: "References document",
 }
 
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers, references), each one the folder has: {piece, label, file, text, page, undo,
-    remove, pdf}, text being what it says, page a .docx's page layout for the review to draw
-    (docx_page.read; None for a piece that is no .docx or one it can't read), undo whether a
-    revision kept the version it replaced, to put back, remove whether the review added it
-    (apply.was_added), so it may be taken out again, and pdf the name its PDF downloads as,
-    for a .docx when pdf is set ("" otherwise)."""
+    answers, references and their Word document), each one the folder has: {piece, label,
+    file, text, page, undo, remove, pdf}, text being what it says, page a .docx's page
+    layout for the review to draw (docx_page.read; None for a piece that is no .docx or one it
+    can't read), undo whether a revision kept the version it replaced, to put back, remove whether
+    the review added it (apply.was_added), so it may be taken out again, and pdf the name
+    its PDF downloads as, for a .docx when pdf is set ("" otherwise). The references
+    document also has follows, the piece it is written from, which is the one to change, undo or
+    remove."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -364,6 +367,8 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
             {"piece": piece, "label": label, "file": file, "text": text, "page": page,
              "undo": undo, "remove": remove, "pdf": pdf_name}
         )  # fmt: skip
+        if piece == apply.REFERENCES_DOC:
+            found[-1]["follows"] = "references"
     return found
 
 
@@ -408,6 +413,8 @@ def addable_pieces(pieces: list[dict], asks: dict[str, bool]) -> list[dict]:
     have = {p["piece"] for p in pieces}
     found = []
     for piece, label in PIECE_LABELS.items():
+        if piece == apply.REFERENCES_DOC:  # written with the references, for a form that takes it
+            continue
         if piece not in have:
             if not asks.get(piece, True):
                 continue

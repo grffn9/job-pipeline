@@ -57,6 +57,7 @@ import yaml
 from . import (
     apply,
     docx_page,
+    docx_write,
     from_survey,
     onboarding,
     pages,
@@ -107,25 +108,7 @@ AiCaller = Callable[..., str]
 ReadPosting = Callable[[dict], str]  # a DB row -> its posting's text, "" when it can't be read
 Working = Callable[[int], bool]  # whether a run is queued for or working on a job id
 
-_DOCX_CONTENT_TYPES = (
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-    '<Default Extension="rels" '
-    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-    '<Default Extension="xml" ContentType="application/xml"/>'
-    '<Override PartName="/word/document.xml" '
-    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-    "</Types>"
-)
-_DOCX_RELS = (
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-    '<Relationship Id="rId1" '
-    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
-    'Target="word/document.xml"/>'
-    "</Relationships>"
-)
-_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W_NS = docx_write.W_NS
 _W = f"{{{_W_NS}}}"
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _WORD_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml"
@@ -137,10 +120,6 @@ _HEADER_PAGES = {
 }
 # Fields whose text differs from page to page: as plain text they would say the same on each.
 _PAGE_FIELD = re.compile(r"\s*(?:PAGE|NUMPAGES|SECTION|SECTIONPAGES|STYLEREF)\b", re.I)
-_DOCX_SECT = (
-    '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>'
-    '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>'
-)
 _BACKGROUND_CHARS = 8_000  # each of the experiences and the resume files
 _FACTS_CHARS = 2_000
 _POSTING_CHARS = 12_000
@@ -605,14 +584,14 @@ def _with_headers(parts: dict[str, str], headers: Mapping[str, str]) -> dict[str
     if "even" in headers:
         xml = f'<w:settings xmlns:w="{_W_NS}"><w:evenAndOddHeaders/></w:settings>'
         add("rIdSettings", "settings", "settings", xml)
-    sect = _DOCX_SECT.replace("<w:sectPr>", f"<w:sectPr>{refs}")
+    sect = docx_write.SECT.replace("<w:sectPr>", f"<w:sectPr>{refs}")
     if "first" in headers:
         sect = sect.replace("</w:sectPr>", "<w:titlePg/></w:sectPr>")
     ns = "http://schemas.openxmlformats.org/package/2006/relationships"
     return {
         "[Content_Types].xml": parts["[Content_Types].xml"].replace("</Types>", f"{types}</Types>"),
         "_rels/.rels": parts["_rels/.rels"],
-        "word/document.xml": parts["word/document.xml"].replace(_DOCX_SECT, sect),
+        "word/document.xml": parts["word/document.xml"].replace(docx_write.SECT, sect),
         "word/_rels/document.xml.rels": (
             f'{declared}<Relationships xmlns="{ns}">{rels}</Relationships>'
         ),
@@ -623,29 +602,10 @@ def _with_headers(parts: dict[str, str], headers: Mapping[str, str]) -> dict[str
 def _write_docx(path: Path, text: str, headers: Mapping[str, str] | None = None) -> None:
     """Write plain text, and the page headers given by kind (_page_headers), as a valid OOXML
     .docx atomically."""
-    doc_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        f"<w:body>{_docx_paragraphs(text)}{_DOCX_SECT}</w:body></w:document>"
-    )
-    parts = {
-        "[Content_Types].xml": _DOCX_CONTENT_TYPES,
-        "_rels/.rels": _DOCX_RELS,
-        "word/document.xml": doc_xml,
-    }
+    parts = docx_write.parts(_docx_paragraphs(text))
     if headers:
         parts = _with_headers(parts, headers)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
-    os.close(fd)
-    part = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
-            for name, xml in parts.items():
-                zf.writestr(name, xml)
-        part.replace(path)
-    finally:
-        part.unlink(missing_ok=True)
+    docx_write.save(path, parts)
 
 
 def _write_text_atomic(path: Path, text: str) -> None:

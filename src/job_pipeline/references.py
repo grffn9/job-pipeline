@@ -3,7 +3,8 @@ pick read back, and references.md, which holds it.
 
 The AI picks by number from who each person is, how the applicant knows them and what they can
 speak to. Their email and phone are never put in a prompt: job-pipeline copies those into
-references.md from the saved answer, so a pick can't get one wrong either.
+references.md from the saved answer, so a pick can't get one wrong either. For a form that takes
+references as a file, it writes them as a Word document too, from references.md.
 """
 
 from __future__ import annotations
@@ -11,6 +12,10 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from . import docx_write
 
 FILE = "references.md"
 PROMPT = "pick-references"  # the bundled prompt that picks them
@@ -26,6 +31,10 @@ CLOSENESS = (
 )
 _FENCE_RE = re.compile(r"^```text\n(.*?)\n```$", re.S | re.M)
 _HEADING_RE = re.compile(r"^## \d+\. (.+)$", re.M)
+# what no XML, a .docx's included, may hold
+_NO_XML_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
+)  # no .docx holds it
 
 
 def _line(value: object) -> str:
@@ -102,6 +111,29 @@ def render(title: str, saved: Sequence[Mapping], picks: Sequence[tuple[int, str]
 def paste_text(text: str) -> str:
     """The details in references.md alone, a blank line between people: what goes in a form."""
     return "\n\n".join(_FENCE_RE.findall(text.replace("\r\n", "\n")))
+
+
+def _paragraph(text: str, *, half_points: int, bold: bool = False, before: int = 0) -> str:
+    look = f'{"<w:b/>" if bold else ""}<w:sz w:val="{half_points}"/>'
+    fonts = '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>'
+    keep = "<w:keepNext/>" if bold else ""  # a name never ends a page alone
+    return (
+        f'<w:p><w:pPr>{keep}<w:keepLines/><w:spacing w:before="{before}" w:after="0"/></w:pPr>'
+        f'<w:r><w:rPr>{fonts}{look}</w:rPr><w:t xml:space="preserve">'
+        f"{escape(_NO_XML_RE.sub('', text))}</w:t></w:r></w:p>"
+    )
+
+
+def write_document(path: Path, text: str) -> None:
+    """Write the people in references.md's text as the Word document at path: each one's
+    details, in its order, without why they were picked or the notes to the applicant."""
+    paragraphs = [_paragraph("References", half_points=32, bold=True)]
+    for details in _FENCE_RE.findall(text.replace("\r\n", "\n")):
+        name, *rest = details.split("\n")
+        name = name.removeprefix("Name: ")
+        paragraphs.append(_paragraph(name, half_points=24, bold=True, before=240))
+        paragraphs += [_paragraph(line, half_points=22) for line in rest]
+    docx_write.save(path, docx_write.parts("".join(paragraphs)))
 
 
 def picked(text: str, saved: Sequence[Mapping]) -> list[int]:

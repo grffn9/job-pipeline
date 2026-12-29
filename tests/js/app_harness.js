@@ -1027,6 +1027,7 @@ async function main() {
         ]),
       ),
       interviewSetupLinks: [...node("interview-ai-setup-link").walk()].filter((n) => n.attrs.href).map((n) => n.attrs.href),
+      reviewForm: !node("review-form").hidden,
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
       reviewRemove: {
         shown: !node("review-remove").hidden,

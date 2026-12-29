@@ -37,6 +37,7 @@ from job_pipeline import (
     onboarding,
     pages,
     previews,
+    references,
     scan,
     ui,
 )
@@ -4202,6 +4203,26 @@ def test_the_pieces_download_for_submission_with_their_pdfs(site):
             "4_Acme_AI_Resume.docx", "4_Acme_AI_Resume.pdf", "answers.md",
         ]  # fmt: skip
         assert z.read("4_Acme_AI_Resume.pdf").startswith(b"%PDF")
+
+
+def test_the_references_document_is_approved_and_downloaded_like_the_others(site):
+    import io
+    import zipfile
+
+    folder = packet(site)
+    text = references.render("AI", [{"name": "Lee Park", "email": "lee@example.edu"}], [(1, "")])
+    (folder / "references.md").write_text(text, encoding="utf-8")
+    name = "4_Acme_AI_References"
+    references.write_document(folder / f"{name}.docx", text)
+    with_pdfs(site)
+    path = f"/api/review/{site.ids.ready}"
+    assert raw_get(site, f"{path}/packet-with-pdfs.zip")[0] == 403
+    assert raw_get(site, f"{path}/references_doc.pdf")[0] == 200
+    approve(site)
+    status, _, body = raw_get(site, f"{path}/packet-with-pdfs.zip")
+    assert status == 200
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert {f"{name}.docx", f"{name}.pdf", "references.md"} <= set(z.namelist())
 
 
 def test_the_review_asks_the_ai_to_revise_one_piece(site):

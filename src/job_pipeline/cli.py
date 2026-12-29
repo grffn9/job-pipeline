@@ -1088,7 +1088,10 @@ def cmd_revise(args) -> int:
         try:
             with agent.hangup_interrupts():
                 if args.add:
-                    out = apply.add(db, row, args.piece, args.request or "", **setup)
+                    entry = None
+                    if args.piece == "references":  # the board whose form may take them as a file
+                        entry = posting.lookup(_sources(args, required=False), row["company"])
+                    out = apply.add(db, row, args.piece, args.request or "", entry=entry, **setup)
                 else:
                     out = apply.revise(db, row, args.piece, args.request, **setup)
         except KeyboardInterrupt:
@@ -1582,6 +1585,7 @@ def _fill_tab(
         resume,
         letter if apply.plain_file(letter) else None,
         references=_picked_references(folder),
+        references_doc=apply.references_document(folder),
     )
     url = b.source.apply_page(b.params, b.job.job_id)
     notes = []
@@ -1627,6 +1631,7 @@ class _AgentForm:
     handed: int = 0
     resumed: str | None = None
     references: str = ""
+    references_doc: Path | None = None
 
     @property
     def label(self) -> str:
@@ -1689,6 +1694,7 @@ def _agent_form(
         letter if apply.plain_file(letter) else None,
         answers,
         references=_picked_references(folder),
+        references_doc=apply.references_document(folder),
     )
 
     notes_file = folder / apply.NOTES
@@ -1794,6 +1800,7 @@ def _agent_fill_form(
                     endpoint=browser.endpoint,
                     idle=browser.listen,
                     references=form.references,
+                    references_doc=form.references_doc,
                 )
         finally:
             _say_blocked(form.label, browser)
