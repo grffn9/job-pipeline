@@ -36,7 +36,8 @@ A packet holds the resume (`First_Last_Resume.docx`, named after you from `appli
 your Profile's name), the cover letter (`First_Last_Cover_Letter.docx`) when one was written,
 `answers.md` with `--essays`,
 `job_description.md`, and `notes.md`: the apply link, what to upload, the form's essay
-questions, and what to review first, such as `[placeholders]` left in the letter or answers,
+questions, and what to review first: every claim in the resume and letter (nothing compares them
+with your own facts), then any `[placeholders]` left in the letter or answers,
 answers over their limit, questions the agent would have asked and requirements the documents
 don't cover. `answers.md` has each question with its help text, its draft ready to copy, and
 the draft's length counted against any word or character limit the question states. Without

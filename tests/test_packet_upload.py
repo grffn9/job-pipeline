@@ -549,6 +549,18 @@ def test_a_question_the_model_skipped_is_reported_not_written_blank(tmp_path):
     assert body["questions"] == ["First?"] and body["unanswered"] == ["Second?"]
 
 
+def test_a_question_a_tailor_run_skipped_is_reported(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    upload_id = make_upload(folder, tmp_path)
+    reply = {**json.loads(TAILORED), "answers": [{"number": 2, "answer": "Two."}]}
+    status, body = tailor(
+        folder, job_id, upload_id, FakeAI(json.dumps(reply)), questions=["First?", "Second?"]
+    )
+    assert status == HTTPStatus.OK
+    assert body["unanswered"] == ["First?"]
+    assert [i["question"] for i in body["answers"]["items"]] == ["Second?"]
+
+
 # answers.md as apply writes it: a heading, word limits, a longer fence round a draft with code
 APPLY_ANSWERS = """# Essay answers: AI Engineer at Acme
 

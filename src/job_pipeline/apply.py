@@ -926,6 +926,11 @@ RESUME_LINKS_VAR = "JOB_PIPELINE_RESUME_LINKS"  # 0: leave out links inside the 
 _NOT_SOURCES = ("~$*", ".git")  # in a resume folder, but nothing to write a resume from
 LETTER_TEMPLATE = onboarding.LETTER_TEMPLATE  # + its extension: the letter template in resume/
 NOTES = "notes.md"
+# notes.md's first check, in every packet: nothing compares a document with the person's facts
+CHECK_CLAIMS = (
+    "Check every claim in the resume and any cover letter, such as each employer, degree, date "
+    "and number: the AI wrote them, and nothing compared them with your own facts"
+)
 # The versions revisions replaced, as <n>-<file> (n counting up), for the review's undo: a
 # folder, so the review, its zip and the data export (top-level files only) leave them out.
 REVISIONS = "old-revisions"
@@ -3060,7 +3065,8 @@ class _Job:
             "",
             "## Review before you submit",
             "",
-            *([f"- {f}" for f in self.flags] or ["Nothing flagged."]),
+            f"- {CHECK_CLAIMS}",
+            *([f"- {f}" for f in self.flags] or ["", "Nothing else flagged."]),
             "",
             "## Questions the application asks",
             "",
