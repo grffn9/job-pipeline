@@ -6675,6 +6675,22 @@ def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     assert site.fetch.calls == ["Fidelity", "Globex"]
 
 
+def test_the_pull_scans_an_added_company_and_starts_over_for_new_titles(site):
+    def pull_for(*names):
+        save_companies(site, [{"name": n, "selected": True} for n in names])
+        status, _, data = post(site, "/api/onboarding/pull", {})
+        assert status == 202 and set(data) == {"state", "started", "ended", "companies"}
+        assert site.ws.pull.wait_idle(10)
+
+    pull_for("Fidelity")
+    pull_for("Fidelity", "Globex")
+    assert site.fetch.calls == ["Fidelity", "Globex"]
+    answer = {"step": "titles", "value": ["Data Analyst"]}
+    assert post(site, "/api/onboarding/answer", answer)[0] == 200
+    pull_for("Fidelity", "Globex")
+    assert site.fetch.calls == ["Fidelity", "Globex"] * 2
+
+
 def test_the_pull_waits_for_the_companies_answer(unfinished):
     status, _, data = post(unfinished, "/api/onboarding/pull", {})
     assert status == 409 and "companies" in data["error"]
