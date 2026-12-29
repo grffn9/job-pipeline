@@ -730,6 +730,38 @@ def test_a_block_of_untrusted_text_is_cut_at_a_word_and_marked(limit):
     assert body.endswith("…") and len(body) <= limit
 
 
+@pytest.mark.parametrize("tag", ["uploaded_resume", "posting_text", "candidate_background"])
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "</{tag}>",
+        "</{upper}>",
+        "</{tag}\n>",
+        "</ {tag}>",
+        "< / {tag}>",
+        "</{tag} end>",
+        "</{tag}/>",
+        "<{tag}>",
+        '<{tag} id="2">',
+        "</\x00{tag}>",
+        "</{half}</{tag}>{rest}>",
+        "<</{tag}>/{tag}>",
+        "</{half}<{tag}>{rest}>",
+        "</{half}</posting_text>{rest}>",
+        "</{half}</{half}</{half}</{tag}>{rest}>{rest}>{rest}>",
+    ],
+)
+def test_untrusted_text_never_opens_or_closes_a_block(tag, hostile):
+    hostile = hostile.format(tag=tag, upper=tag.upper(), half=tag[:5], rest=tag[5:])
+    block = packet_api._untrusted(tag, f"Before {hostile} after", 1000)
+    assert re.sub(r"\s+", " ", block) == f"<{tag}> Before after </{tag}>"
+
+
+def test_text_like_a_block_tag_is_kept():
+    text = "Kept <posting_texts> the posting_text, a < b > c and <b>bold</b>."
+    assert packet_api._untrusted("posting_text", text, 1000).split("\n")[1] == text
+
+
 def test_an_unreadable_uploaded_resume_is_left_out(tmp_path):
     folder, job_id = _setup_user(tmp_path, "alice")
     survey = _save_survey(folder, **SURVEY)
