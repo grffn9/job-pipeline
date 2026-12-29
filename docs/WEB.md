@@ -586,7 +586,9 @@ The questions, in order:
 
 While you first rank your priorities, the companies you kept are scanned in the background and their
 matching postings are added to the job table; each company's row shows how many jobs it added,
-or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
+or why it was skipped or failed. If you go back and change the list, only the companies you added
+are scanned and the rest keep their results; changing your job titles (or their order) or experience
+level scans them all again. The scan looks for your job titles (in any word order, at your
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
 them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
 the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`

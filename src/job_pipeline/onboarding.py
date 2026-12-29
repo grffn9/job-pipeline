@@ -1227,6 +1227,12 @@ def target_for_answers(
     )
 
 
+def pull_basis(answers: Mapping[str, object]) -> list:
+    """What the setup pull's outcomes hold for (Pull.start's basis): the job titles, in their
+    order, and the experience level."""
+    return [list(titles_answered(answers)), answers.get("experience")]
+
+
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
 
 VERSION = 1
@@ -2054,6 +2060,7 @@ def skills_answered(answers: dict) -> list[str]:
 # and, when it skipped any the person had removed, "was_removed"
 Fetch = Callable[[str], dict]
 PULL_STATES = ("done", "skipped", "failed")
+NOT_LISTED = "no longer on your list"  # the skip of a company removed while it was scanned
 PULL_FILE = "pull.json"  # an unfinished pull, in the account's folder (Pull's saved)
 # The jobs a scan left out for their link, as a pull's outcome keeps them: at most this many
 # per company, each title, link and reason cut to these lengths (an Add job's own limits).
@@ -2161,7 +2168,7 @@ def board_scanner(
         with saving(company) as listed:
             if not listed:
                 return {"state": "skipped", "source": found["source"], "jobs": None,
-                        "message": "no longer on your list"}  # fmt: skip
+                        "message": NOT_LISTED}  # fmt: skip
             # far ones: only rated
             skipped = was_removed(save([*matches, *(getattr(result, "far", None) or [])]))
         message = scan_message(len(matches), getattr(result, "notes", None) or [])
@@ -2221,8 +2228,10 @@ def done_with(on_done: Callable[[str, dict], object], company: str, result: dict
 
 class Pull:
     """Pulls the approved companies' jobs in the background, one company at a time, so the
-    page can show each one's progress. Asking again for the same companies carries on; a new
-    list starts over, and the old pull stops after the company it is on. on_done(company,
+    page can show each one's progress. Asking again carries on: a company added to the list
+    since is scanned, one no longer on it is dropped, and the others keep their outcome or
+    their turn. A new basis (pull_basis: the titles and level the outcomes were found with)
+    starts over, and the old pull stops after the company it is on. on_done(company,
     outcome) is told each company's outcome as it finishes (the Companies tab keeps them).
     wanted(company) is asked as each one's turn comes: one removed or unticked since the pull
     started is skipped, on_done isn't told, and the pull then counts as one of the others.
@@ -2242,27 +2251,46 @@ class Pull:
         self._wanted = wanted
         self._lock = threading.Condition()
         self._run: dict | None = None
+        self._scanning: dict | None = None  # this run's company being scanned, listed or not
         self._generation = 0
 
-    def start(self, companies: list[str]) -> dict:
+    def start(self, companies: list[str], basis: object = None) -> dict:
         with self._lock:
             names = list(dict.fromkeys(companies))
-            if self._run is not None and self._run["key"] == names:
-                return self._view()
-            self._generation += 1
-            self._run = {
-                "key": names,
-                "state": "running",
-                "started": time.time(),
-                "ended": None,
-                "companies": [
-                    {"name": n, "state": "queued", "jobs": None, "source": None, "message": ""}
-                    for n in names
-                ],
-            }
-            self._save()
-            self._launch()
+            if self._run is None or self._run["basis"] != basis:
+                self._generation += 1
+                self._scanning = None
+                self._run = {
+                    "key": names,
+                    "basis": basis,
+                    "state": "running",
+                    "started": time.time(),
+                    "ended": None,
+                    "companies": [self._queued(n) for n in names],
+                }
+                self._save()
+                self._launch()
+            elif self._run["key"] != names:
+                self._change_list(self._run, names)
             return self._view()
+
+    @staticmethod
+    def _queued(name: str) -> dict:
+        return {"name": name, "state": "queued", "jobs": None, "source": None, "message": ""}
+
+    def _change_list(self, run: dict, names: list[str]) -> None:
+        """Make names the run's list, keeping the entry of each company already on it. One
+        taken off while it is scanned and put back before that ends is not scanned twice.
+        Call it holding the lock."""
+        kept = {c["name"]: c for c in run["companies"] if c["name"] in run["key"]}
+        if self._scanning is not None:
+            kept.setdefault(self._scanning["name"], self._scanning)
+        run |= {"key": names, "companies": [kept.get(n) or self._queued(n) for n in names]}
+        ended = run["state"] != "running"
+        if ended and any(c["state"] == "queued" for c in run["companies"]):
+            run |= {"state": "running", "started": time.time(), "ended": None}
+            self._launch()
+        self._save()
 
     def resume(self) -> dict:
         """Carry on with the pull a stopped server left unfinished, if there is one: the
@@ -2309,6 +2337,7 @@ class Pull:
                 companies.append({"name": str(c["name"])} | kept)
             return {
                 "key": [str(n) for n in run["key"]],
+                "basis": run.get("basis"),
                 "state": "running",
                 "started": float(run["started"]),
                 "ended": None,
@@ -2326,38 +2355,52 @@ class Pull:
             return True
 
     def _work(self, generation: int, run: dict) -> None:
-        for company in run["companies"]:
-            if company["state"] in PULL_STATES:
-                continue  # finished before the server restarted
-            wanted = self._still_wanted(company["name"])
+        while True:
             with self._lock:
                 if generation != self._generation:
                     return  # a newer pull replaced this one
+                # looked up each time, as start may have changed the list
+                company = next((c for c in run["companies"] if c["state"] == "queued"), None)
+                if company is None:
+                    run |= {"state": "done", "ended": time.time()}
+                    self._save()
+                    self._lock.notify_all()
+                    return
+            wanted = self._still_wanted(company["name"])
+            with self._lock:
+                if generation != self._generation:
+                    return
+                if not any(c is company for c in run["companies"]):
+                    continue  # taken off the list meanwhile
                 if not wanted:
                     company |= {"state": "skipped", "message": "no longer checked"}
-                    # asked for again once it is ticked, the pull starts over
-                    run["key"] = [n for n in run["key"] if n != company["name"]]
+                    self._ask_again(run, company)
                     self._save()
                     continue
                 company["state"] = "running"
+                self._scanning = company
             result = fetch_once(self._fetch, company["name"])
             with self._lock:
                 company.update(result)
+                if generation == self._generation:
+                    self._scanning = None
+                    if result["state"] == "skipped" and result["message"] == NOT_LISTED:
+                        self._ask_again(run, company)
             if self._on_done is not None:
                 done_with(self._on_done, company["name"], result)
             with self._lock:  # after on_done, so a restart in between doesn't lose its record
                 if generation == self._generation:
                     self._save()
-        with self._lock:
-            if generation == self._generation:
-                run |= {"state": "done", "ended": time.time()}
-                self._save()
-                self._lock.notify_all()
+
+    @staticmethod
+    def _ask_again(run: dict, company: dict) -> None:
+        """Have start scan this company, skipped for being off the list, once it is back."""
+        run["key"] = [n for n in run["key"] if n != company["name"]]
 
     def _view(self) -> dict:
         if self._run is None:
             return {"state": "idle", "companies": []}
-        view = {k: v for k, v in self._run.items() if k not in ("key", "companies")}
+        view = {k: v for k, v in self._run.items() if k not in ("key", "basis", "companies")}
         view["companies"] = [dict(c) for c in self._run["companies"]]
         return view
 

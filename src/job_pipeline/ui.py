@@ -3906,11 +3906,13 @@ class Handler(BaseHTTPRequestHandler):
         self.app.background(work)
 
     def _pull(self) -> dict:
-        """Start pulling jobs from the companies kept ticked (the same list carries on)."""
-        names = self._onboarding().selected_companies()
+        """Start pulling jobs from the companies kept ticked. Asked again it scans only the ones
+        added since, unless the job titles or level changed: then it starts over."""
+        store = self._onboarding()
+        names = store.selected_companies()
         if not names:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
-        return self._ws().pull.start(names)
+        return self._ws().pull.start(names, survey.pull_basis(store.answers()))
 
     # --- the Companies tab: the survey's company list, edited in place ---
 
