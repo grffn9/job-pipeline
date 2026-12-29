@@ -529,7 +529,9 @@ class Previews:
         documents: list[dict] = []
         for doc in docx_files:
             lower = doc.name.lower()
-            if "resume" in lower or _CV.search(doc.stem):
+            if lower.endswith("_references.docx"):
+                kind = "references"
+            elif "resume" in lower or _CV.search(doc.stem):
                 kind = "resume"
             elif "letter" in lower or "cover" in lower:
                 kind = "letter"

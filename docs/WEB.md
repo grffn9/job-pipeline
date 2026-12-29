@@ -33,7 +33,8 @@ The page has three tabs:
   Resize the table as in a spreadsheet: drag the right edge of a column's header
   (Apply's too) to make it narrower or wider, or double-click that edge to fit its contents; a
   column's menu has Fit to contents and Column width… as well. Drag the bottom edge of a row's
-  number to change its height, and its text wraps onto the lines that fit; dragging a ticked row
+  number to change its height (on a touch screen, where the move buttons fill that cell, the line
+  under its tick box), and its text wraps onto the lines that fit; dragging a ticked row
   resizes every ticked row, a double-click puts the standard height back, and Alt+Shift+↑ and
   Alt+Shift+↓ resize the selected cell's row. The columns you hide, their order and the sizes you
   set are kept with your account (so on any computer); Reset columns puts the columns back, widths
@@ -66,6 +67,9 @@ The page has three tabs:
   press Add: untick the ones you don't want, and the rest join your list ticked and are scanned.
   Searching again looks past the ones already found, which stay listed until you add them or the
   server restarts. The list holds at most 200 companies.
+  Drag the right edge of a column's header to make the column narrower or wider, or double-click it
+  to fit its contents; from the keyboard, Tab to the edge and press ← or → to resize it, Enter to
+  fit it. These widths are kept with your account, apart from the Jobs table's.
   When a scan finds no job board, **Add job board link** under the company's Status takes the page
   that lists its open jobs (its careers site, or its page on Greenhouse, Lever, Workday and the
   like) and scans it right away; the company's notes and jobs stay. A company whose scan failed
@@ -170,7 +174,8 @@ or skip them. The build then runs the AI again with your answers and finishes. A
 minutes for answers, then goes on without them and says so in the review.
 
 **Review** opens a built packet over the page: what to check before you submit (notes.md's
-list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
+list), and the resume, cover letter, essay answers and references to read one at a time (with
+the references document, when the form takes them as a file, which changes with them). Under each, ask the
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers|references --request "..."`), checks it as a build
 does (blanks left to fill; for essay answers also one over its limit or left without a draft), and
@@ -586,7 +591,9 @@ The questions, in order:
 
 While you first rank your priorities, the companies you kept are scanned in the background and their
 matching postings are added to the job table; each company's row shows how many jobs it added,
-or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
+or why it was skipped or failed. If you go back and change the list, only the companies you added
+are scanned and the rest keep their results; changing your job titles (or their order) or experience
+level scans them all again. The scan looks for your job titles (in any word order, at your
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
 them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
 the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`

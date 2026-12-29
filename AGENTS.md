@@ -128,7 +128,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) with its column order, hidden
-  columns, sort, column widths and row heights saved per account (`column_prefs.py`'s `ColumnPrefs`, `/api/columns`, a columns.json
+  columns, sort, column widths and row heights saved per account (`column_prefs.py`'s `ColumnPrefs`, `/api/columns`, a columns.json,
+  which also keeps the Companies table's widths, `/api/companies/widths`,
   beside the survey's companies.json; a layout from before this was saved per account is moved
   there once from the browser's localStorage and the localStorage keys are then removed,
   `app.js`'s `loadJobs`) and
@@ -251,7 +252,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`), the scan's job titles and level (`target_for_answers`, a
   `match.Target`) and the company-type mix (`company_mix`), and runs the background
-  company pull (`Pull`, with a per-company fetch seam, kept in the account's pull.json until it
+  company pull (`Pull`, with a per-company fetch seam; a changed list scans only what was added,
+  changed titles or level, `pull_basis`, start over; kept in the account's pull.json until it
   ends so `Pull.resume` carries on after a restart; `board_scanner` scans and saves each
   company with a board, after `boards.Finder` finds any board sources.yaml lacks with
   `llm.find_board`, probes it, and appends it to sources.yaml and companies.md);
@@ -296,7 +298,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`forms.asks_references`, also what keeps such a field from being an essay) the build has the
   bundled `pick-references` prompt pick from the survey's by number (`_Job._pick_references`, a
   `references` piece the review can add, revise, undo and remove), and job-pipeline writes
-  `references.md` with their email and phone, which no prompt may hold,
+  `references.md` with their email and phone, which no prompt of a build or revision may hold, and,
+  for a form that takes them as a file, the `_References.docx` made from it
+  (`references.write_document`; `apply.REFERENCES_DOC`, no piece of its own: whatever changes
+  `references.md` writes it again; `docx_write.py` is the writer `packet_api` shares), whose path is
+  then all `--agent-fill`'s prompt gets,
   `posting.py` re-reads a stored job's posting and form (the form at the person's own `apply_url`
   when a job is applied to elsewhere: `posting.apply_link`, `form_board`; `JobDB.set_form` records
   what it asks and scans leave that alone; the ui's Apply takes the link, and `Runs.submit(first=)`

@@ -323,11 +323,13 @@ def fill_form_prompt(
     resumed: str | None = None,
     shared: bool = False,
     references: str = "",
+    references_doc: Path | None = None,
 ) -> str:
     """Prompt for browser agent to fill application form from profile and packet; resumed is
     the blocker the person cleared since the last run, if any; shared says the browser also
     holds the applicant's other forms, which the agent must leave alone; references is the people
-    picked for this job (references.paste_text)."""
+    picked for this job (references.paste_text). With references_doc, those people as a file to
+    upload, the prompt holds only its path: their contact details stay out of it."""
     auth_str = (
         "Yes" if person.authorized is True else "No" if person.authorized is False else "Not stated"
     )
@@ -349,7 +351,13 @@ def fill_form_prompt(
     references_section = (
         "\n### References (use these only in fields that ask for references, in this order, and "
         f"leave blank any detail not given here):\n{references}\n"
-        if references
+        if references and references_doc is None
+        else ""
+    )
+    references_str = (
+        f"\n- References: {references_doc.resolve()} (upload it only to a field that asks for "
+        "references as a file; leave any other field about references blank)"
+        if references_doc
         else ""
     )
 
@@ -373,7 +381,7 @@ Apply URL: {url}
 
 ### Application Packet Documents to Upload:
 - Resume / CV: {resume.resolve()}
-{letter_str}
+{letter_str}{references_str}
 {answers_section}{references_section}
 
 ### STRICT OPERATIONAL RULES:
@@ -400,8 +408,9 @@ Apply URL: {url}
    relocation with work authorization).
 7. Leave anything else not covered above untouched.
 
-Navigate to the form, fill the appropriate fields, upload the resume (and cover letter where
-asked), fill any matching essay drafts, and report actions taken and fields left for the applicant.
+Navigate to the form, fill the appropriate fields, upload the resume (and any cover letter
+or references listed above, where asked), fill any matching essay drafts, and report actions taken
+and fields left for the applicant.
 Keep the report short and in plain text: what you filled, then what you left, naming each required
 field that is still empty. End it with one of these lines, exactly as written, for the resume:
 "RESUME STATUS: attached" only if the page shows the file attached after your upload,
@@ -587,17 +596,17 @@ def read_form(
     return fields, page_text, blocker
 
 
-def _uploads(folder: Path, resume: Path, letter: Path | None) -> tuple[Path, Path | None]:
-    """resume and letter copied into folder, emptied first, for the agent to upload: Playwright
-    MCP refuses a file outside the folder the agent runs in, so it runs in this one, which holds
-    nothing else of the packet's."""
+def _uploads(folder: Path, *docs: Path | None) -> list[Path | None]:
+    """docs (None for one there isn't) copied into folder, emptied first, for the agent to
+    upload: Playwright MCP refuses a file outside the folder the agent runs in, so it runs in this
+    one, which holds nothing else of the packet's."""
     shutil.rmtree(folder, ignore_errors=True)  # an earlier run's
     folder.mkdir(parents=True, exist_ok=True)
 
     def copy(doc: Path) -> Path:
         return Path(shutil.copyfile(doc, folder / doc.name))
 
-    return copy(resume), copy(letter) if letter else None
+    return [copy(doc) if doc else None for doc in docs]
 
 
 def run_agent_fill(
@@ -616,6 +625,7 @@ def run_agent_fill(
     idle: Callable[[], None] | None = None,
     spend: AgentSpend | None = None,
     references: str = "",
+    references_doc: Path | None = None,
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
     the blocker the person cleared since the last run), in a new tab of the browser open at
@@ -626,7 +636,7 @@ def run_agent_fill(
     cfg_file = log_dir / "mcp_config.json"
     argv = agent_fill_argv(spec, cfg_file)
     uploads = log_dir / "uploads"
-    resume, letter = _uploads(uploads, resume, letter)
+    resume, letter, references_doc = _uploads(uploads, resume, letter, references_doc)
     prompt = fill_form_prompt(
         url,
         person,
@@ -636,6 +646,7 @@ def run_agent_fill(
         resumed=resumed,
         shared=endpoint is not None,
         references=references,
+        references_doc=references_doc,
     )
     run_log_dir = log_dir / "agent_fill"
 

@@ -101,6 +101,14 @@ them into a form's one box for references and leaves separate name, email or pho
 `--agent-fill` fills those too. For a form job-pipeline couldn't read, add them from the review, or
 with `job-pipeline revise <id> references --add --request "Two former managers"`.
 
+When the form takes references as a file, the packet also holds them as a Word document
+(`First_Last_References.docx`), which job-pipeline writes itself from `references.md`, without why
+each was picked. It is reviewed, approved and downloaded with the other documents, `--fill` uploads
+it to that field, and `--agent-fill` gets the file to upload in place of their details, so it leaves
+any other field about references to you. Changing, undoing or removing the references writes the
+document again (or removes it), so make your own edits to it last. References added from the review
+get the document too, unless the form was read and takes no such file.
+
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
 - **Headless** (default): `claude -p` in the packet folder, with a copy of your resume sources
@@ -359,7 +367,8 @@ What it fills:
   location autocomplete it picks the first suggestion that starts with what it typed, with a US
   state's two letters also read as its name ("Burlington, VT" takes "Burlington, Vermont, United
   States"), and leaves the field (and says so) when none does. Questions about where you'd like to work are left.
-- The packet's resume, and its cover letter where the form has a cover-letter upload.
+- The packet's resume, and its cover letter and references document where the form has an upload
+  for them.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
   states. One that asks "authorized to work without the need for sponsorship?" or "can you work
   without sponsorship?" is answered yes only when you are authorized and won't need
@@ -487,8 +496,8 @@ be read before its fill isn't filled: the run says why.
 - **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
   `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
-- **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume
-  and cover letter only; Playwright MCP refuses to upload a file from anywhere else.
+- **Uploads**: The agent runs in the packet's `.work/uploads/`, which holds copies of the resume,
+  cover letter and references document only; Playwright MCP refuses to upload a file from anywhere else.
 - **Public sites only**: Every request the agent's browser makes, redirects, frames and assets
   included, goes through a small proxy job-pipeline runs on 127.0.0.1 while that browser is open
   (`browser_proxy.py`). It connects only to public names, on the usual web ports (80 and 443), at

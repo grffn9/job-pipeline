@@ -1424,15 +1424,22 @@ def kept_as_sent(row: Mapping) -> str:
     return f"#{row['id']} is marked {status}, so its documents stay as they are"
 
 
-_PIECE_SUFFIX = {"resume": "_Resume.docx", "letter": "_Cover_Letter.docx"}
+# references.md as a Word document, for a form that takes references as a file. No piece of its
+# own: job-pipeline writes it from references.md, and again whenever that changes.
+REFERENCES_DOC = "references_doc"
+_PIECE_SUFFIX = {
+    "resume": "_Resume.docx",
+    "letter": "_Cover_Letter.docx",
+    REFERENCES_DOC: "_References.docx",
+}
 _PIECE_FILE = {"answers": ANSWERS, "references": REFERENCES}
 
 
 def piece_file(folder: Path, piece: str, person: str = "") -> str:
-    """The file in a packet folder that holds piece (REVISABLE). A resume or letter the folder
-    already has keeps its name, so packets built before the applicant's name was known (named
-    "<packet>_Resume.docx") still read; a new one is "<First>_<Last>_Resume.docx" after person
-    (file_stem), else after the folder."""
+    """The file in a packet folder that holds piece (REVISABLE, or REFERENCES_DOC). A
+    document the folder already has keeps its name, so packets built before the applicant's name
+    was known (named "<packet>_Resume.docx") still read; a new one is
+    "<First>_<Last>_Resume.docx" after person (file_stem), else after the folder."""
     if piece in _PIECE_FILE:
         return _PIECE_FILE[piece]
     suffix = _PIECE_SUFFIX[piece]
@@ -1444,6 +1451,21 @@ def piece_file(folder: Path, piece: str, person: str = "") -> str:
     if found:
         return found[0]
     return f"{file_stem(person) or folder.name}{suffix}"
+
+
+def references_document(folder: Path) -> Path | None:
+    """The packet's references as a Word document, None when it has none."""
+    path = folder / piece_file(folder, REFERENCES_DOC)
+    return path if plain_file(path) else None
+
+
+def _write_references_document(path: Path, text: str) -> None:
+    """Write the document at path from references.md's text, never through a link there."""
+    try:
+        _make_way(path)
+        references.write_document(path, text)
+    except OSError as e:
+        raise _Failed(f"couldn't write {path.name} (is it open in Word?)") from e
 
 
 def _packet_folder(row: dict, applications: Path) -> Path | None:
@@ -1583,9 +1605,20 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         unadded = int(n) <= _added_over(folder).get(piece, {}).get("version", 0) and was_added(
             folder, piece
         )
+        # first, so a document open in Word leaves both as they were
+        doc = references_document(folder) if piece == "references" else None
+        if doc is not None:
+            try:
+                now = doc.read_bytes()
+                _write_references_document(doc, read_plain(earlier))
+            except (_Failed, OSError, ValueError) as e:
+                out.message = f"couldn't put the earlier {label} back: {e}"
+                return out
         try:
             os.replace(earlier, folder / file)
         except OSError:
+            if doc is not None:
+                _put_back(doc, now)
             out.message = f"couldn't put the earlier {label} back (is {file} open in Word?)"
             return out
         day = (today or date.today()).isoformat()
@@ -1610,6 +1643,18 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
     return out
 
 
+def _put_back(path: Path, data: bytes | None) -> None:
+    """Leave path as it was, best effort: holding data, or gone for None."""
+    try:
+        if data is None:
+            path.unlink(missing_ok=True)
+        elif not plain_file(path) or path.read_bytes() != data:
+            _make_way(path)
+            path.write_bytes(data)
+    except OSError:
+        pass  # open in Word, say
+
+
 def _open_in_word(folder: Path, file: str) -> bool:
     """Whether Word holds file open: it keeps a "~$" lock file beside it, named after the file
     with up to its first two characters replaced."""
@@ -1617,10 +1662,11 @@ def _open_in_word(folder: Path, file: str) -> bool:
 
 
 def rename_documents(row: dict, *, applications: Path, person: str) -> Outcome:
-    """Name the resume and cover letter of a job's packet, built before the applicant's name
-    was known ("<packet>_Resume.docx"), after person ("Jane_Doe_Resume.docx", as a build now
-    names them) without running the agent: the versions revisions kept in REVISIONS, CHECKED's
-    entries and notes.md's mentions are renamed too, so undo and --essays-only keep working.
+    """Name the documents (resume, cover letter, references) of a job's packet, built before
+    the applicant's name was known ("<packet>_Resume.docx"), after person
+    ("Jane_Doe_Resume.docx", as a build now names them) without running the agent: the versions
+    revisions kept in REVISIONS, CHECKED's entries and notes.md's mentions are renamed too, so undo
+    and --essays-only keep working.
     Outcome "renamed" (files: the new names), "unchanged" when they already have them, or
     "failed" with why, the packet then as it was: a document open in Word or a name another
     file already has; "skipped" with why while another run works on the packet."""
@@ -1636,7 +1682,7 @@ def rename_documents(row: dict, *, applications: Path, person: str) -> Outcome:
         return out
     names = [
         (old, new)
-        for piece in ONE_PAGE_KINDS
+        for piece in _PIECE_SUFFIX
         if (old := piece_file(folder, piece)) != (new := f"{stem}{_PIECE_SUFFIX[piece]}")
         and plain_file(folder / old)
     ]
@@ -1873,6 +1919,13 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
             )
             return out
         before = _added_over(folder).get(piece, {}).get("version", 0)
+        doc = references_document(folder) if piece == "references" else None
+        if doc is not None:
+            try:
+                doc.unlink()
+            except OSError:
+                out.message = f"couldn't remove the {label} (is {doc.name} open in Word?)"
+                return out
         try:
             (folder / file).unlink()
         except OSError:
@@ -1983,6 +2036,7 @@ def add(
     survey: onboarding.Onboarding | None = None,
     person: str = "",
     references: Sequence[Mapping] = (),
+    entry: dict | None = None,
 ) -> Outcome:
     """Write a piece a job's built packet lacks (its resume, cover letter or essay answers)
     because the applicant found the application form asks for it too, from the page's review.
@@ -1990,7 +2044,8 @@ def add(
     questions themselves (essay_fields), which a packet that has answers.md gets drafted after
     the answers already there, left as they are. It is written and checked as a build writes
     it, and the packet keeps its status. Outcome "added", or "failed" with why (the packet is
-    then as it was). person (applicant_name) names a new document, as a build names it."""
+    then as it was). person (applicant_name) names a new document, as a build names it. entry is
+    the company's in sources.yaml, to read whether the form takes references as a file."""
     out = Outcome(row["id"], "failed")
     details = (details or "").strip()
     if piece not in REVISABLE:
@@ -2033,6 +2088,8 @@ def add(
             out.message = f"the packet already has {a}{label}: ask the AI to change it instead"
             return out
         _make_way(folder / file)
+        if piece == "references":
+            job.as_file = job.takes_references_file(entry)
         out = job.add(piece, file, details)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
@@ -2060,6 +2117,7 @@ class _Job:
     person: str = ""  # the applicant's name, which new documents are named after (piece_file)
     candidates: Sequence[Mapping] = ()  # the applicant's saved references, to pick from
     asked: list[forms.Field] = field(default_factory=list)  # the form's fields for references
+    as_file: bool = False  # the references go in a Word document too
     letter_template: str | None = None  # the applicant's letter template in the packet
     standard_layout: bool = False  # the survey's resume upload was skipped: none to copy
     flags: list[str] = field(default_factory=list)
@@ -2264,6 +2322,7 @@ class _Job:
                 self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
             self.asked = [f for f in p.fields or [] if forms.asks_references(f)]
+            self.as_file = any(f.kind == "file" for f in self.asked)
             if self.asked:
                 self._offer_references(resume)
         if (self.opts.essays or only) and self.essays:
@@ -2278,6 +2337,8 @@ class _Job:
         self._step("Checking your packet")
         self._review(texts)
         files = [file for _, file in docs]
+        if doc := references_document(self.folder):
+            files.append(doc.name)
         self._write_notes(files, materials, want)  # before the job is marked ready
         flagged = len(self.flags)
         self._mark_ready()
@@ -2602,7 +2663,12 @@ class _Job:
         if not picks:
             raise _Failed(f"the agent picked none of them{note and ': ' + note}")
         title = f"{self.row['title']} at {self.row['company']}"
-        _write_plain(listed, references.render(title, self.candidates, picks))
+        text = references.render(title, self.candidates, picks)
+        doc = self._references_doc
+        # first, so one that can't be written (open in Word) leaves both as they were
+        if self.as_file or plain_file(doc):
+            _write_references_document(doc, text)
+        _write_plain(listed, text)
         people = "person" if len(picks) == 1 else "people"
         self.flags.append(
             f"{REFERENCES} gives {len(picks)} {people} as references: ask each one before you "
@@ -2610,6 +2676,26 @@ class _Job:
         )
         if note:
             self.flags.append(f"references: {note}")
+
+    @property
+    def _references_doc(self) -> Path:
+        return self.folder / piece_file(self.folder, REFERENCES_DOC, self.person)
+
+    def takes_references_file(self, entry: dict | None) -> bool:
+        """Whether the job's form takes references as a file, read again from its board, else
+        from the review's browser read of it. Yes for one nobody could read: it may."""
+        try:
+            fields = posting.read_form(self.row, entry)
+        except Exception:  # noqa: BLE001 - a board that changed: the form wasn't read
+            fields = None
+        if fields is None and self.opts.browser_forms is not None:
+            kept = self.opts.browser_forms / f"{self.id}.json"
+            if agent_fill.read_url(kept) == posting.apply_url(self.row, entry):
+                fields = agent_fill.load_form(kept)
+        if fields is None:
+            return True
+        asked = [f for f in fields if forms.asks_references(f)]
+        return any(f.kind == "file" for f in asked)
 
     def _answers_text(self) -> str:
         """answers.md: each question with its help text, its draft ready to copy, and the
@@ -2817,6 +2903,8 @@ class _Job:
         work.mkdir(exist_ok=True)
         before = work / f"before-{file}"
         shutil.copyfile(path, before)
+        doc = references_document(self.folder) if piece == "references" else None
+        doc_before = doc.read_bytes() if doc is not None else None
         kind = piece
         # the prompt that wrote it: a survey packet's resume comes from profile-resume
         if piece == "resume":
@@ -2858,6 +2946,8 @@ class _Job:
                 os.replace(before, path)
             except OSError:
                 pass  # the failed revision's file stays; the message says what failed
+            if doc is not None:
+                _put_back(doc, doc_before)
             raise
         finally:
             self._clean_up()
@@ -2934,6 +3024,8 @@ class _Job:
                     pass  # the failed add's file stays; the message says what failed
             elif not more:
                 path.unlink(missing_ok=True)
+                if piece == "references":
+                    _put_back(self._references_doc, None)
             try:
                 if kept is None:
                     record.unlink(missing_ok=True)
@@ -3046,6 +3138,8 @@ class _Job:
         row, spec = self.row, self.opts.agent
         agent_name = f"{spec.name} ({spec.model})" if spec.model else spec.name
         mode = "interactive" if self.opts.interactive else "headless"
+        doc = references_document(self.folder)
+        given = REFERENCES + (f", and {doc.name} to upload" if doc else "")
         used = list(dict.fromkeys(self.used))  # the letter prompt also drafts the essays
         lines = [
             f"# {row['title']} at {row['company']}",
@@ -3058,7 +3152,7 @@ class _Job:
             lines.append(f"- The application also asks for: {', '.join(others)}")
         lines += [
             f"- Cover letter: {_letter_status(materials, want)}",
-            *([f"- References: {REFERENCES}"] if plain_file(self.folder / REFERENCES) else []),
+            *([f"- References: {given}"] if plain_file(self.folder / REFERENCES) else []),
             f"- Prompts: {'; '.join(used)}",
             f"- {sources_line(self.resume_dir, self.survey)}",
             *([f"- One-page check: {'; '.join(self.page_checks)}"] if self.page_checks else []),

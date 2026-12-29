@@ -327,17 +327,20 @@ PIECE_LABELS = {
     "letter": "Cover letter",
     "answers": "Essay answers",
     "references": "References",
+    apply.REFERENCES_DOC: "References document",
 }
 
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers, references), each one the folder has: {piece, label, file, text, page, undo,
-    remove, pdf}, text being what it says, page a .docx's page layout for the review to draw
-    (docx_page.read; None for a piece that is no .docx or one it can't read), undo whether a
-    revision kept the version it replaced, to put back, remove whether the review added it
-    (apply.was_added), so it may be taken out again, and pdf the name its PDF downloads as,
-    for a .docx when pdf is set ("" otherwise)."""
+    answers, references and their Word document), each one the folder has: {piece, label,
+    file, text, page, undo, remove, pdf}, text being what it says, page a .docx's page
+    layout for the review to draw (docx_page.read; None for a piece that is no .docx or one it
+    can't read), undo whether a revision kept the version it replaced, to put back, remove whether
+    the review added it (apply.was_added), so it may be taken out again, and pdf the name
+    its PDF downloads as, for a .docx when pdf is set ("" otherwise). The references
+    document also has follows, the piece it is written from, which is the one to change, undo or
+    remove."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -364,6 +367,8 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
             {"piece": piece, "label": label, "file": file, "text": text, "page": page,
              "undo": undo, "remove": remove, "pdf": pdf_name}
         )  # fmt: skip
+        if piece == apply.REFERENCES_DOC:
+            found[-1]["follows"] = "references"
     return found
 
 
@@ -408,6 +413,8 @@ def addable_pieces(pieces: list[dict], asks: dict[str, bool]) -> list[dict]:
     have = {p["piece"] for p in pieces}
     found = []
     for piece, label in PIECE_LABELS.items():
+        if piece == apply.REFERENCES_DOC:  # written with the references, for a form that takes it
+            continue
         if piece not in have:
             if not asks.get(piece, True):
                 continue
@@ -1995,6 +2002,7 @@ COMPANY_POSTS = frozenset(
         "/api/companies/rescan",
         "/api/companies/refresh",
         "/api/companies/board",
+        "/api/companies/widths",
     }
 )
 # a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
@@ -3104,6 +3112,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._refresh_companies(body), HTTPStatus.ACCEPTED)
         elif path == "/api/companies/board":
             self._json(self._set_board(body))
+        elif path == "/api/companies/widths":
+            self._json(self._save_company_widths(body))
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/validate":
@@ -3906,11 +3916,13 @@ class Handler(BaseHTTPRequestHandler):
         self.app.background(work)
 
     def _pull(self) -> dict:
-        """Start pulling jobs from the companies kept ticked (the same list carries on)."""
-        names = self._onboarding().selected_companies()
+        """Start pulling jobs from the companies kept ticked. Asked again it scans only the ones
+        added since, unless the job titles or level changed: then it starts over."""
+        store = self._onboarding()
+        names = store.selected_companies()
         if not names:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
-        return self._ws().pull.start(names)
+        return self._ws().pull.start(names, survey.pull_basis(store.answers()))
 
     # --- the Companies tab: the survey's company list, edited in place ---
 
@@ -3936,6 +3948,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "companies": company_rows(companies, ws.book.entries(), rows, busy, removed),
             "can_rescan": ws.company_scans is not None,
+            "widths": ws.columns.company_widths(),
         }
 
     @staticmethod
@@ -5044,6 +5057,12 @@ class Handler(BaseHTTPRequestHandler):
         body = body if isinstance(body, dict) else {}
         keys = ("order", "hidden", "sort", "widths", "heights")
         return {"layout": self._ws().columns.save(*(body.get(k) for k in keys))}
+
+    def _save_company_widths(self, body) -> dict:
+        """Save the Companies table's column widths for the signed-in account, apart from the
+        Jobs table's: {"widths": {column key: pixels}}; {} resets them."""
+        widths = body.get("widths") if isinstance(body, dict) else None
+        return {"widths": self._ws().columns.save_company_widths(widths)}
 
     def _validate_manual_url(self, body) -> str:
         """Validate and resolve a manual job's URL before profile-completion gating.

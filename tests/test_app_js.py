@@ -1159,6 +1159,30 @@ def test_a_piece_without_a_layout_still_shows_its_text():
     assert "Dear Acme," in shown["text"]
 
 
+def test_a_document_made_from_another_piece_is_only_shown_and_says_what_changes_it():
+    views = review_views()
+    references = {
+        "piece": "references",
+        "label": "References",
+        "file": "references.md",
+        "text": "Lee Park",
+        "page": None,
+        "undo": True,
+        "remove": True,
+        "pdf": "",
+    }
+    made = {**references, "piece": "references_doc", "label": "References document",
+            "file": "Jane_Doe_References.docx", "undo": False, "remove": False,
+            "follows": "references"}  # fmt: skip
+    views["/api/review/12"] = {**REVIEW, "pieces": [*REVIEW["pieces"], references, made]}
+    shown = run_page(views, actions=[{"click": "review", "id": 12}, {"tab": "references"}])
+    assert shown["reviewForm"] and shown["reviewUndo"]["shown"]
+    shown = run_page(views, actions=[{"click": "review", "id": 12}, {"tab": "references_doc"}])
+    assert not shown["reviewForm"] and not shown["reviewUndo"]["shown"]
+    said = " ".join(shown["text"])
+    assert "Made from your references" in said and "Lee Park" in said
+
+
 def undo_views(runs=None, failing=False):
     """The review of #12, whose resume a revision changed (an earlier version to put back)."""
     out = review_views(runs=runs)

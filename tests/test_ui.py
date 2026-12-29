@@ -37,6 +37,7 @@ from job_pipeline import (
     onboarding,
     pages,
     previews,
+    references,
     scan,
     ui,
 )
@@ -2212,6 +2213,7 @@ JOB_ROUTES = [
     ("POST", "/api/companies/rescan", {"names": ["Fidelity"]}),
     ("POST", "/api/companies/board", {"name": "Fidelity", "url": "https://jobs.lever.co/fidelity"}),
     ("POST", "/api/companies/refresh", {}),
+    ("POST", "/api/companies/widths", {"widths": {"notes": 300}}),
 ]
 
 
@@ -2952,6 +2954,27 @@ def test_a_column_layout_must_be_lists_of_column_keys(site, body):
     status, _, data = post(site, "/api/columns", body)
     assert status == 400 and data["error"]
     assert jobs_layout(site) == {"order": [], "hidden": []}
+
+
+def companies_widths(site) -> dict:
+    return call(site, "GET", "/api/companies")[2]["widths"]
+
+
+def test_the_companies_widths_are_saved_apart_from_the_jobs_layout(site):
+    jobs = {"order": ["company"], "hidden": [], "widths": {"company": 170}}
+    post(site, "/api/columns", jobs)
+    assert companies_widths(site) == {}
+    status, _, data = post(site, "/api/companies/widths", {"widths": {"company": 240}})
+    assert status == 200 and data == {"widths": {"company": 240}}
+    assert companies_widths(site) == {"company": 240}
+    assert jobs_layout(site) == jobs
+
+
+@pytest.mark.parametrize("body", [[], {}, {"widths": ["notes"]}, {"widths": {"notes": "wide"}}])
+def test_the_companies_widths_must_be_pixels(site, body):
+    status, _, data = post(site, "/api/companies/widths", body)
+    assert status == 400 and data["error"]
+    assert companies_widths(site) == {}
 
 
 def test_saving_a_column_layout_needs_the_pages_token_and_origin(site):
@@ -4202,6 +4225,26 @@ def test_the_pieces_download_for_submission_with_their_pdfs(site):
             "4_Acme_AI_Resume.docx", "4_Acme_AI_Resume.pdf", "answers.md",
         ]  # fmt: skip
         assert z.read("4_Acme_AI_Resume.pdf").startswith(b"%PDF")
+
+
+def test_the_references_document_is_approved_and_downloaded_like_the_others(site):
+    import io
+    import zipfile
+
+    folder = packet(site)
+    text = references.render("AI", [{"name": "Lee Park", "email": "lee@example.edu"}], [(1, "")])
+    (folder / "references.md").write_text(text, encoding="utf-8")
+    name = "4_Acme_AI_References"
+    references.write_document(folder / f"{name}.docx", text)
+    with_pdfs(site)
+    path = f"/api/review/{site.ids.ready}"
+    assert raw_get(site, f"{path}/packet-with-pdfs.zip")[0] == 403
+    assert raw_get(site, f"{path}/references_doc.pdf")[0] == 200
+    approve(site)
+    status, _, body = raw_get(site, f"{path}/packet-with-pdfs.zip")
+    assert status == 200
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert {f"{name}.docx", f"{name}.pdf", "references.md"} <= set(z.namelist())
 
 
 def test_the_review_asks_the_ai_to_revise_one_piece(site):
@@ -6654,6 +6697,22 @@ def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     assert site.fetch.calls == ["Fidelity", "Globex"]
 
 
+def test_the_pull_scans_an_added_company_and_starts_over_for_new_titles(site):
+    def pull_for(*names):
+        save_companies(site, [{"name": n, "selected": True} for n in names])
+        status, _, data = post(site, "/api/onboarding/pull", {})
+        assert status == 202 and set(data) == {"state", "started", "ended", "companies"}
+        assert site.ws.pull.wait_idle(10)
+
+    pull_for("Fidelity")
+    pull_for("Fidelity", "Globex")
+    assert site.fetch.calls == ["Fidelity", "Globex"]
+    answer = {"step": "titles", "value": ["Data Analyst"]}
+    assert post(site, "/api/onboarding/answer", answer)[0] == 200
+    pull_for("Fidelity", "Globex")
+    assert site.fetch.calls == ["Fidelity", "Globex"] * 2
+
+
 def test_the_pull_waits_for_the_companies_answer(unfinished):
     status, _, data = post(unfinished, "/api/onboarding/pull", {})
     assert status == 409 and "companies" in data["error"]
@@ -8782,6 +8841,57 @@ def test_dragging_a_rows_edge_resizes_it_wraps_its_text_and_is_remembered(site, 
     wait_for(lambda: "heights" not in saved_layout(site))
 
 
+def touch_drag(page, handle: str, dy: int) -> None:
+    """Drag a handle up or down with a finger, as real touch input: Playwright's own touchscreen
+    only taps."""
+    page.locator(handle).scroll_into_view_if_needed()
+    box = size_of(page, handle)
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    client = page.context.new_cdp_session(page)
+
+    def touch(kind: str, *points: dict) -> None:
+        client.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": list(points)})
+
+    touch("touchStart", {"x": x, "y": y})
+    for step in range(1, 5):
+        touch("touchMove", {"x": x, "y": y + dy * step / 4})
+    touch("touchEnd")
+    client.detach()
+
+
+def test_a_rows_height_is_dragged_on_a_touch_screen_clear_of_its_move_buttons(site, browser):
+    page = jobs_page(site, browser, **PHONE)
+    ids = row_ids(page)
+    first, second = ids[:2]
+    row = f"#grid tr[data-id='{first}']"
+    assert page.is_hidden(f"{row} .row-resize")
+    # The edge covers neither a move button nor the tick box, on a row of the standard height.
+    edge = size_of(page, f"{row} .row-resize-touch")
+    for control in (".move-up", ".move-down", ".sticky-1 input"):
+        box = size_of(page, f"{row} {control}")
+        assert (
+            box["x"] + box["width"] <= edge["x"] + 1 or box["y"] + box["height"] <= edge["y"] + 1
+        ), control
+    was, other = row_height(page, first), row_height(page, second)
+    touch_drag(page, f"{row} .row-resize-touch", dy=40)
+    assert row_height(page, first) == pytest.approx(was + 40, abs=2)
+    assert row_height(page, second) == pytest.approx(other, abs=2)
+    assert row_ids(page) == ids and not page.is_checked(f"{row} .sticky-1 input")
+    wait_for(lambda: list(saved_layout(site).get("heights", {})) == [str(first)])
+    # The drag was as quick as a flick, yet the first tap after it isn't swallowed.
+    page.tap(f"{row} .move-down")
+    wait_for(lambda: stored_order(site) == [second, first, *ids[2:]])
+    page.tap(f"{row} .sticky-1 input")
+    assert page.is_checked(f"{row} .sticky-1 input")
+    assert row_height(page, first) == pytest.approx(was + 40, abs=2)
+
+
+def test_the_touch_edge_stays_hidden_with_a_mouse(site, browser):
+    page = jobs_page(site, browser)
+    row = f"#grid tr[data-id='{row_ids(page)[0]}']"
+    assert page.is_visible(f"{row} .row-resize") and page.is_hidden(f"{row} .row-resize-touch")
+
+
 def test_resizing_a_ticked_row_resizes_every_ticked_row(site, browser):
     page = jobs_page(site, browser)
     ids = row_ids(page)
@@ -10115,6 +10225,52 @@ def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
         "([box, note]) => document.querySelector(box)?.value === note", arg=[box, note]
     )
     assert page.input_value("#company-list textarea[aria-label='Notes on Zeta']") == ""
+
+
+def company_head(key: str) -> str:
+    return f"#company-grid th[data-key='{key}']"
+
+
+def company_widths(site) -> dict:
+    """The Companies table's widths as the server keeps them."""
+    return ColumnPrefs(site.onboarding).company_widths()
+
+
+def test_dragging_a_companies_columns_edge_resizes_it_and_is_remembered(site, browser):
+    page = companies_page(site, browser)
+    was = size_of(page, company_head("company"))["width"]
+    drag_edge(page, f"{company_head('company')} .col-resize", dx=80)
+
+    def resized():
+        for cell in (company_head("company"), "#company-list tr[data-company='acme'] td.c-title"):
+            assert size_of(page, cell)["width"] == pytest.approx(was + 80, abs=2)
+
+    resized()
+    wait_for(lambda: set(company_widths(site)) == {"company"})
+    assert "widths" not in saved_layout(site)  # the Jobs table has a Company column too
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.click("#tab-btn-companies")
+    page.wait_for_selector("#company-list tr[data-company='acme']")
+    resized()
+
+
+def test_double_clicking_a_companies_columns_edge_fits_it_to_its_contents(site, browser):
+    page = companies_page(site, browser)
+    edge = f"{company_head('company')} .col-resize"
+    drag_edge(page, edge, dx=200)
+    wide = size_of(page, company_head("company"))["width"]
+    page.dblclick(edge)
+    fitted = size_of(page, company_head("company"))["width"]
+    assert fitted < wide
+    cut = page.eval_on_selector_all(
+        "#company-list td.c-title",
+        "tds => tds.filter(t => t.scrollWidth > t.clientWidth).length",
+    )
+    assert cut == 0  # every name shows whole
+    page.focus(edge)
+    page.keyboard.press("ArrowRight")
+    assert size_of(page, company_head("company"))["width"] == pytest.approx(fitted + 10, abs=2)
 
 
 def test_the_companies_header_does_not_cover_the_first_row(site, browser):

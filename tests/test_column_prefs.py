@@ -83,6 +83,28 @@ def test_a_size_that_is_not_a_number_of_pixels_is_refused(prefs, kind, sizes):
     assert prefs.load() == LAYOUT
 
 
+def test_the_companies_widths_are_kept_apart_from_the_jobs_layout(prefs):
+    prefs.save(**LAYOUT, **SIZES)
+    assert prefs.company_widths() == {}
+    prefs.save_company_widths({"notes": 300})
+    assert prefs.company_widths() == {"notes": 300}
+    assert prefs.load() == LAYOUT | SIZES
+    prefs.save([], [], widths={}, heights={})  # the Jobs table's reset
+    assert prefs.load() == {"order": [], "hidden": []}
+    assert prefs.company_widths() == {"notes": 300}
+    prefs.save_company_widths({})
+    assert not prefs.path.exists()
+
+
+@pytest.mark.parametrize("widths", [None, [], {"notes": "9"}, {"notes": 0}, {"notes": 5000}])
+def test_a_company_width_that_is_not_a_number_of_pixels_is_refused(prefs, widths):
+    prefs.save_company_widths({"notes": 300})
+    with pytest.raises(SurveyError):
+        prefs.save_company_widths(widths)
+    assert prefs.company_widths() == {"notes": 300}
+    assert prefs.load() == LAYOUT
+
+
 def test_broken_sizes_in_the_file_are_left_out(prefs):
     saved = LAYOUT | {"widths": {"pay": "wide", "title": 90}, "heights": [1]}
     prefs.path.write_text(json.dumps(saved), encoding="utf-8")

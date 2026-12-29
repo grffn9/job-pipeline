@@ -1556,18 +1556,120 @@ def test_a_scan_error_naming_a_file_shows_only_its_name(tmp_path):
     assert pull.snapshot()["companies"][0]["message"] == "OSError: can't read workday.json"
 
 
-def test_the_same_companies_are_not_pulled_twice_but_a_new_list_starts_over():
+def states(pull) -> list[tuple[str, str]]:
+    return [(c["name"], c["state"]) for c in pull.snapshot()["companies"]]
+
+
+def test_the_same_companies_are_not_pulled_twice():
     fetch = FakeFetch(hold=True)
     pull = onboarding.Pull(fetch)
     pull.start(["Fidelity", "Vanguard"])
     wait_for(lambda: fetch.calls == ["Fidelity"])
     pull.start(["Fidelity", "Vanguard"])  # the page asking again: carry on
-    pull.start(["Globex"])  # the list changed: the old pull stops after its company
     fetch.release.set()
     assert pull.wait_idle(10)
-    assert fetch.calls == ["Fidelity", "Globex"]
-    assert [c["name"] for c in pull.snapshot()["companies"]] == ["Globex"]
-    pull.start(["Globex"])  # finished with this list already
+    pull.start(["Vanguard", "Fidelity"])  # finished with these already, in any order
+    assert pull.wait_idle(10) and fetch.calls == ["Fidelity", "Vanguard"]
+
+
+def test_adding_a_company_after_a_pull_scans_only_that_one(tmp_path):
+    fetch = FakeFetch({"Vanguard": RuntimeError("board is down")})
+    saved = tmp_path / "pull.json"
+    pull = onboarding.Pull(fetch, saved=saved)
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    before = pull.snapshot()["companies"]
+    fetch.release.clear()
+    view = pull.start(["Globex", "Fidelity", "Vanguard"])
+    assert view["state"] == "running" and view["ended"] is None
+    assert view["companies"][1:] == before  # a failed one is a finished outcome too
+    assert saved.exists()  # a restart now carries on with the added one
+    fetch.release.set()
+    assert pull.wait_idle(10) and not saved.exists()
+    assert fetch.calls == ["Fidelity", "Vanguard", "Globex"]
+    assert states(pull) == [("Globex", "done"), ("Fidelity", "done"), ("Vanguard", "failed")]
+
+
+def test_changing_the_list_during_a_pull_scans_each_company_once():
+    fetch = FakeFetch(hold=True)
+    pull = onboarding.Pull(fetch)
+    pull.start(["Fidelity", "Vanguard", "Acme"])
+    wait_for(lambda: fetch.calls == ["Fidelity"])
+    view = pull.start(["Fidelity", "Acme", "Globex"])  # one queued goes, one comes
+    assert [c["state"] for c in view["companies"]] == ["running", "queued", "queued"]
+    fetch.release.set()
+    assert pull.wait_idle(10)
+    assert fetch.calls == ["Fidelity", "Acme", "Globex"]
+    assert {state for _, state in states(pull)} == {"done"}
+
+
+def test_removing_a_company_leaves_the_rest_as_they_were():
+    fetch = FakeFetch()
+    pull = onboarding.Pull(fetch)
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    before = pull.snapshot()
+    after = pull.start(["Vanguard"])
+    assert after == before | {"companies": before["companies"][1:]}
+    assert fetch.calls == ["Fidelity", "Vanguard"]
+
+
+def test_a_company_put_back_while_it_is_still_being_scanned_is_scanned_once():
+    fetch = FakeFetch(hold=True)
+    pull = onboarding.Pull(fetch)
+    pull.start(["Fidelity", "Vanguard"])
+    wait_for(lambda: fetch.calls == ["Fidelity"])
+    pull.start(["Vanguard"])
+    view = pull.start(["Fidelity", "Vanguard"])
+    assert [c["state"] for c in view["companies"]] == ["running", "queued"]
+    fetch.release.set()
+    assert pull.wait_idle(10)
+    assert fetch.calls == ["Fidelity", "Vanguard"]
+    assert states(pull) == [("Fidelity", "done"), ("Vanguard", "done")]
+
+
+def test_a_company_whose_scan_saved_nothing_as_it_was_removed_is_scanned_once_back():
+    fetch = FakeFetch({"Fidelity": {"state": "skipped", "message": onboarding.NOT_LISTED}})
+    pull = onboarding.Pull(fetch)
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    fetch.results.clear()
+    pull.start(["Fidelity", "Vanguard"])  # on the list again
+    assert pull.wait_idle(10)
+    assert fetch.calls == ["Fidelity", "Vanguard", "Fidelity"]
+    assert states(pull) == [("Fidelity", "done"), ("Vanguard", "done")]
+
+
+def test_new_titles_or_level_start_the_pull_over():
+    fetch = FakeFetch(hold=True)
+    pull = onboarding.Pull(fetch)
+
+    def basis(*titles, level="entry"):
+        return onboarding.pull_basis({"titles": list(titles), "experience": level})
+
+    pull.start(["Fidelity", "Vanguard"], basis("Nurse"))
+    wait_for(lambda: fetch.calls == ["Fidelity"])
+    pull.start(["Fidelity"], basis("Teacher"))  # the old pull stops after its company
+    wait_for(lambda: fetch.calls == ["Fidelity", "Fidelity"])
+    fetch.release.set()
+    assert pull.wait_idle(10)
+    pull.start(["Fidelity"], basis("Teacher"))
+    assert pull.wait_idle(10) and len(fetch.calls) == 2
+    pull.start(["Fidelity"], basis("Teacher", level="senior"))
+    assert pull.wait_idle(10) and fetch.calls == ["Fidelity"] * 3
+
+
+def test_a_resumed_pull_knows_the_titles_it_was_started_with(tmp_path):
+    saved = tmp_path / "pull.json"
+    stuck = lambda company: threading.Event().wait()  # noqa: E731 - the server stops here
+    basis = onboarding.pull_basis({"titles": ["Nurse"], "experience": "entry"})
+    onboarding.Pull(stuck, saved=saved).start(["Fidelity"], basis)
+    fetch = FakeFetch(hold=True)
+    pull = onboarding.Pull(fetch, saved=saved)
+    pull.resume()
+    wait_for(lambda: fetch.calls == ["Fidelity"])
+    pull.start(["Fidelity", "Globex"], basis)
+    fetch.release.set()
     assert pull.wait_idle(10) and fetch.calls == ["Fidelity", "Globex"]
 
 

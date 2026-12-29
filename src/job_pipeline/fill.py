@@ -359,7 +359,12 @@ def _answer(label: str, person: Applicant) -> tuple[str, str]:
 
 
 def _step(
-    f: forms.Field, person: Applicant, resume: Path, letter: Path | None, references: str = ""
+    f: forms.Field,
+    person: Applicant,
+    resume: Path,
+    letter: Path | None,
+    references: str = "",
+    references_doc: Path | None = None,
 ) -> Step | str:
     """What to do with one of the form's own fields: a Step, or why it is left ("" when it
     is left without a word, as voluntary questions are)."""
@@ -371,6 +376,8 @@ def _step(
     if forms.asks_references(f) and not forms.is_link(q):
         if references and f.kind == "long":
             return Step(f.key, f.label, "text", references)
+        if references_doc and f.kind == "file":
+            return Step(f.key, f.label, "file", str(references_doc))
         return "yours to fill in, from references.md" if references else YOURS
     if f.kind == "file":
         doc = forms.document(f)
@@ -412,10 +419,11 @@ def plan(
     resume: Path,
     letter: Path | None,
     references: str = "",
+    references_doc: Path | None = None,
 ) -> Plan:
     """What to fill on board's form (fields, None when it couldn't be read) from person's
-    profile and the packet's resume, letter and references (references.paste_text), and the
-    required questions left for them."""
+    profile and the packet's resume, letter and references (references.paste_text, and as a
+    document for a file field), and the required questions left for them."""
     standard = _STANDARD[board]
     out = Plan()
     seen: set[str] = set()
@@ -440,7 +448,7 @@ def plan(
             if value := _value(person, what):
                 got = Step(f.key, f.label, _action(what), value)
         else:
-            got = _step(f, person, resume, letter, references)
+            got = _step(f, person, resume, letter, references, references_doc)
         if isinstance(got, Step):
             add(got)
         elif got and f.required:

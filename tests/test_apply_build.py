@@ -158,6 +158,7 @@ def env(tmp_path, monkeypatch):
     )
     reads = ns.reads
     monkeypatch.setattr(posting, "read", lambda row, entry: reads.append(entry) or ns.posting)
+    monkeypatch.setattr(posting, "read_form", lambda row, entry: ns.posting.fields)
     return ns
 
 
