@@ -792,6 +792,11 @@ function resizeHandle(props, limits, { at, size, show, save, undo, fit }) {
     onpointerup: () => end(true),
     onpointercancel: () => end(false),
     onlostpointercapture: () => end(false),
+    // Chrome takes a quick finger drag for a flick, touch-action or not, and swallows the next tap
+    // as the one that stops the flick, so a move button tapped right after would do nothing.
+    ontouchmove: (e) => {
+      if (e.cancelable) e.preventDefault();
+    },
     ondblclick: (e) => {
       e.stopPropagation();
       fit();

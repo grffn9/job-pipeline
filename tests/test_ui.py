@@ -8841,6 +8841,7 @@ def test_a_rows_height_is_dragged_on_a_touch_screen_clear_of_its_move_buttons(si
     assert row_height(page, second) == pytest.approx(other, abs=2)
     assert row_ids(page) == ids and not page.is_checked(f"{row} .sticky-1 input")
     wait_for(lambda: list(saved_layout(site).get("heights", {})) == [str(first)])
+    # The drag was as quick as a flick, yet the first tap after it isn't swallowed.
     page.tap(f"{row} .move-down")
     wait_for(lambda: stored_order(site) == [second, first, *ids[2:]])
     page.tap(f"{row} .sticky-1 input")
