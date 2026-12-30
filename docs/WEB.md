@@ -613,9 +613,10 @@ determine the supported ranking keys. Packets started from the page are built fr
 Profile, with your other answers as prompt context. Each resume is written from your experiences
 (the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
 with their links and attached files as evidence, and each one's bullets are written with the
-`resume-bullets` prompt, aimed at the posting. The uploaded resume is used only for style
-(layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
-another format is styled after in a standard layout. A survey finished before experiences were
+`resume-bullets` prompt, aimed at the posting. The uploaded resume gives the style
+(layout, fonts, section order, tone and length) and any job
+or project your experiences leave out: a `.docx` is the layout each resume keeps, and another
+format is styled after in a standard layout. A survey finished before experiences were
 asked has none, so its resumes are tailored from the uploaded resume's content instead. With the
 resume upload skipped, each resume is written from your experiences in a standard layout, with
 your name, contact and education from the Profile. Each

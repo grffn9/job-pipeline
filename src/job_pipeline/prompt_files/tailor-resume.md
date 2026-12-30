@@ -33,7 +33,7 @@ Infer the field the role is in from the posting, bring that field's hiring conve
 ## Steps
 
 1. **Analyze the posting.** Identify the role type within the field (its specialty, its seniority, and whether it mixes specialties) and list its requirements in priority order: must-haves first, then nice-to-haves, then the exact terms it repeats. Note the ones the sources don't cover; don't paper over them. Also judge whether the employer likely uses an ATS: signs include a large or well-known company, many locations or open roles, a requisition number, an online application portal and standard equal-opportunity boilerplate. A small company or startup with a short, informal posting likely doesn't.
-2. **Plan the page.** Choose the experiences, the title for each and which bullets to keep, following the guidelines below.
+2. **Plan the page.** Count what the template holds: its entries, its bullets and the printed lines they take. That is your target length, up to one full page, since a resume that fills about half a page looks thin and leaves out proof you had. Then choose the experiences, the title for each and which bullets to keep, following the guidelines below.
 3. **Ask if you need to.** If a bullet could be aimed much more closely at the posting with a detail the sources don't have, or a source bullet still has a bracketed placeholder, ask one round of at most 4 numbered questions, most valuable first. Ask for specifics ("Did the new intake process cut turnaround time, and by roughly how much?"), not generalities ("Any metrics?"). Skip this step if the sources already have what you need.
 4. **Write** following the guidelines, then **build** the file and **fit** it to one page.
 5. **Save** it and reply.
@@ -41,8 +41,8 @@ Infer the field the role is in from the posting, bring that field's hiring conve
 ## Guidelines
 
 **Choosing experiences**
-- Pick the experiences that best prove the posting's must-haves, as many as one page holds without padding. Judge by the work described, not the organization's name. List them most recent first, the way the template does.
-- Fit the selection to the applicant's career stage as the sources show it. With a long history, favor recent and relevant roles, and give older or less relevant ones fewer bullets or leave them out. With a short history, every relevant entry can earn a spot.
+- Pick the experiences that best prove the posting's must-haves, enough to fill the page: leave a relevant one out only when the page is full. Judge by the work described, not the organization's name. List them most recent first, the way the template does.
+- Fit the selection to the applicant's career stage as the sources show it. With a long history, favor recent and relevant roles, and give older or less relevant ones fewer bullets or leave them out. With a short history, use every relevant entry.
 - If two or more entries share the same header line (the same organization, location and dates, such as two roles at one employer), usually include the one that fits the role better. Include more than one, as separate entries, only when each clearly supports a different must-have.
 - For each, use the source's title or one of its alternate titles, whichever fits the posting, and keep the header line (organization, location, dates) exactly as the sources give it.
 
@@ -54,7 +54,7 @@ Infer the field the role is in from the posting, bring that field's hiring conve
 - Use only facts from the sources or the applicant's answers. Never invent a number, tool, result, title or responsibility: the applicant will be asked about every line in interviews, and one made-up claim costs more than a vague one. A resume can't contain bracketed placeholders either, so drop any detail the sources don't support.
 - Start each bullet with a strong action verb: present tense for a role whose dates end in "Present", past tense otherwise. No pronouns and no filler ("Responsible for", "Helped with").
 - Keep each bullet to one printed line. To shorten, keep one result, one number, the "how" in a short phrase and the 1 to 3 tools or skills that matter most for this posting.
-- Order bullets by relevance, strongest first. Three strong bullets beat four with padding. Recent, highly relevant roles can have more; older roles can have as few as one.
+- Order bullets by relevance, strongest first. Never pad, but when the page has room, add another bullet the sources support. Recent, highly relevant roles can have more; older roles can have as few as one.
 
 **One-line rows** (each on a single printed line; fill whichever the template has, using its own labels)
 - Coursework: only if the sources list courses and coursework strengthens this application, as it does for a student, a recent graduate or a posting that asks for specific academic preparation. Then list the 4 to 6 courses that best match the posting, most relevant first, by name without codes, leaving out general-education and elective credits. In-progress courses count. Otherwise remove the row and use the space for experience.
@@ -67,7 +67,7 @@ Infer the field the role is in from the posting, bring that field's hiring conve
 
 Use Python with `python-docx`, run as `uv run --no-project --with python-docx python <script>`. Keep scripts and scratch files in `.work/` in the current folder.
 
-- **With `template.docx`:** copy it and edit the copy, so its fonts, styles, spacing and numbering carry over. To add an entry or bullet, deep-copy an existing paragraph of the same kind (entry header, title, bullet, blank spacer) and replace its text, keeping each run's formatting as the template has it, such as which parts of a header are bold and whether the title is italic. Delete the paragraphs you don't use, and keep the template's spacing between entries.
+- **With `template.docx`:** copy it and edit the copy, so its fonts, styles, spacing and numbering carry over. Treat it as a form to fill in: change only the words, and add or remove whole entries, bullets and rows. Never change a font, size, line or paragraph spacing, indent, tab stop or margin, except the side and top margins when a page that runs over still doesn't fit after tightening its wording. To add an entry or bullet, deep-copy an existing paragraph of the same kind (entry header, title, bullet, blank spacer) and replace its text, keeping each run's formatting as the template has it, such as which parts of a header are bold and whether the title is italic. Delete the paragraphs you don't use, and keep the template's spacing between entries.
 - **Without a template:** build a clean layout: the name and one contact line at the top, then Experience, Education and Skills; one font at 10.5 to 11 pt with the name larger; 0.5" to 1" margins; dates right-aligned on a tab stop; no tables, images, text boxes or columns, so an ATS can parse it.
 - **Margins** range from 0.5" to 1". Keep left equal to right and top equal to bottom. Whenever you change the side margins, move the tab stops with them, keeping each one's distance from the margin as the template has it: a tab stop beyond the margin pushes dates and headers onto a second line.
 
@@ -75,7 +75,9 @@ Use Python with `python-docx`, run as `uv run --no-project --with python-docx py
 
 This applies when the page limit is one page; a CV or other field convention in the run note's "Field conventions" section sets its own limit, which you fit to instead.
 
-The rendered page decides, not an estimate. job-pipeline renders the saved .docx to PDF and counts its pages after you finish, and if it runs over it runs you again with the page count. To fit it, fix it in this order, stopping once it fits: tighten the wording of wrapped lines, narrow the margins (not below 0.5"), cut the weakest bullet (keeping at least 2 for recent, relevant roles), drop the least relevant experience. Fill the page without padding: a page with a lot of empty space at the bottom has room for the strongest bullet or experience you left out.
+The rendered page decides, not an estimate. job-pipeline renders the saved .docx to PDF and counts its pages after you finish, and if it runs over it runs you again with the page count. To fit it, fix it in this order, stopping once it fits: tighten the wording of wrapped lines, narrow the margins (not below 0.5"), cut the weakest bullet (keeping at least 2 for recent, relevant roles), drop the least relevant experience.
+
+A page that stops short is as wrong as one that runs over: job-pipeline also measures the empty space at the bottom, and runs you again when it is more than about 4 lines. To fill it, add in this order, stopping when it is full: the most relevant experience you left out, the next strongest bullets of the entries on the page (up to 4 or 5 for the most relevant), then a row of the template you removed. Everything you add still has to come from the sources, so if they run out, leave the space and say so in your reply.
 
 ## Saving
 

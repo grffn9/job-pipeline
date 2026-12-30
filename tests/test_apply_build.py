@@ -1662,7 +1662,9 @@ def test_a_survey_built_resume_is_written_from_the_profile_experiences(env):
     first = runner.prompts[0]
     assert PROFILE_PROMPT in first
     assert "resume/experiences.json" in first and "resume/setup-answers.json" in first
-    assert "only for style" in first and f"Save the result as exactly `{RESUME}`" in first
+    # the upload gives the style, and the work the experiences leave out
+    assert "an entry only the upload has counts as an experience here" in first
+    assert f"Save the result as exactly `{RESUME}`" in first
     assert "profile-resume (bundled" in notes_of(env)
     checked = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
     assert checked["documents"][0]["prompt"].startswith("profile-resume (bundled")
@@ -2432,6 +2434,77 @@ def test_a_fitting_run_that_leaves_the_resume_as_it_was_is_checked_again(env, re
     out, runner = env.build(FakeRunner([Run(), Run(save=False)]))
     assert out.status == "built", out.message
     assert len(seen) == 2 and any("runs to 2 pages" in f for f in out.flags)
+
+
+@pytest.fixture
+def spaces(monkeypatch, rendered):
+    """The inches each render in turn leaves empty (0 when none are left)."""
+    from job_pipeline import pages
+
+    left = []
+    monkeypatch.setattr(pages, "pdf_space", lambda pdf: left.pop(0) if left else 0.0)
+    return left
+
+
+def test_a_resume_that_leaves_much_of_its_page_empty_gets_a_run_to_fill_it(env, rendered, spaces):
+    spaces += [3.8, 0.2]
+    fuller = Run(paragraphs=("Jane Doe", "Built agents at Acme.", "More."), reply="Added one.")
+    out, runner = env.build(FakeRunner([Run(), fuller]))
+    assert out.status == "built", out.message
+    note = apply.run_note("resume", output=RESUME, pages=1, space=3.8)
+    assert runner.prompts[1].endswith("\n\n" + note)
+    assert "about 3.8 inches empty" in note and "about 20 more printed lines" in note
+    assert runner.logs[1] == env.folder() / ".work" / "resume-fill"
+    assert apply.docx_text(env.folder() / RESUME).endswith("More.")
+    assert not any("page" in f for f in out.flags)
+    assert "resume 1 page after a second run to fill it (Fake)" in notes_of(env)
+
+
+def test_a_filled_resume_that_runs_over_is_fitted(env, rendered, spaces):
+    rendered[0][:] = [1, 2, 1]
+    spaces += [3.8, 0, 0.1]
+    runs = [Run(), Run(reply="Filled."), Run(paragraphs=("Jane Doe", "Fits."), reply="Cut.")]
+    out, runner = env.build(FakeRunner(runs))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 3 and not any("page" in f for f in out.flags)
+    assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nFits."
+    assert "Filled.\n\nCut." in notes_of(env)
+
+
+@pytest.mark.parametrize(
+    "counts, later",
+    [
+        ([1, 2, 2], [Run(paragraphs=("Too long",), reply="Bad.")] * 2),  # over, even once fitted
+        ([1, None], [Run(paragraphs=("Unknown",), reply="Bad.")]),  # can't be measured
+        ([1], [Run(returncode=1, err="crashed")]),
+        ([1], [Run(broken=True, reply="Bad.")]),
+    ],
+)
+def test_a_fill_that_goes_wrong_keeps_the_page_that_fitted(env, rendered, spaces, counts, later):
+    rendered[0][:] = counts
+    spaces += [3.8]
+    out, _ = env.build(FakeRunner([Run(), *later]))
+    assert out.status == "built", out.message
+    assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nBuilt agents at Acme."
+    assert any("leaves about 3.8 inches of its page empty" in f for f in out.flags)
+    assert "Bad." not in notes_of(env)
+
+
+def test_a_resume_cut_too_far_to_fit_is_filled_again(env, rendered, spaces):
+    rendered[0][:] = [2, 1, 1]
+    spaces += [0, 2.0, 0.1]
+    out, runner = env.build(FakeRunner([Run(), Run(), Run()]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 3
+    assert "resume 1 page after a second run to fit and fill it (Fake)" in notes_of(env)
+
+
+def test_a_revision_is_never_filled(env, rendered, spaces):
+    built(env)
+    spaces[:] = [4.0]
+    out, runner = revise(env, "resume", "Make it much shorter")
+    assert out.status == "revised", out.message
+    assert len(runner.calls) == 1 and not out.flags
 
 
 def test_with_no_pdf_exporter_the_check_is_skipped_and_noted(env):

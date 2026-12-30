@@ -1784,7 +1784,8 @@ class Onboarding:
 
     def has_sources(self) -> bool:
         """Whether the survey has something to build packets from: saved experiences (a
-        resume upload is then only its style) or an uploaded resume on disk."""
+        resume upload then gives its style and whatever work they leave out) or an uploaded
+        resume on disk."""
         with self._lock:
             answers = self._read()["answers"]
             return _has_experiences(answers) or self._resume(answers) is not None

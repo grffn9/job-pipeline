@@ -270,7 +270,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   keeping keys and comments and holding a file whose own values differ unless `--force`.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
-  and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
+  and counts its pages, and one that runs over gets a second agent run to fit it, a one-page resume with over `apply.MAX_SPACE` inches empty (`pages.pdf_space`) one to fill it, undone if it spoils the page; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it; with a
   resume upload the `education` answer stays out, but its skills go in as a top-level `skills` list),
   which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style; a `cover_letter.docx` an earlier build drafted is kept when the step is skipped again, and `/api/onboarding/letter-draft` downloads it or, + `/remove`, discards it; the uploads themselves download from `/api/onboarding/files/<step>`, `Onboarding.uploaded`); `apply.resume_prompt` runs the

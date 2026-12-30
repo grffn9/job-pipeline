@@ -5,9 +5,11 @@ built with JOB_PIPELINE_REQUIRE_LIBREOFFICE=1, where a missing soffice fails ins
 """
 
 import os
+import re
 
 import pytest
 import test_apply_build
+from pypdf import PdfReader
 from test_apply_build import FakeRunner, Run, notes_of, write_docx
 
 from job_pipeline import pages
@@ -39,12 +41,31 @@ def test_libreoffice_renders_a_docx_whose_pages_are_counted(tmp_path, paragraphs
     assert pages.pdf_pages(pdf) == count
 
 
-def test_apply_notes_the_page_count_libreoffice_gives(env):
+@pytest.fixture
+def full_page(tmp_path) -> tuple[str, ...]:
+    """The paragraphs that fill one page as LibreOffice lays it out here."""
+    src = write_docx(tmp_path / "long.docx", [f"Line {n}" for n in range(1, 201)])
+    out = tmp_path / "long"
+    out.mkdir()
+    first = PdfReader(pages.libreoffice(src, out)).pages[0].extract_text()
+    last = max(int(n) for n in re.findall(r"Line (\d+)", first))
+    return tuple(f"Line {n}" for n in range(1, last + 1))
+
+
+def test_apply_notes_the_page_count_libreoffice_gives(env, full_page):
     """Everything in Apply's check but the agent: a resume over a page is sent back to be
     fitted, then notes.md gives the fitted one's count."""
-    out, runner = env.build(FakeRunner([Run(paragraphs=TWO_PAGES), Run()]))
+    out, runner = env.build(FakeRunner([Run(paragraphs=TWO_PAGES), Run(paragraphs=full_page)]))
     assert out.status == "built", out.message
     assert "- One-page check: resume 1 page after a second run to fit it (LibreOffice)" in (
         notes_of(env)
     )
     assert "runs to 2 pages" in runner.prompts[1]
+
+
+def test_a_short_resume_is_measured_and_filled(env, full_page):
+    out, runner = env.build(FakeRunner([Run(), Run(paragraphs=full_page)]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2 and "inches empty at the bottom" in runner.prompts[1]
+    assert "resume 1 page after a second run to fill it (LibreOffice)" in notes_of(env)
+    assert not any("empty" in f for f in out.flags)

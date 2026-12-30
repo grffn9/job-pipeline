@@ -123,7 +123,11 @@ How the agent runs (`--llm claude` by default, or `copilot`, experimental):
   to PDF itself, outside the agent and its sandbox, and counts the pages. One that runs over
   gets a second run told the page count to fit it; one still over (or over after an
   `--interactive` session, which gets no second run) is flagged, as is one whose pages couldn't
-  be counted again after the second run. `notes.md` gives each result.
+  be counted again after the second run. A one-page resume that leaves more than 0.75 inches
+  empty at the bottom gets a run told how much room there is, to add experiences and bullets it
+  left out; if that spoils a page that fitted, the shorter version is kept, and one still short
+  is flagged. A revision is never filled, since you may have asked for less.
+  `notes.md` gives each result.
 - **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
   you can answer the prompt's questions and approve anything else it wants to do. There is no
   timeout. With `--essays`, the questions-mode session runs your prompt's brainstorm and
