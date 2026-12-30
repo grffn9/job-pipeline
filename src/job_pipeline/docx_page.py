@@ -26,6 +26,8 @@ from __future__ import annotations
 import math
 import posixpath
 import re
+import shutil
+import tempfile
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator
@@ -227,6 +229,35 @@ def unpacked(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
         if len(data) <= limit:
             return data
     raise zipfile.BadZipFile(f"{name} is too big")
+
+
+MAX_XML = 20 * 1024 * 1024  # what a part that is rewritten may unpack to
+_MAX_FILE = 200 * 1024 * 1024  # and the whole file, whose fonts may be large
+UNREADABLE = (OSError, zipfile.BadZipFile, zlib.error, LookupError, RuntimeError, EOFError)
+
+
+def rewrite(docx: Path, name: str, change: Callable[[bytes], bytes]) -> bool:
+    """Replace one part of docx with what change makes of it, keeping every other part's bytes:
+    whether that changed anything. One of UNREADABLE when it can't, and docx is as it was."""
+    with zipfile.ZipFile(docx) as z:
+        if name not in z.namelist():
+            return False
+        old = unpacked(z, name, MAX_XML)
+        new = change(old)
+        if new == old:
+            return False
+        with tempfile.TemporaryDirectory(prefix="job-pipeline-docx-") as tmp:
+            made = Path(tmp) / "document.docx"
+            left = _MAX_FILE
+            with zipfile.ZipFile(made, "w") as out:
+                for info in z.infolist():
+                    data = unpacked(z, info.filename, left)
+                    left -= len(data)
+                    data = new if info.filename == name else data
+                    out.writestr(info.filename, data, zipfile.ZIP_DEFLATED)
+            z.close()  # Windows can't replace a file that is open
+            shutil.copyfile(made, docx)
+    return True
 
 
 def _rels(z: zipfile.ZipFile, part: str) -> dict[str, str]:

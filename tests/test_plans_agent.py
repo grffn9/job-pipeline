@@ -330,10 +330,11 @@ def test_it_needs_linux_the_sandbox_and_the_accounts_own_plans(monkeypatch):
 
 
 def test_a_build_and_its_one_page_fit_run_on_the_plans(service, unboxed, tmp_path, monkeypatch):
-    """apply.build with the real Runner: the resume, then a second run as it renders to 2 pages."""
+    """apply.build with the real Runner: the resume, then a second run as it renders to 2 pages,
+    with its margins narrowed too."""
     for name, value in ENV.items():
         monkeypatch.setenv(name, value)
-    counts = [apply.pages.Rendered(2, "LibreOffice"), apply.pages.Rendered(1, "LibreOffice")]
+    counts = [apply.pages.Rendered(n, "LibreOffice") for n in (2, 2, 1)]
     monkeypatch.setattr(apply.pages, "count", lambda path: counts.pop(0))
     text = "Ship agents to customers with Python. " * 20
     posting = Posting(text, [], "greenhouse")

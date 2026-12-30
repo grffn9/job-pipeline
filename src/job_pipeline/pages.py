@@ -15,7 +15,9 @@ security runs no unsigned macros). A .docx can't hold macros in the first place.
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +30,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
-from . import service_tokens
+from . import docx_page, margins, service_tokens
 
 WINDOWS = os.name == "nt"
 MACOS = sys.platform == "darwin"
@@ -52,6 +54,8 @@ class Rendered:
     by: str  # the exporter that rendered it
     # inches left empty below the last page's text, above its bottom margin (None: unknown)
     space: float | None = field(default=None, compare=False)
+    # the printed lines on the last page (None: unknown)
+    lines: int | None = field(default=None, compare=False)
 
 
 def _lines(text: str) -> list[str]:
@@ -105,12 +109,32 @@ def _soffice() -> str | None:
     return next((str(p) for p in places if p.is_file()), None)
 
 
+# A Google Docs download sets its lists' bullets in Noto Sans Symbols, which has none of these
+# characters. Word then draws them in Times New Roman, on a line of that font's height, while
+# LibreOffice keeps the height of the font named, half as tall again: a page of bullets that is
+# full in LibreOffice then ends an inch and a half early in Word.
+_LEVEL = re.compile(rb"<w:lvl\b.*?</w:lvl>", re.DOTALL)
+_BULLET = re.compile('w:lvlText w:val="(?:●|○|■|▪)"'.encode())
+
+
+def _bullets_as_in_word(numbering: bytes) -> bytes:
+    def level(m: re.Match[bytes]) -> bytes:
+        if not _BULLET.search(m[0]):
+            return m[0]
+        return m[0].replace(b'"Noto Sans Symbols"', b'"Times New Roman"')
+
+    return _LEVEL.sub(level, numbering)
+
+
 def libreoffice(docx: Path, out: Path) -> Path:
-    """Export with LibreOffice, on a profile of its own in `out` (the person's own profile
+    """Export with LibreOffice, docx (a copy, as every exporter gets) first changed to lay its
+    bullets out as Word does, on a profile of its own in `out` (the person's own profile
     is never touched, and a second run never waits on its lock)."""
     exe = _soffice()
     if not exe:
         raise Unavailable("LibreOffice isn't installed")
+    with contextlib.suppress(*docx_page.UNREADABLE):  # then it is rendered as it is
+        docx_page.rewrite(docx, "word/numbering.xml", _bullets_as_in_word)
     profile = (out / "profile").as_uri()
     _run([exe, f"-env:UserInstallation={profile}", "--headless", "--norestore",
           "--convert-to", "pdf", "--outdir", str(out), str(docx)], "LibreOffice")  # fmt: skip
@@ -352,11 +376,10 @@ def pdf_pages(pdf: Path) -> int:
         raise ExportError(f"{pdf.name} isn't a readable PDF ({e})") from None
 
 
-def pdf_space(pdf: Path) -> float | None:
-    """The inches left empty between the last page's lowest text and its bottom margin, taken
-    to be as deep as the top one (from 0.5 to 1 inch). None for a page with no text, or one
-    that can't be measured: the page count still stands."""
-    spots: list[tuple[float, float]] = []  # each piece of text's baseline and height, in points
+def _spots(pdf: Path) -> tuple[list[tuple[float, float]], float, float] | None:
+    """Each piece of text on the last page as its baseline and height, and the page's bottom and
+    top, all in points. None for a page with no text, or one that can't be read."""
+    spots: list[tuple[float, float]] = []
 
     def visit(text, cm, tm, _font, size):
         if text.strip():
@@ -369,10 +392,30 @@ def pdf_space(pdf: Path) -> float | None:
         bottom, top = float(page.mediabox.bottom), float(page.mediabox.top)
     except Exception:  # pypdf raises many kinds on odd content, and this is only a measure
         return None
-    if not spots:
+    return (spots, bottom, top) if spots else None
+
+
+def pdf_space(pdf: Path, margin: float | None = None) -> float | None:
+    """The inches left empty between the last page's lowest text and its bottom margin (in inches;
+    when not given, taken to be as deep as the top one, from 0.5 to 1 inch). None for a page with
+    no text, or one that can't be measured: the page count still stands."""
+    if (found := _spots(pdf)) is None:
         return None
-    margin = min(max(top - max(y + height for y, height in spots), 36), 72)
-    return max(0.0, (min(y for y, _ in spots) - bottom - margin) / 72)
+    spots, bottom, top = found
+    if margin is None:
+        margin = min(max(top - max(y + height for y, height in spots), 36), 72) / 72
+    return max(0.0, (min(y for y, _ in spots) - bottom) / 72 - margin)
+
+
+def pdf_lines(pdf: Path) -> int | None:
+    """The printed lines on the last page: its baselines, those within 3 points taken as one."""
+    if (found := _spots(pdf)) is None:
+        return None
+    lines, last = 0, None
+    for y in sorted(y for y, _ in found[0]):
+        if last is None or y - last > 3:
+            lines, last = lines + 1, y
+    return lines
 
 
 def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Rendered:
@@ -400,7 +443,10 @@ def render(
             out.mkdir()
             try:
                 pdf = export(copy, out)
-                rendered = Rendered(pdf_pages(pdf), name, pdf_space(pdf))
+                sides = margins.read(copy)
+                rendered = Rendered(
+                    pdf_pages(pdf), name, pdf_space(pdf, sides and sides[1]), pdf_lines(pdf)
+                )
                 if keep is not None:
                     shutil.copyfile(pdf, keep)
                 return rendered
