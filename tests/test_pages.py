@@ -588,3 +588,37 @@ def test_only_google_docs_bullets_change_font_for_libreoffice():
     kept = level("•", "Noto Sans Symbols") + level("o", "Courier New")
     before = (level("●", "Noto Sans Symbols") + kept).encode()
     assert pages._bullets_as_in_word(before) == (level("●", "Times New Roman") + kept).encode()
+
+
+@pytest.mark.parametrize(
+    "drawn_in, unmatched",
+    [("Resume Garamond", ()), ("Garamond,Garamond MT", ()), ("DejaVu Serif", ("Garamond",))],
+)
+def test_a_font_drawn_in_one_of_other_widths_is_unmatched(monkeypatch, drawn_in, unmatched):
+    monkeypatch.setattr(pages.sys, "platform", "linux")
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(pages.docx_page, "fonts", lambda docx: {"Garamond": 95, "Odd One": 5})
+    asked = []
+
+    def run(argv, **kwargs):
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, drawn_in, "")
+
+    monkeypatch.setattr(pages.subprocess, "run", run)
+    assert pages.unmatched_fonts(Path("resume.docx")) == unmatched
+    assert [argv[-1] for argv in asked] == [":family=Garamond"]  # not one with little text
+
+
+def test_fonts_are_not_judged_where_fontconfig_cant_tell(monkeypatch):
+    monkeypatch.setattr(pages.shutil, "which", lambda name: None)
+    assert pages.unmatched_fonts(Path("resume.docx")) == ()
+
+
+def test_words_own_bullets_take_symbols_height_only_where_its_stand_in_is():
+    level = (
+        '<w:lvl w:ilvl="0"><w:lvlText w:val="\uf0b7"/><w:rPr><w:rFonts w:ascii="Symbol" '
+        'w:hAnsi="Symbol"/></w:rPr></w:lvl>'
+    ).encode()
+    assert pages._bullets_as_in_word(level) == level
+    changed = pages._bullets_as_in_word(level, symbol=True).decode()
+    assert 'w:val="•"' in changed and changed.count('"Resume Symbol"') == 2

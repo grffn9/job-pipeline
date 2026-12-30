@@ -6,6 +6,7 @@ tmp_path.
 """
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -2561,6 +2562,27 @@ def test_a_fitting_run_is_told_how_many_lines_run_over():
     note = apply.run_note("resume", output=RESUME, pages=2, lines=3)
     assert "runs to 2 pages, with 3 printed lines on the last." in note
     assert "printed line" not in apply.run_note("resume", output=RESUME, pages=3, lines=3)
+
+
+@pytest.mark.parametrize("count, space", [(2, 0), (1, 4.0)])
+def test_a_resume_in_a_font_with_no_match_is_flagged_and_never_cut_or_filled(
+    env, rendered, spaces, margins_are, monkeypatch, count, space
+):
+    from job_pipeline import pages
+
+    real = pages.count
+    monkeypatch.setattr(
+        pages, "count", lambda docx: dataclasses.replace(real(docx), unmatched=("Optima",))
+    )
+    margins_are[:] = [(0.6, 0.6)]
+    rendered[0][:] = [count]
+    spaces += [space]
+    out, runner = env.build(FakeRunner([Run()]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 and margins_are == [(0.6, 0.6)]
+    [flag] = [f for f in out.flags if "Optima" in f]
+    assert "couldn't be checked" in flag and "open it in Word" in flag
+    assert "a guess without Optima" in notes_of(env)
 
 
 def test_a_revision_is_never_filled(env, rendered, spaces):

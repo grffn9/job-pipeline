@@ -128,6 +128,9 @@ How the agent runs (`--llm claude` by default, or `copilot`, experimental):
   rows, bullets and experiences it left out; the fullest version that fitted is kept. What is
   still empty then goes to the top and bottom margins, which job-pipeline sets between 0.5 and
   0.85 inches (and narrows first when a page runs over), and one still short is flagged. A revision is never filled, since you may have asked for less.
+  The check needs the document's font, or one as wide: the Docker image covers Garamond, Calibri,
+  Cambria, Georgia, Arial, Times New Roman and Courier New. On Linux a document in any other font
+  that isn't installed is flagged for you to check in Word, and is never cut or filled.
   `notes.md` gives each result.
 - **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
   you can answer the prompt's questions and approve anything else it wants to do. There is no

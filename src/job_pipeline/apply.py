@@ -2584,13 +2584,18 @@ class _Job:
         Filling takes up to MAX_FILLS runs, and one that overshoots is fitted. The fullest page
         that fitted is what stays, whatever a later run does to it. job-pipeline sets a resume's
         top and bottom margins itself: narrower before a run to fit it, and wider over what the
-        runs left empty. The result for notes.md, and the flag when it still runs over or short,
+        runs left empty. One set in a font this machine has no match for is left as it is, since a
+        measure in other widths would cut lines that fit, and flagged for the person to check.
+        The result for notes.md, and the flag when it still runs over or short,
         or when the render after a run to fit it fails, so nothing shows it fits. A machine with
         no PDF exporter skips the check and says so."""
         limit = self._page_limit(kind)
         path = self.folder / output
         margins_ours = kind == "resume" and limit == 1 and not self.opts.interactive
         fill = fill and kind == "resume" and limit == 1
+
+        def guessed(r: pages.Rendered | str) -> bool:
+            return isinstance(r, pages.Rendered) and limit is not None and bool(r.unmatched)
 
         def over(r: pages.Rendered | str) -> bool:
             return isinstance(r, pages.Rendered) and limit is not None and r.pages > limit
@@ -2604,7 +2609,7 @@ class _Job:
         def measured() -> pages.Rendered | str:
             """The page as saved, or with its margins narrowed when only that makes it fit."""
             now = self._pages(output)
-            if margins_ours and over(now):
+            if margins_ours and over(now) and not guessed(now):
                 return self._with_margins(output, now, margins.narrowed)
             return now
 
@@ -2614,6 +2619,8 @@ class _Job:
         best = None  # the fullest one page so far: its bytes, render, replies and runs by then
         undone = False
         while not self.opts.interactive and len(ran) < MAX_PAGE_RUNS:
+            if guessed(found):
+                break
             if one_page(found) and (best is None or found.space <= best[1].space):
                 best = (path.read_bytes(), found, len(self.replies), len(ran))
             if over(found) and ran[-1:] != ["fit"]:
@@ -2656,7 +2663,7 @@ class _Job:
                 del self.replies[replies:]
                 undone = len(ran) > runs
                 del ran[runs:]
-        if margins_ours and short(found):
+        if margins_ours and short(found) and not guessed(found):
             found = self._with_margins(output, found, lambda now: margins.widened(now, found.space))
         if isinstance(found, str):
             if ran:
@@ -2673,6 +2680,15 @@ class _Job:
             again += ", with a run to fill it undone"
         count = f"{found.pages} page{'s' if found.pages > 1 else ''}"
         check = f"{_KINDS[kind]} {count}{again} ({found.by})"
+        if guessed(found):
+            named = " and ".join(found.unmatched)
+            return (
+                f"{check}, a guess without {named}",
+                f"{output} is set in {named}, which isn't installed here, so its length couldn't "
+                f"be checked: open it in Word and make sure it fills {_pages_phrase(limit)} and "
+                "no more, or use a resume in Garamond, Calibri, Cambria, Georgia, Arial or Times "
+                "New Roman",
+            )
         if over(found):
             even = " even after a run to fit it" if ran else ""
             return (
