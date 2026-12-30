@@ -208,6 +208,7 @@ def test_libreoffice_runs_headless_with_pinned_arguments_and_its_own_profile(
     tmp_path, monkeypatch, ran
 ):
     monkeypatch.setattr(pages, "_soffice", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(pages, "_fc_match", lambda: None)  # the export is the only run
     src = tmp_path / "doc.docx"
     src.write_bytes(b"PK")
     out = tmp_path / "out"
