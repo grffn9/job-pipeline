@@ -427,6 +427,8 @@
         <ul id="review-checks"></ul>
       </section>
       <nav class="review-tabs" id="review-tabs" role="tablist" aria-label="Packet documents"></nav>
+      <!-- The one part that scrolls: the footer, its errors and the approval stay in view. -->
+      <div class="review-body">
       <div class="review-main">
         <article class="review-preview" id="review-preview" aria-label="Preview" tabindex="0"></article>
         <aside class="review-side">
@@ -464,10 +466,6 @@
           </section>
         </aside>
       </div>
-      <!-- Outside the collapsed build controls, so a failure of any packet AI action shows. -->
-      <p class="survey-error" id="packet-build-error" role="alert" hidden></p>
-      <!-- Shown when an AI action finds no AI connected (app.js showAiSetup). -->
-      <div class="ai-setup" id="packet-ai-setup" role="alert" hidden></div>
       <details class="packet-build" id="packet-build">
         <summary id="packet-build-summary">Build the packet with your AI: upload a resume, or add your own questions</summary>
         <label for="packet-upload">Upload your resume or CV to tailor (.docx, .pdf or .txt)</label>
@@ -488,34 +486,44 @@
           <button type="button" id="packet-answer" disabled>Answer my questions</button>
         </div>
       </details>
-      <section class="review-packet" id="review-packet" aria-labelledby="review-packet-title" hidden>
-        <h3 id="review-packet-title">Packet preview and approval</h3>
-        <p class="review-note" id="review-approval" role="status"></p>
-        <pre class="review-packet-text" id="review-packet-text" tabindex="0"></pre>
-        <form id="packet-revise-form" class="review-form">
-          <label for="packet-revise-notes">Ask the AI to revise the packet (clears approval)</label>
-          <select id="packet-revise-piece" aria-label="Piece to revise">
-            <option value="resume">Resume</option>
-            <option value="letter">Cover letter</option>
-            <option value="answers">Answers</option>
-          </select>
-          <textarea id="packet-revise-notes" rows="3" maxlength="2000"></textarea>
-          <p class="review-note muted" id="packet-revise-note">This rebuilds a resume or cover
-            letter as plain text, page header included: its formatting is replaced, so its styles,
-            bullets, tables, pictures, links, footer and footnotes are lost. To keep them, use
-            Revise with AI above, which edits the document itself. Answers keep theirs.</p>
-          <p class="survey-error" id="packet-revise-error" role="alert" hidden></p>
-          <button type="submit" id="packet-revise-submit" aria-describedby="packet-revise-note">Revise packet</button>
-        </form>
-        <button type="button" id="review-approve" class="primary">Approve packet</button>
+      <section class="review-packet" id="review-packet" aria-label="The whole packet" hidden>
+        <details class="review-more">
+          <summary>Read the whole packet as plain text</summary>
+          <pre class="review-packet-text" id="review-packet-text" tabindex="0"></pre>
+        </details>
+        <details class="review-more">
+          <summary>Rebuild a piece as plain text with your AI</summary>
+          <form id="packet-revise-form" class="review-form">
+            <label for="packet-revise-notes">Ask the AI to revise the packet (clears approval)</label>
+            <select id="packet-revise-piece" aria-label="Piece to revise">
+              <option value="resume">Resume</option>
+              <option value="letter">Cover letter</option>
+              <option value="answers">Answers</option>
+            </select>
+            <textarea id="packet-revise-notes" rows="3" maxlength="2000"></textarea>
+            <p class="review-note muted" id="packet-revise-note">This rebuilds a resume or cover
+              letter as plain text, page header included: its formatting is replaced, so its styles,
+              bullets, tables, pictures, links, footer and footnotes are lost. To keep them, use
+              Revise with AI above, which edits the document itself. Answers keep theirs.</p>
+            <p class="survey-error" id="packet-revise-error" role="alert" hidden></p>
+            <button type="submit" id="packet-revise-submit" aria-describedby="packet-revise-note">Revise packet</button>
+          </form>
+        </details>
       </section>
+      </div>
+      <!-- Outside the collapsed build controls, so a failure of any packet AI action shows. -->
+      <p class="survey-error" id="packet-build-error" role="alert" hidden></p>
+      <!-- Shown when an AI action finds no AI connected (app.js showAiSetup). -->
+      <div class="ai-setup" id="packet-ai-setup" role="alert" hidden></div>
       <p class="review-note muted" id="review-pdfs-note" role="status" hidden></p>
       <footer class="dialog-actions review-actions">
+        <p class="review-note" id="review-approval" role="status" hidden></p>
         <button type="button" id="review-done">Close</button>
         <button type="button" id="review-applied">Mark applied</button>
         <label class="review-with-pdfs" id="review-with-pdfs-label" hidden>
           <input type="checkbox" id="review-with-pdfs" checked> Include PDFs
         </label>
+        <button type="button" id="review-approve" class="primary">Approve packet</button>
         <a class="button primary" id="review-zip" download>Download for submission</a>
       </footer>
     </div>

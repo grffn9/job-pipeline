@@ -2848,9 +2848,10 @@ function renderPacket(r, zip) {
   const approved = Boolean(packet && packet.approved);
   $("#review-packet").hidden = !packet;
   $("#review-packet-text").textContent = packet ? packetText(packet) : ""; // text, never markup
+  $("#review-approval").hidden = !packet;
   $("#review-approval").textContent = approved
-    ? "Approved: the archive can be downloaded. Any revision clears the approval."
-    : "Not approved yet: read the preview, then approve the packet to enable the download.";
+    ? "Approved. Any revision clears the approval."
+    : "Not approved yet: read each document, then approve the packet to download it.";
   const approve = $("#review-approve");
   approve.hidden = !packet;
   renderPacketButtons();

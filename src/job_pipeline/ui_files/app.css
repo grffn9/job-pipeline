@@ -1802,8 +1802,20 @@ dialog h2 {
   font-weight: 600;
 }
 
+/* The review's one scrolling part, between its heading and its footer. The document fills it
+   until a section below is opened; then the document keeps a readable height and this scrolls. */
+.review-body {
+  flex: 1 0 14rem;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .review-main {
-  flex: 1 0 18rem;
+  flex: 1 0 24rem;
+  height: 24rem; /* what its columns scroll within; it grows from here */
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
@@ -1922,7 +1934,6 @@ dialog h2 {
   display: block;
   width: 100%;
   height: 100%;
-  min-height: 60vh;
   border: 0;
 }
 
@@ -2011,6 +2022,14 @@ dialog h2 {
 
 .review-actions {
   align-items: center;
+  flex-wrap: wrap;
+  margin-top: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.review-actions #review-approval {
+  flex: 1 1 14rem;
 }
 
 .review-actions a.button {
@@ -2021,7 +2040,6 @@ dialog h2 {
 @media (max-width: 760px) {
   .review-main {
     grid-template-columns: 1fr;
-    overflow: auto;
   }
 }
 
@@ -3402,22 +3420,22 @@ button.link:hover:not(:disabled) {
   padding-left: 20px;
 }
 
-/* the review's packet preview and approval: plain text, then Approve; the archive stays off until approved */
-.review-packet { flex: none; max-height: 30vh; overflow: auto; display: grid; gap: 8px; }
+/* the review's sections below the document, closed until wanted; the review's body scrolls them */
+.review-packet { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.review-more, .packet-build { flex: none; }
+.review-more > summary, .packet-build > summary { cursor: pointer; font-weight: 600; }
+.review-more[open] > summary { margin-bottom: 8px; }
 .review-packet-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 6rem;
-  overflow: auto;
   margin: 0;
-  padding: 8px;
+  padding: 12px;
   border: 1px solid var(--line);
   border-radius: 6px;
   font: inherit;
 }
 .review-actions a.button[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; pointer-events: none; }
 
-.packet-build { flex: none; max-height: 30vh; overflow: auto; }
 .packet-build[open] {
   display: flex;
   flex-direction: column;
@@ -3484,11 +3502,11 @@ button.link:hover:not(:disabled) {
   /* the review reads top to bottom, with one scroll */
   .review { padding: 18px; }
   .review-head { flex-wrap: wrap; }
-  .review-main { flex: none; grid-template-rows: auto; overflow: visible; }
+  .review-body { flex: none; overflow: visible; }
+  .review-main { flex: none; height: auto; grid-template-rows: auto; }
   .review-preview { min-height: 200px; }
+  .review-pdf { min-height: 60vh; }
   .review-side { overflow: visible; }
-  .review-packet, .packet-build { max-height: none; overflow: visible; }
-  .review-actions { flex-wrap: wrap; }
 
   .survey, .interview-page { padding-left: 16px; padding-right: 16px; }
   .ai-key { padding: 20px 18px; }
