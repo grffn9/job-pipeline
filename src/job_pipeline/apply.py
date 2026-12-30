@@ -971,6 +971,9 @@ CHECK_CLAIMS = (
 # The versions revisions replaced, as <n>-<file> (n counting up), for the review's undo: a
 # folder, so the review, its zip and the data export (top-level files only) leave them out.
 REVISIONS = "old-revisions"
+# In REVISIONS: what notes.md's review list said of each version a file of the person's own
+# replaced, {version number: its items}, so undo puts those back with it.
+KEPT_CHECKS = "checks.json"
 MAX_VERSIONS = 10  # versions kept per piece: the oldest is deleted when a newer one is kept
 REFERENCES = references.FILE  # the references picked for the job, when its form asks for them
 REFERENCES_FILE = f"{WORK}/references.json"  # where the run that picks them saves its pick
@@ -1605,6 +1608,162 @@ def replacing(folder: Path, files: Iterable[str]) -> Iterator[None]:
             pass
 
 
+REVIEW = "## Review before you submit\n"  # notes.md's list of what to check, which the page shows
+NOTHING_FLAGGED = "Nothing else flagged."
+# How an item of that list about a document's page length goes on after its file name (_fit).
+_PAGE_ITEMS = ("runs to ", "ran to ", "is set in ", "leaves about ")
+
+
+def blanks_flag(file: str, found: list[str]) -> str:
+    return f"{file} has blanks to fill: {', '.join(found)}"
+
+
+def reported_blanks(piece: str) -> str:
+    """How the review item for blanks only the agent reported in piece starts."""
+    return f"the agent reports blanks in the {_KINDS[piece]}: "
+
+
+def page_flag(
+    file: str, count: int, limit: int | None, unmatched: Sequence[str] = (), even: str = ""
+) -> str | None:
+    """The review item for a document of count pages: over its limit (even: after what), or set
+    in fonts not installed here, which makes count a guess. None when it fits."""
+    if limit is None:
+        return None
+    if unmatched:
+        return (
+            f"{file} is set in {' and '.join(unmatched)}, which isn't installed here, so its "
+            "length couldn't be checked: open it in Word and make sure it fills "
+            f"{_pages_phrase(limit)} and no more, or use a resume in Garamond, "
+            "Calibri, Cambria, Georgia, Arial or Times New Roman"
+        )
+    if count > limit:
+        return (
+            f"{file} runs to {count} page{'s' if count > 1 else ''}{even}: trim it to "
+            f"{_pages_phrase(limit)} before you send it"
+        )
+    return None
+
+
+def review_text(path: Path) -> str:
+    """A document's text with all the review shows of it (footnotes, headers), which its blanks
+    are looked for in. ValueError when it isn't a readable .docx."""
+    text = docx_text(path)
+    try:
+        return f"{text}\n{docx_page.text(docx_page.read(path))}"
+    except ValueError:
+        return text  # what the review shows of it then too
+
+
+def _about(item: str, piece: str, file: str) -> str:
+    """What a review item says of piece's document: "blanks", "pages", or "" for any other."""
+    if item.startswith((blanks_flag(file, []), reported_blanks(piece))):
+        return "blanks"
+    return "pages" if item.startswith(tuple(f"{file} {x}" for x in _PAGE_ITEMS)) else ""
+
+
+def _review_items(notes: str) -> list[str]:
+    section = notes.partition(REVIEW)[2].split("\n## ", 1)[0]
+    return [line[2:].strip() for line in section.splitlines() if line.startswith("- ")]
+
+
+def _with_items(notes: str, piece: str, file: str, items: list[str]) -> str:
+    """notes.md's text with items as all its review list says of piece's blanks and pages, every
+    other line as it was. A list is started for items when there is none."""
+    head, found, rest = notes.partition(REVIEW)
+    if not found:
+        if not items:
+            return notes
+        # the Revisions list stays last: _add_revisions adds at the end of the file
+        head, revisions, after = notes.partition("\n## Revisions\n")
+        head, rest = head.rstrip() + "\n\n", revisions + after
+    section, more, after = rest.partition("\n## ")
+    lines = [line for line in section.splitlines() if line.strip() != NOTHING_FLAGGED]
+    old = [
+        i for i, x in enumerate(lines) if x.startswith("- ") and _about(x[2:].strip(), piece, file)
+    ]
+    if old:
+        at = old[0]
+    else:  # after the first check of every packet, as a build lists its documents' items
+        first = next((i for i, x in enumerate(lines) if x.startswith("- ")), len(lines))
+        at = first + (lines[first : first + 1] == [f"- {CHECK_CLAIMS}"])
+    new = [x for i, x in enumerate(lines) if i not in old]
+    new[at:at] = [f"- {item}" for item in items]
+    text = "\n".join(new).strip("\n")
+    if [x for x in new if x.startswith("- ")] == [f"- {CHECK_CLAIMS}"]:
+        text += f"\n\n{NOTHING_FLAGGED}"
+    return f"{head}{REVIEW}\n{text}\n{more}{after}"
+
+
+def _kept_checks(folder: Path) -> dict[str, list[str]]:
+    """KEPT_CHECKS as it reads, {} when there is none or it is damaged."""
+    try:
+        found = json.loads(read_plain(folder / REVISIONS / KEPT_CHECKS))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {
+        n: items
+        for n, items in (found.items() if isinstance(found, dict) else ())
+        if isinstance(items, list) and all(isinstance(i, str) for i in items)
+    }
+
+
+def _save_kept_checks(folder: Path, kept: dict[str, list[str]]) -> None:
+    """Write KEPT_CHECKS, only for versions still there; with none it goes."""
+    there = {str(n) for n, _ in _versions(folder)}
+    kept = {n: [_line(i) for i in items] for n, items in kept.items() if n in there}
+    path = folder / REVISIONS / KEPT_CHECKS
+    if kept:
+        _write_plain(path, json.dumps(kept, indent=2, ensure_ascii=False) + "\n")
+    else:
+        path.unlink(missing_ok=True)
+
+
+def refresh_checks(
+    folder: Path,
+    piece: str,
+    *,
+    limit: int | None,
+    count: int | None,
+    unmatched: Sequence[str] = (),
+    count_before: int | None = None,
+) -> None:
+    """Have notes.md's review list say of piece's blanks and page length what a build would say of
+    the person's own file, just put in its place (count pages, None when that isn't known), and
+    keep what it said of the one before (count_before pages) for undo. What it says of anything
+    else stays."""
+    file, earlier = piece_file(folder, piece), earlier_version(folder, piece)
+    notes = read_plain(folder / NOTES)
+    listed = [i for i in _review_items(notes) if _about(i, piece, file)]
+
+    def blanks(path: Path) -> list[str]:
+        found = placeholders(review_text(path))
+        return [blanks_flag(file, found)] if found else []
+
+    paged = page_flag(file, count, limit, unmatched) if count is not None else None
+    now = [*([paged] if paged else []), *blanks(folder / file)]
+    if earlier is not None:
+        # The list is the build's: a revision by the AI since may have changed the blanks and pages.
+        before = [i for i in listed if _about(i, piece, file) == "pages"]
+        if count_before is not None:
+            over = page_flag(file, count_before, limit)
+            if over is None:
+                fits = (f"{file} runs to ", f"{file} ran to ")
+                before = [i for i in before if not i.startswith(fits)]
+            elif not before:
+                before = [over]
+        try:
+            before += blanks(earlier)
+        except ValueError:  # it didn't read then either
+            before += [i for i in listed if i.startswith(blanks_flag(file, []))]
+        before += [i for i in listed if i.startswith(reported_blanks(piece))]
+        if before != now:
+            n = earlier.name.partition("-")[0]
+            _save_kept_checks(folder, _kept_checks(folder) | {n: before})
+    if listed != now:
+        _write_plain(folder / NOTES, _with_items(notes, piece, file, now))
+
+
 def _add_revisions(folder: Path, row: dict, lines: list[str]) -> None:
     """Add lines to the packet's notes.md, under its Revisions list."""
     path = folder / NOTES
@@ -1651,6 +1810,7 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
             out.message = f"there's no earlier {label} to go back to"
             return out
         n, _, file = earlier.name.partition("-")  # its own name, for a piece no longer there
+        checks = _kept_checks(folder)
         # one kept from before the piece was added: this takes the added one out again
         unadded = int(n) <= _added_over(folder).get(piece, {}).get("version", 0) and was_added(
             folder, piece
@@ -1683,6 +1843,13 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
             _add_revisions(folder, row, [note])
         except OSError:
             out.flags.append(f"couldn't note the undo in {NOTES}")
+        try:
+            if n in checks:  # it was replaced by hand, and the list with it
+                notes = read_plain(folder / NOTES)
+                _write_plain(folder / NOTES, _with_items(notes, piece, file, checks.pop(n)))
+            _save_kept_checks(folder, checks)
+        except (OSError, ValueError):
+            out.flags.append(f"couldn't put back what {NOTES} said to check in the {label}")
         try:
             (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
         except OSError:
@@ -1799,10 +1966,11 @@ def _renames(folder: Path, names: list[tuple[str, str]]) -> list[tuple[Path, Pat
 
 
 def _renamed_texts(folder: Path, names: list[tuple[str, str]]) -> dict[Path, tuple[bytes, bytes]]:
-    """CHECKED and notes.md as they are now and with the old names replaced by the new, for
-    those that mention one, as bytes so putting one back leaves it exactly as it was."""
+    """CHECKED, notes.md and KEPT_CHECKS as they are now and with the old names replaced by the
+    new, for those that mention one, as bytes so putting one back leaves it exactly as it was."""
     texts = {}
-    for path in filter(plain_file, (folder / CHECKED, folder / NOTES)):
+    kept = folder / REVISIONS / KEPT_CHECKS
+    for path in filter(plain_file, (folder / CHECKED, folder / NOTES, kept)):
         try:
             data = path.read_bytes()
             text = data.decode("utf-8")
@@ -1985,6 +2153,7 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
             if n > before and kept.name == f"{n}-{file}":
                 kept.unlink(missing_ok=True)
         try:
+            _save_kept_checks(folder, _kept_checks(folder))  # none for a version now gone
             (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
         except OSError:
             pass
@@ -2693,21 +2862,13 @@ class _Job:
         count = f"{found.pages} page{'s' if found.pages > 1 else ''}"
         check = f"{_KINDS[kind]} {count}{again} ({found.by})"
         if guessed(found):
-            named = " and ".join(found.unmatched)
             return (
-                f"{check}, a guess without {named}",
-                f"{output} is set in {named}, which isn't installed here, so its length couldn't "
-                f"be checked: open it in Word and make sure it fills {_pages_phrase(limit)} and "
-                "no more, or use a resume in Garamond, Calibri, Cambria, Georgia, Arial or Times "
-                "New Roman",
+                f"{check}, a guess without {' and '.join(found.unmatched)}",
+                page_flag(output, found.pages, limit, found.unmatched),
             )
         if over(found):
             even = " even after a run to fit it" if ran else ""
-            return (
-                check,
-                f"{output} runs to {count}{even}: trim it to {_pages_phrase(limit)} before you "
-                "send it",
-            )
+            return check, page_flag(output, found.pages, limit, even=even)
         if short(found):
             return (
                 check,
@@ -3231,13 +3392,9 @@ class _Job:
         if not plain_file(path):
             raise _Failed(f"{output} was deleted by a later run")
         try:
-            text = docx_text(path)
+            return review_text(path)
         except ValueError:
             raise _Failed(f"{output} isn't a readable Word file: a later run changed it") from None
-        try:
-            return f"{text}\n{docx_page.text(docx_page.read(path))}"
-        except ValueError:
-            return text  # what the review shows of it then too
 
     def _review(self, docs: list[tuple[str, str, str]]) -> None:
         """Flag what the person must check: blanks left in each document (found in it or
@@ -3251,13 +3408,13 @@ class _Job:
         for kind, file, text in docs:
             found = placeholders(text)
             if found:
-                flag(f"{file} has blanks to fill: {', '.join(found)}")
+                flag(blanks_flag(file, found))
             seen = {_blank(x) for x in found}
             reported = [
                 x for x in said.get(kind, {}).get("placeholders", []) if _blank(x) not in seen
             ]
             if reported:
-                flag(f"the agent reports blanks in the {_KINDS[kind]}: {', '.join(reported)}")
+                flag(reported_blanks(kind) + ", ".join(reported))
         for kind, summary in said.items():
             for question in summary.get("questions", []):
                 flag(f"would have asked: {_line(question)}")
@@ -3336,10 +3493,10 @@ class _Job:
             f"- {sources_line(self.resume_dir, self.survey)}",
             *([f"- One-page check: {'; '.join(self.page_checks)}"] if self.page_checks else []),
             "",
-            "## Review before you submit",
+            REVIEW.rstrip(),
             "",
             f"- {CHECK_CLAIMS}",
-            *([f"- {f}" for f in self.flags] or ["", "Nothing else flagged."]),
+            *([f"- {f}" for f in self.flags] or ["", NOTHING_FLAGGED]),
             "",
             "## Questions the application asks",
             "",

@@ -14,7 +14,7 @@ from test_packet_guard import LETTER, RESUME, job, packet, snapshot, undo  # noq
 from test_packet_upload import docx_bytes
 from test_pages import failing, unavailable, write_pdf
 
-from job_pipeline import apply, packet_api
+from job_pipeline import apply, packet_api, ui
 from job_pipeline.db import JobDB
 from job_pipeline.previews import Previews
 
@@ -250,3 +250,133 @@ def test_base64_is_taken_and_a_name_cannot_add_lines_to_the_notes(packet, edited
 
 def test_the_route_is_listed():
     assert packet_api.ENDPOINTS["POST", "/api/review/replace"] is packet_api.replace_document
+
+
+BLANK = f"{LETTER} has blanks to fill: [why]"
+LONG = (
+    f"{LETTER} runs to 2 pages even after a run to fit it: trim it to one page before you send it"
+)
+OTHERS = [f"{RESUME} has blanks to fill: [team size]", "would have asked: Which team?"]
+
+
+def pdf_of(count: int) -> dict:
+    return {"LibreOffice": lambda src, out: write_pdf(out / "rendered.pdf", count)}
+
+
+@pytest.fixture
+def listed(packet, tmp_path):  # noqa: F811
+    """The packet with a letter that has a blank, and the review list a build wrote of it."""
+    folder, job_id, built = packet
+    (built / LETTER).write_bytes(docx_bytes(tmp_path, "Dear Acme,\nI like you because [why]."))
+    items = [apply.CHECK_CLAIMS, LONG, BLANK, *OTHERS]
+    lines = "\n".join(f"- {i}" for i in items)
+    (built / apply.NOTES).write_text(
+        f"# Engineer at Acme\n\n{apply.REVIEW}\n{lines}\n\n## Questions the application asks\n\n"
+        "- Why us?\n",
+        encoding="utf-8",
+    )
+    return folder, job_id, built
+
+
+def test_a_blank_and_a_length_fixed_by_hand_leave_the_list_and_undo_brings_them_back(
+    listed, tmp_path
+):
+    folder, job_id, built = listed
+    before = ui.review_checks(built)
+    fixed = docx_bytes(tmp_path, "Dear Acme,\nI like you because of the robots.")
+    assert replace(folder, job_id, fixed, piece="letter")[0] == HTTPStatus.OK
+    assert ui.review_checks(built) == [apply.CHECK_CLAIMS, *OTHERS]
+    assert "\n\n## Questions the application asks\n\n- Why us?\n" in (
+        (built / apply.NOTES).read_text("utf-8")
+    )
+    out = undo(folder, job_id, "letter")
+    assert (out.status, out.flags) == ("undone", [])
+    assert ui.review_checks(built) == before
+    assert not (built / apply.REVISIONS).exists()
+
+
+def test_a_blank_and_a_page_added_by_hand_are_listed_until_undone(listed, tmp_path):
+    folder, job_id, built = listed
+    before = ui.review_checks(built)
+    fixed = docx_bytes(tmp_path, "Dear Acme,\nAll done.")
+    worse = docx_bytes(tmp_path, "Dear [Hiring Manager],\nI start on [date].")
+    replace(folder, job_id, fixed, piece="letter")
+    replace(folder, job_id, worse, piece="letter", exporters=pdf_of(3))
+    assert ui.review_checks(built) == [
+        apply.CHECK_CLAIMS,
+        f"{LETTER} runs to 3 pages: trim it to one page before you send it",
+        f"{LETTER} has blanks to fill: [Hiring Manager], [date]",
+        *OTHERS,
+    ]
+    undo(folder, job_id, "letter")
+    assert ui.review_checks(built) == [apply.CHECK_CLAIMS, *OTHERS]
+    undo(folder, job_id, "letter")
+    assert ui.review_checks(built) == before
+
+
+def test_a_packet_with_no_list_gets_one_for_a_blank_added_by_hand(packet, tmp_path):  # noqa: F811
+    folder, job_id, built = packet
+    replace(folder, job_id, docx_bytes(tmp_path, "Jane Doe\nLed [N] people"))
+    assert ui.review_checks(built) == [f"{RESUME} has blanks to fill: [N]"]
+    undo(folder, job_id, "resume")
+    assert ui.review_checks(built) == []
+    notes = (built / apply.NOTES).read_text("utf-8")
+    assert "replaced with your own file" in notes and "undid the last change" in notes
+
+
+def test_a_list_with_nothing_else_on_it_says_so_again(packet, tmp_path):  # noqa: F811
+    folder, job_id, built = packet
+    text = (
+        f"# Engineer at Acme\n\n{apply.REVIEW}\n- {apply.CHECK_CLAIMS}\n\n{apply.NOTHING_FLAGGED}\n"
+    )
+    (built / apply.NOTES).write_text(text, encoding="utf-8")
+    replace(folder, job_id, docx_bytes(tmp_path, "Jane Doe\nLed [N] people"))
+    assert apply.NOTHING_FLAGGED not in (built / apply.NOTES).read_text("utf-8")
+    undo(folder, job_id, "resume")
+    assert (built / apply.NOTES).read_text("utf-8").startswith(text)
+
+
+def test_what_the_agent_said_of_the_old_document_goes_too(listed, edited):
+    folder, job_id, built = listed
+    notes = (built / apply.NOTES).read_text("utf-8")
+    mine = "the agent reports blanks in the cover letter: the start date"
+    other = "the agent reports blanks in the resume: the team size"
+    (built / apply.NOTES).write_text(
+        notes.replace(f"- {BLANK}\n", f"- {mine}\n- {other}\n"), encoding="utf-8"
+    )
+    replace(folder, job_id, edited, piece="letter")
+    assert ui.review_checks(built) == [apply.CHECK_CLAIMS, other, *OTHERS]
+
+
+def test_undo_lists_a_revised_document_as_it_is_not_as_it_was_built(listed, edited, tmp_path):
+    folder, job_id, built = listed  # its list is of the build's letter: this one came since
+    (built / LETTER).write_bytes(docx_bytes(tmp_path, "Dear Acme,\nFrom [city]."))
+    cache = Previews(folder / "runs" / "previews", exporters=pdf_of(1))
+    cache.pdf(built / LETTER)  # as the review showed it
+    replace(folder, job_id, edited, piece="letter")
+    undo(folder, job_id, "letter")
+    assert ui.review_checks(built) == [
+        apply.CHECK_CLAIMS, f"{LETTER} has blanks to fill: [city]", *OTHERS,
+    ]  # fmt: skip
+
+
+def test_undo_still_restores_the_list_once_the_documents_are_renamed(listed, edited):
+    folder, job_id, built = listed
+    replace(folder, job_id, edited, piece="letter")
+    applications = folder / "applications"
+    out = apply.rename_documents(job(folder, job_id), applications=applications, person="Zoë Roe")
+    assert out.status == "renamed"
+    undo(folder, job_id, "letter")
+    new = apply.piece_file(built, "letter")
+    assert new != LETTER
+    assert ui.review_checks(built)[1:3] == [i.replace(LETTER, new) for i in (LONG, BLANK)]
+
+
+@pytest.mark.parametrize(
+    ("field", "listed_pages"), [("Software Engineering", True), ("Academic Research", False)]
+)
+def test_a_resume_is_held_to_its_fields_page_limit(packet, edited, field, listed_pages):  # noqa: F811
+    folder, job_id, built = packet
+    (folder / "prefs.yaml").write_text(f"fields: [{field}]\n", encoding="utf-8")
+    replace(folder, job_id, edited, exporters=pdf_of(2))
+    assert any("runs to 2 pages" in c for c in ui.review_checks(built)) is listed_pages
