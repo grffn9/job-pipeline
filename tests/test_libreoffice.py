@@ -6,6 +6,7 @@ built with JOB_PIPELINE_REQUIRE_LIBREOFFICE=1, where a missing soffice fails ins
 
 import os
 import re
+import zipfile
 
 import pytest
 import test_apply_build
@@ -69,3 +70,44 @@ def test_a_short_resume_is_measured_and_filled(env, full_page):
     assert len(runner.calls) == 2 and "inches empty at the bottom" in runner.prompts[1]
     assert "resume 1 page after a second run to fill it (LibreOffice)" in notes_of(env)
     assert not any("empty" in f for f in out.flags)
+
+
+def test_google_docs_bullets_take_the_line_height_word_gives_them(tmp_path):
+    """A Google Docs bullet names Noto Sans Symbols, which has no such character: Word draws it in
+    Times New Roman, so it must take exactly the room a bullet that names that font does."""
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+    def lowest(font: str) -> float:
+        src = write_docx(tmp_path / "plain.docx", ["Built agents at Acme."] * 20)
+        made = tmp_path / f"{font}.docx"
+        with zipfile.ZipFile(src) as z, zipfile.ZipFile(made, "w") as out:
+            for name in z.namelist():
+                data = z.read(name).decode()
+                if name == "[Content_Types].xml":
+                    data = data.replace(
+                        "</Types>",
+                        '<Override PartName="/word/numbering.xml" ContentType="application/vnd.'
+                        'openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>',
+                    )
+                numbered = '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/>'
+                out.writestr(name, data.replace("<w:p>", f"{numbered}</w:numPr></w:pPr>"))
+            out.writestr(
+                "word/_rels/document.xml.rels",
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+                'relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+                'officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+                "</Relationships>",
+            )
+            out.writestr(
+                "word/numbering.xml",
+                f'<w:numbering {w}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                '<w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="●"/><w:rPr>'
+                f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/></w:rPr></w:lvl>'
+                '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+                "</w:numbering>",
+            )
+        rendered = pages.count(made)
+        assert rendered.lines == 20
+        return rendered.space
+
+    assert lowest("Noto Sans Symbols") == pytest.approx(lowest("Times New Roman"), abs=0.01)

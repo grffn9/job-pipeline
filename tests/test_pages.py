@@ -83,7 +83,9 @@ def test_pdf_space_measures_what_is_empty_above_the_bottom_margin(tmp_path):
 
     assert space(708, 360) == pytest.approx(4)  # a 1 inch margin above, so 1 below
     assert space(744, 36) == pytest.approx(0)
-    assert space() is None
+    assert pages.pdf_lines(tmp_path / "a.pdf") == 2
+    assert space(708, 360) and pages.pdf_space(tmp_path / "a.pdf", 0.5) == pytest.approx(4.5)
+    assert space() is None and pages.pdf_lines(tmp_path / "a.pdf") is None
     (tmp_path / "bad.pdf").write_bytes(b"not a pdf")
     assert pages.pdf_space(tmp_path / "bad.pdf") is None
 
@@ -577,3 +579,12 @@ def test_real_word_counts_the_pages_of_a_docx(tmp_path):
     """The script as Word runs it, end to end (#249 was an error only a real Word showed)."""
     src = write_docx(tmp_path / "doc.docx", ["One short page."])
     assert pages.count(src, {"Word": pages.word}) == pages.Rendered(1, "Word")
+
+
+def test_only_google_docs_bullets_change_font_for_libreoffice():
+    def level(char: str, font: str) -> str:
+        return f'<w:lvl w:ilvl="0"><w:lvlText w:val="{char}"/><w:rFonts w:ascii="{font}"/></w:lvl>'
+
+    kept = level("•", "Noto Sans Symbols") + level("o", "Courier New")
+    before = (level("●", "Noto Sans Symbols") + kept).encode()
+    assert pages._bullets_as_in_word(before) == (level("●", "Times New Roman") + kept).encode()

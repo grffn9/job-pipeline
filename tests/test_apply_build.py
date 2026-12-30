@@ -2442,7 +2442,7 @@ def spaces(monkeypatch, rendered):
     from job_pipeline import pages
 
     left = []
-    monkeypatch.setattr(pages, "pdf_space", lambda pdf: left.pop(0) if left else 0.0)
+    monkeypatch.setattr(pages, "pdf_space", lambda pdf, margin=None: left.pop(0) if left else 0.0)
     return left
 
 
@@ -2453,7 +2453,7 @@ def test_a_resume_that_leaves_much_of_its_page_empty_gets_a_run_to_fill_it(env, 
     assert out.status == "built", out.message
     note = apply.run_note("resume", output=RESUME, pages=1, space=3.8)
     assert runner.prompts[1].endswith("\n\n" + note)
-    assert "about 3.8 inches empty" in note and "about 20 more printed lines" in note
+    assert "about 3.8 inches empty" in note and "Add 20 lines" in note
     assert runner.logs[1] == env.folder() / ".work" / "resume-fill"
     assert apply.docx_text(env.folder() / RESUME).endswith("More.")
     assert not any("page" in f for f in out.flags)
@@ -2496,7 +2496,71 @@ def test_a_resume_cut_too_far_to_fit_is_filled_again(env, rendered, spaces):
     out, runner = env.build(FakeRunner([Run(), Run(), Run()]))
     assert out.status == "built", out.message
     assert len(runner.calls) == 3
-    assert "resume 1 page after a second run to fit and fill it (Fake)" in notes_of(env)
+    assert "resume 1 page after 2 more runs to fit and fill it (Fake)" in notes_of(env)
+
+
+def more(n: int) -> Run:
+    return Run(paragraphs=("Jane Doe", *["Built agents at Acme."] * n), reply=f"Now {n}.")
+
+
+def test_a_page_still_short_after_one_fill_is_filled_again(env, rendered, spaces):
+    spaces += [3.8, 1.5, 0.2]
+    out, runner = env.build(FakeRunner([Run(), more(2), more(3)]))
+    assert out.status == "built", out.message
+    assert [log.name for log in runner.logs] == ["resume", "resume-fill", "resume-fill2"]
+    assert "about 1.5 inches empty" in runner.prompts[2]
+    assert apply.docx_text(env.folder() / RESUME).count("Acme") == 3
+    assert not any("page" in f for f in out.flags)
+
+
+def test_filling_stops_once_the_sources_hold_nothing_more(env, rendered, spaces):
+    spaces += [3.8, 3.8]
+    out, runner = env.build(FakeRunner([Run(), Run(save=False)]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2
+    assert any("leaves about 3.8 inches of its page empty" in f for f in out.flags)
+
+
+def test_the_fullest_page_that_fitted_is_kept(env, rendered, spaces):
+    spaces += [3.8, 0.9, 1.4, 2.0]
+    out, runner = env.build(FakeRunner([Run(), more(4), more(3), more(2)]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 + apply.MAX_FILLS
+    assert apply.docx_text(env.folder() / RESUME).count("Acme") == 4
+    assert "Now 4." in notes_of(env) and "Now 2." not in notes_of(env)
+
+
+@pytest.fixture
+def margins_are(monkeypatch):
+    """Stands in for margins.py's file work: the margins a test's plain .docx doesn't hold."""
+    from job_pipeline import margins
+
+    held = [(0.5, 0.5)]
+    monkeypatch.setattr(margins, "read", lambda docx: held[-1])
+    monkeypatch.setattr(margins, "write", lambda docx, to: held.append(to))
+    return held
+
+
+def test_wider_margins_take_up_what_the_fills_leave(env, rendered, spaces, margins_are):
+    spaces += [3.8, 0.55, 0.55, 0.15]
+    out, runner = env.build(FakeRunner([Run(), more(2), Run(save=False)]))
+    assert out.status == "built", out.message
+    assert margins_are[-1] == pytest.approx((0.7, 0.7))
+    assert not any("page" in f for f in out.flags)
+
+
+def test_narrower_margins_fit_a_page_before_any_run_does(env, rendered, spaces, margins_are):
+    margins_are[:] = [(0.85, 0.85)]
+    rendered[0][:] = [2, 1]
+    out, runner = env.build(FakeRunner([Run()]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 and margins_are[-1] == (0.5, 0.5)
+
+
+def test_a_fitting_run_is_told_how_many_lines_run_over():
+    note = apply.run_note("resume", output=RESUME, pages=2, lines=3)
+    assert "runs to 2 pages, with 3 printed lines on the last." in note
+    assert "printed line" not in apply.run_note("resume", output=RESUME, pages=3, lines=3)
 
 
 def test_a_revision_is_never_filled(env, rendered, spaces):
