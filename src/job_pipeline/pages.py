@@ -56,6 +56,8 @@ class Rendered:
     space: float | None = field(default=None, compare=False)
     # the printed lines on the last page (None: unknown)
     lines: int | None = field(default=None, compare=False)
+    # fonts it is set in that were drawn in another of other widths, so the rest is a guess
+    unmatched: tuple[str, ...] = field(default=(), compare=False)
 
 
 def _lines(text: str) -> list[str]:
@@ -115,15 +117,88 @@ def _soffice() -> str | None:
 # full in LibreOffice then ends an inch and a half early in Word.
 _LEVEL = re.compile(rb"<w:lvl\b.*?</w:lvl>", re.DOTALL)
 _BULLET = re.compile('w:lvlText w:val="(?:●|○|■|▪)"'.encode())
+# Word's own bullet, in Symbol, makes its line that font's height in Word but not in LibreOffice:
+# an inch or so over a page. The image has a font of that height with the bullet in it.
+_WORD_BULLET = 'w:lvlText w:val="\uf0b7"'.encode()
+_SYMBOL = "Resume Symbol"
 
 
-def _bullets_as_in_word(numbering: bytes) -> bytes:
+def _bullets_as_in_word(numbering: bytes, symbol: bool = False) -> bytes:
+    """numbering.xml with its bullets as Word draws them; Word's own ones only with symbol, where
+    _SYMBOL is installed."""
+
     def level(m: re.Match[bytes]) -> bytes:
+        if symbol and _WORD_BULLET in m[0]:
+            return (
+                m[0]
+                .replace(_WORD_BULLET, 'w:lvlText w:val="•"'.encode())
+                .replace(b'"Symbol"', f'"{_SYMBOL}"'.encode())
+            )
         if not _BULLET.search(m[0]):
             return m[0]
         return m[0].replace(b'"Noto Sans Symbols"', b'"Times New Roman"')
 
     return _LEVEL.sub(level, numbering)
+
+
+# Fonts whose letters are exactly as wide as another's, by the names fontconfig gives. The Resume
+# ones are the image's own (deploy/fonts/build.py).
+_AS_WIDE = {
+    "arial": "liberation sans",
+    "helvetica": "liberation sans",
+    "times new roman": "liberation serif",
+    "times": "liberation serif",
+    "courier new": "liberation mono",
+    "calibri": "carlito",
+    "garamond": "resume garamond",
+    "cambria": "resume cambria",
+    "georgia": "resume georgia",
+}
+_MUCH = 0.1  # the share of a document's text a font must set for its widths to matter
+
+
+def _fc_match() -> str | None:
+    return shutil.which("fc-match") if sys.platform.startswith("linux") else None
+
+
+def _has_symbol() -> bool:
+    match = _fc_match()
+    return match is not None and _has_font(match, _SYMBOL)
+
+
+def unmatched_fonts(docx: Path) -> tuple[str, ...]:
+    """The fonts much of docx is set in that LibreOffice draws here in another of other widths, so
+    its lines break elsewhere than in Word. Told by fontconfig, so on Linux only: Windows and macOS
+    have most of these fonts. Empty when it can't be told."""
+    match = _fc_match()
+    if not match:
+        return ()
+    try:
+        used = docx_page.fonts(docx)
+    except ValueError:
+        return ()
+    total = sum(used.values())
+    return tuple(
+        name for name, n in used.items() if n > total * _MUCH and not _has_font(match, name)
+    )
+
+
+def _has_font(match: str, name: str) -> bool:
+    """Whether fontconfig finds name itself or a font as wide. True when it can't say."""
+    try:
+        done = subprocess.run(
+            [match, "-f", "%{family}", f":family={name}"],
+            capture_output=True, text=True, errors="replace", timeout=20,
+            env=service_tokens.without(os.environ),
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return True
+    found = {family.strip().lower() for family in done.stdout.split(",")} - {""}
+    return (
+        done.returncode != 0
+        or not found
+        or bool({name.lower(), _AS_WIDE.get(name.lower())} & found)
+    )
 
 
 def libreoffice(docx: Path, out: Path) -> Path:
@@ -134,7 +209,10 @@ def libreoffice(docx: Path, out: Path) -> Path:
     if not exe:
         raise Unavailable("LibreOffice isn't installed")
     with contextlib.suppress(*docx_page.UNREADABLE):  # then it is rendered as it is
-        docx_page.rewrite(docx, "word/numbering.xml", _bullets_as_in_word)
+        symbol = _has_symbol()
+        docx_page.rewrite(
+            docx, "word/numbering.xml", lambda xml: _bullets_as_in_word(xml, symbol=symbol)
+        )
     profile = (out / "profile").as_uri()
     _run([exe, f"-env:UserInstallation={profile}", "--headless", "--norestore",
           "--convert-to", "pdf", "--outdir", str(out), str(docx)], "LibreOffice")  # fmt: skip
@@ -445,8 +523,9 @@ def render(
                 pdf = export(copy, out)
                 sides = margins.read(copy)
                 rendered = Rendered(
-                    pdf_pages(pdf), name, pdf_space(pdf, sides and sides[1]), pdf_lines(pdf)
-                )
+                    pdf_pages(pdf), name, pdf_space(pdf, sides and sides[1]), pdf_lines(pdf),
+                    unmatched_fonts(copy) if export is libreoffice else (),
+                )  # fmt: skip
                 if keep is not None:
                     shutil.copyfile(pdf, keep)
                 return rendered

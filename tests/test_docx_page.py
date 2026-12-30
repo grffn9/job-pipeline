@@ -945,3 +945,16 @@ def test_a_symbol_that_is_no_character_is_left_out(tmp_path, code):
     run = f'<w:r><w:t>Jane</w:t><w:sym w:font="Arial" w:char="{code}"/><w:t> Doe</w:t></w:r>'
     (p,) = blocks(docx(tmp_path, f"<w:p>{run}</w:p>"))
     assert [r["text"] for r in p["runs"]] == ["Jane Doe"]
+
+
+def test_fonts_counts_the_characters_each_font_sets(tmp_path):
+    def rpr(font):
+        return f'<w:rFonts w:ascii="{font}"/>'
+
+    cell = para("In a cell", rpr=rpr("Arial"))
+    body = (
+        para("Jane Doe", rpr=rpr("Garamond"))
+        + para(" ", rpr=rpr("Unused"))
+        + f"<w:tbl><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"
+    )
+    assert docx_page.fonts(docx(tmp_path, body)) == {"Garamond": 7, "Arial": 7}

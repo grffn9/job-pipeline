@@ -180,6 +180,30 @@ def text(layout: dict) -> str:
     return "\n".join([*lines, *(f"Note: {note}" for note in layout.get("notes", []))])
 
 
+def fonts(path: Path) -> dict[str, int]:
+    """The fonts a .docx's text is set in, each with how many characters it sets. ValueError when
+    it isn't a Word document."""
+    layout, used = read(path), {}
+
+    def add(blocks: list[dict]) -> None:
+        for block in blocks:
+            if block["kind"] == "p":
+                for run in block["runs"]:
+                    if n := len("".join((run.get("text") or "").split())):
+                        used[run["font"]] = used.get(run["font"], 0) + n
+            elif block["kind"] == "table":
+                for row in block["rows"]:
+                    for cell in row["cells"]:
+                        add(cell["blocks"])
+
+    try:
+        for part in (layout.get("header"), layout, layout.get("footer")):
+            add((part or {}).get("blocks", []))
+    except RecursionError as e:
+        raise ValueError("the document is nested too deep") from e
+    return used
+
+
 def _lines(blocks: list[dict]) -> list[str]:
     lines = []
     for block in blocks:

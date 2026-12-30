@@ -167,6 +167,11 @@ build runs `npm ci` against `package-lock.json`. It takes `model-backends` from 
 from GitHub otherwise. The lock names the package by an ssh URL, so the build fetches it over
 https: no GitHub account, key or token is needed.
 
+The image can't include Microsoft's fonts, so a first build stage makes stand-ins for Garamond,
+Cambria and Georgia with `deploy/fonts/build.py`: open fonts from Google Fonts, each letter set to
+the width it has in Microsoft's (`deploy/fonts/metrics.json`), so a resume breaks its lines and
+fills its page as it does in Word.
+
 On every start the image's self-check runs first. It checks that Node, `model-backends` and
 `soffice` are present, names each one that is missing and exits instead of starting a server
 that can't run AI or render PDFs; rebuild the image if it fails.
