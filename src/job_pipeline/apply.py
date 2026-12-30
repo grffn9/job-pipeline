@@ -460,6 +460,7 @@ def run_note(
     drafted: Sequence[str] = (),
     letter_template: str | None = None,
     pages: int | None = None,
+    space: float | None = None,
     standard_layout: bool = False,
     style_only: bool = False,
     can_ask: bool = False,
@@ -484,7 +485,8 @@ def run_note(
     style_only also marks the sources as the survey's, so any run is told what an experience's
     `skills` are, which the bundled prompts don't list.
     `pages` makes it a fitting run: the document is saved already and renders to that many
-    pages. standard_layout: a resume run with no resume upload among the sources, only the
+    pages; with `space`, the inches empty at the bottom of its one page, the run fills the page
+    instead. standard_layout: a resume run with no resume upload among the sources, only the
     survey's experiences, written in the prompt's own layout for no template.
 
     A headless run that can_ask saves the questions its prompt would ask in QUESTIONS_FILE
@@ -557,7 +559,20 @@ def run_note(
             "the prompt, such as applications/<name>/. job_description.md is already saved; "
             "leave it."
         )
-        if pages is not None:
+        if space is not None:
+            points.append(
+                f"`{output}` is already saved, and job-pipeline rendered it to PDF: it leaves "
+                f"about {space:.1f} inches empty at the bottom of its page, room for about "
+                f"{int(space / LINE_HEIGHT)} more printed lines, counting headers and blank "
+                "lines. Fill that room with facts the sources support, in this order: an "
+                "experience you left out (first one that proves a requirement of the posting), "
+                "then more bullets for the entries already there, then a row of the template you "
+                "removed. Copy the document's own paragraphs for them, and change no font, size, "
+                "spacing or margin. Never pad or invent, and stop a line or two short rather than "
+                "run onto a second page. Leave the rest of it as it is, and save it under the "
+                "same name. If the sources hold nothing more, leave the file alone and say so."
+            )
+        elif pages is not None:
             points.append(
                 f"`{output}` is already saved, and job-pipeline rendered it to PDF: it runs to "
                 f"{pages} pages. Edit it to fit on {_pages_phrase(page_limit)}, following the "
@@ -620,7 +635,12 @@ def run_note(
         "Don't export to PDF or count pages yourself"
         + (
             ": once you finish, job-pipeline renders the saved file to PDF and counts its pages, "
-            f"and runs you again to fit it if it runs over {_pages_phrase(page_limit)}."
+            f"and runs you again to fit it if it runs over {_pages_phrase(page_limit)}"
+            + (
+                " or to fill it if much of the page is empty."
+                if kind == "resume" and page_limit == 1
+                else "."
+            )
             if kind in ONE_PAGE_KINDS and page_limit is not None
             else "."
         ),
@@ -1190,6 +1210,8 @@ KEY_REFUSED = {
     "gemini": ("Google", gemini_agent.KEY_REFUSED),
 }
 ONE_PAGE_KINDS = ("resume", "letter")  # the documents held to one page (pages.py)
+MAX_SPACE = 0.75  # inches a one-page resume may leave empty before a run fills it
+LINE_HEIGHT = 0.19  # inches one printed line takes at a resume's usual 11 pt
 _KINDS = {
     "resume": "resume",
     "letter": "cover letter",
@@ -2470,6 +2492,9 @@ class _Job:
         start = self._asking_run(kind, prompt_name, output, resume)
         self._saved(output, start)
         check, flag = self._fit(kind, prompt_name, output, resume)
+        if len(self.replies) > replied + 2:  # filled, then fitted: kept as one reply
+            later = [reply or "" for _, reply in self.replies[replied + 1 :]]
+            self.replies[replied + 1 :] = [(kind, "\n\n".join(later))]
         replies = [reply for _, reply in self.replies[replied:]]  # a fitting run's is second
         entry = {"kind": kind, "file": output, "prompt": self.used[-1], "reply": replies[0]}
         if len(replies) > 1:
@@ -2510,41 +2535,93 @@ class _Job:
             self.flags.append(flag)
 
     def _fit(
-        self, kind: str, prompt_name: str, output: str, resume: str | None
+        self, kind: str, prompt_name: str, output: str, resume: str | None, *, fill: bool = True
     ) -> tuple[str, str | None]:
-        """The one-page check: render the saved document and, when it runs over, run the agent
-        once more to fit it (a headless build) or flag it (an interactive one). The result for
-        notes.md, and the flag when it still runs over, or when the render after that run fails,
-        so nothing shows it fits. A machine with no PDF exporter skips the check and says so."""
-        found = self._pages(output)
-        fitted = False
+        """The one-page check: render the saved document and, in a headless build, run the agent
+        again to fit one that runs over, and to fill a one-page resume that leaves more than
+        MAX_SPACE empty (not with fill off, as for a revision, which may have asked for less):
+        each at most once. Filling never loses a page that fitted: one that fails, or still runs
+        over after a run to fit it, is undone. The result for notes.md, and the flag when it
+        still runs over or short, or when the render after a run to fit it fails, so nothing
+        shows it fits. A machine with no PDF exporter skips the check and says so."""
         limit = self._page_limit(kind)
-        over = isinstance(found, pages.Rendered) and limit is not None and found.pages > limit
-        if over and not self.opts.interactive:
-            self._step(f"Fitting your {_KINDS[kind]} to {_pages_phrase(limit)}")
-            self._run(kind, prompt_name, output, resume, fit_pages=found.pages)
-            self._saved(output, None)  # one the run left as it was is checked as it is
-            before, fitted = found.pages, True
+        path = self.folder / output
+        fill = fill and kind == "resume" and limit == 1
+
+        def over(r: pages.Rendered | str) -> bool:
+            return isinstance(r, pages.Rendered) and limit is not None and r.pages > limit
+
+        def short(r: pages.Rendered | str) -> bool:
+            return (
+                fill
+                and isinstance(r, pages.Rendered)
+                and r.pages == 1
+                and r.space is not None
+                and r.space > MAX_SPACE
+            )
+
+        found = self._pages(output)
+        ran: list[str] = []  # "fit" and "fill", in the order they ran
+        before = 0  # the pages it ran to before the run to fit it
+        fitting = None  # the short page as it was: its bytes, its render and the replies by then
+        undone = False
+        while not self.opts.interactive:
+            if over(found) and "fit" not in ran:
+                before = found.pages
+                self._step(f"Fitting your {_KINDS[kind]} to {_pages_phrase(limit)}")
+                ran.append("fit")
+                space = None
+            elif short(found) and "fill" not in ran:
+                fitting = (path.read_bytes(), found, len(self.replies))
+                self._step(f"Filling the page of your {_KINDS[kind]}")
+                ran.append("fill")
+                space = found.space
+            else:
+                break
+            try:
+                self._run(kind, prompt_name, output, resume, fit_pages=found.pages, space=space)
+                self._saved(output, None)  # one the run left as it was is checked as it is
+            except _Failed:
+                if fitting is None:
+                    raise
+                undone = True
+                break
             found = self._pages(output)
-            if isinstance(found, str):
+        if fitting is not None and (undone or isinstance(found, str) or over(found)):
+            undone = True
+            data, found, replies = fitting
+            _make_way(path)
+            path.write_bytes(data)
+            del self.replies[replies:]
+            ran = ran[: ran.index("fill")]
+        if isinstance(found, str):
+            if ran:
                 return (
                     f"{_KINDS[kind]} {before} pages, then skipped after a second run to fit it "
                     f"({found})",
                     f"{output} ran to {before} pages, and the page check after a run to fit it "
                     f"failed: make sure it fits on {_pages_phrase(limit)} before you send it",
                 )
-        if isinstance(found, str):
             return f"{_KINDS[kind]} skipped ({found})", None
-        again = " after a second run to fit it" if fitted else ""
+        again = f" after a second run to {' and '.join(ran)} it" if ran else ""
+        if undone:
+            again += ", with a run to fill it undone"
         count = f"{found.pages} page{'s' if found.pages > 1 else ''}"
         check = f"{_KINDS[kind]} {count}{again} ({found.by})"
-        if limit is None or found.pages <= limit:
-            return check, None
-        even = " even after a run to fit it" if fitted else ""
-        return (
-            check,
-            f"{output} runs to {count}{even}: trim it to {_pages_phrase(limit)} before you send it",
-        )
+        if over(found):
+            even = " even after a run to fit it" if ran else ""
+            return (
+                check,
+                f"{output} runs to {count}{even}: trim it to {_pages_phrase(limit)} before you "
+                "send it",
+            )
+        if short(found):
+            return (
+                check,
+                f"{output} leaves about {found.space:.1f} inches of its page empty: add more "
+                "about your experiences and build it again, or ask for a change that adds to it",
+            )
+        return check, None
 
     def _read_checked(self) -> dict[str, dict]:
         """CHECKED's entries by kind ({} when there is none, or it doesn't read). Only a plain
@@ -2736,15 +2813,16 @@ class _Job:
         resume: str | None = None,
         fit_pages: int | None = None,
         *,
+        space: float | None = None,
         can_ask: bool = False,
         answered: Sequence[tuple[str, str]] | None = None,
         request: str | None = None,
     ) -> float:
         """Run the agent once: the rendered prompt, then the run note for kind (a fitting run
-        given the pages the document renders to; can_ask, answered and request as run_note
-        takes them). When it began; a headless run that times out or fails stops the build.
-        The agent gets "\\n" line endings on every OS, in either mode, whatever the prompt
-        file was saved with."""
+        given the pages the document renders to, and one that fills its page the space left;
+        can_ask, answered and request as run_note takes them). When it began; a headless run that
+        times out or fails stops the build. The agent gets "\\n" line endings on
+        every OS, in either mode, whatever the prompt file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
         # with the prompts it uses (resume-bullets, for both resume prompts) after it, since the
         # agent is locked down and can't fetch them from the prompt library itself
@@ -2759,6 +2837,7 @@ class _Job:
             drafted=self.drafted if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
+            space=space,
             standard_layout=self.standard_layout,
             style_only=self.survey is not None,
             can_ask=can_ask,
@@ -2779,9 +2858,12 @@ class _Job:
             self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
             self.replies.append((kind, None))
         else:  # a folder per run, so the letter run keeps the resume run's logs
-            suffix = (
-                "-fit" if fit_pages is not None else "-answered" if answered is not None else ""
-            )
+            if space is not None:
+                suffix = "-fill"
+            elif fit_pages is not None:
+                suffix = "-fit"
+            else:
+                suffix = "-answered" if answered is not None else ""
             log_dir = work / f"{kind}{suffix}"
             timeout = self.opts.timeout
             res = self.runner.headless(self.opts.agent, text, self.folder, log_dir, timeout)
@@ -2931,7 +3013,7 @@ class _Job:
                 text = "\n\n".join(draft for _, _, draft in drafts)
             else:
                 self._saved(file, start)
-                _, flag = self._fit(kind, prompt, file, sent)
+                _, flag = self._fit(kind, prompt, file, sent, fill=False)
                 if flag:
                     self.flags.append(flag)
                 text = self._final_text(file)

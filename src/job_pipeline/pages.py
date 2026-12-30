@@ -22,7 +22,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -50,6 +50,8 @@ class ExportError(Exception):
 class Rendered:
     pages: int
     by: str  # the exporter that rendered it
+    # inches left empty below the last page's text, above its bottom margin (None: unknown)
+    space: float | None = field(default=None, compare=False)
 
 
 def _lines(text: str) -> list[str]:
@@ -350,6 +352,29 @@ def pdf_pages(pdf: Path) -> int:
         raise ExportError(f"{pdf.name} isn't a readable PDF ({e})") from None
 
 
+def pdf_space(pdf: Path) -> float | None:
+    """The inches left empty between the last page's lowest text and its bottom margin, taken
+    to be as deep as the top one (from 0.5 to 1 inch). None for a page with no text, or one
+    that can't be measured: the page count still stands."""
+    spots: list[tuple[float, float]] = []  # each piece of text's baseline and height, in points
+
+    def visit(text, cm, tm, _font, size):
+        if text.strip():
+            baseline = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+            spots.append((baseline, abs(size * (tm[2] * cm[1] + tm[3] * cm[3]))))
+
+    try:
+        page = PdfReader(pdf).pages[-1]
+        page.extract_text(visitor_text=visit)
+        bottom, top = float(page.mediabox.bottom), float(page.mediabox.top)
+    except Exception:  # pypdf raises many kinds on odd content, and this is only a measure
+        return None
+    if not spots:
+        return None
+    margin = min(max(top - max(y + height for y, height in spots), 36), 72)
+    return max(0.0, (min(y for y, _ in spots) - bottom - margin) / 72)
+
+
 def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Rendered:
     """docx's page count, from the first exporter that renders a copy of it. Unavailable when
     none is installed; ExportError, with each one's reason, when every installed one fails."""
@@ -375,7 +400,7 @@ def render(
             out.mkdir()
             try:
                 pdf = export(copy, out)
-                rendered = Rendered(pdf_pages(pdf), name)
+                rendered = Rendered(pdf_pages(pdf), name, pdf_space(pdf))
                 if keep is not None:
                     shutil.copyfile(pdf, keep)
                 return rendered

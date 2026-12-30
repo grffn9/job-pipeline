@@ -59,6 +59,35 @@ def test_pdf_pages_counts_the_pages_of_a_pdf(tmp_path):
     assert pages.pdf_pages(write_pdf(tmp_path / "b.pdf", 3)) == 3
 
 
+def test_pdf_space_measures_what_is_empty_above_the_bottom_margin(tmp_path):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    def space(*baselines: int) -> float | None:
+        writer = PdfWriter()
+        page = writer.add_blank_page(612, 792)
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })  # fmt: skip
+        fonts = DictionaryObject({NameObject("/F1"): font})
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): fonts})
+        lines = (f"BT /F1 12 Tf 1 0 0 1 72 {y} Tm (Line) Tj ET" for y in baselines)
+        stream = DecodedStreamObject()
+        stream.set_data("\n".join(lines).encode())
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        with (tmp_path / "a.pdf").open("wb") as f:
+            writer.write(f)
+        return pages.pdf_space(tmp_path / "a.pdf")
+
+    assert space(708, 360) == pytest.approx(4)  # a 1 inch margin above, so 1 below
+    assert space(744, 36) == pytest.approx(0)
+    assert space() is None
+    (tmp_path / "bad.pdf").write_bytes(b"not a pdf")
+    assert pages.pdf_space(tmp_path / "bad.pdf") is None
+
+
 def test_an_unreadable_pdf_is_an_export_error(tmp_path):
     bad = tmp_path / "bad.pdf"
     bad.write_bytes(b"not a pdf")
