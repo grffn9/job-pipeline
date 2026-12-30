@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import logging
 import os
 import re
@@ -58,6 +59,7 @@ from . import (
     apply,
     docx_page,
     docx_write,
+    field_conventions,
     from_survey,
     onboarding,
     pages,
@@ -68,6 +70,7 @@ from . import (
 )
 from .db import DBError, JobDB, JobNotFound, NoDatabase
 from .llm import AI_SETUP_REQUIRED, NO_AI, AISetupRequired, LLMError, extract_json
+from .prefs import PrefsError, load_prefs
 from .previews import ApprovalRequired, PacketChanged, Previews, answer_sections
 
 __all__ = [
@@ -1667,8 +1670,9 @@ def replace_document(
     bytes (or base64 text)}``, and the answer is the preview with ``replaced``: ``{"piece",
     "file", "pages"}``. Its PDF is made first, for the review to show, so a document that won't
     convert replaces nothing; without an exporter pages is None. One that could read anything
-    outside itself is refused before it is opened (docx_page.reads_outside). Refused (409) for a
-    job already applied to."""
+    outside itself is refused before it is opened (docx_page.reads_outside). What the review lists
+    to check about its blanks and page length is then the new file's (apply.refresh_checks).
+    Refused (409) for a job already applied to."""
 
     def work() -> Result:
         root = Path(folder)
@@ -1735,12 +1739,57 @@ def replace_document(
                 apply.note_replaced(packet_dir, row, piece, shown)
             except OSError:
                 log.warning("couldn't note job %s's replaced %s", job_id, label, exc_info=True)
+            try:
+                apply.refresh_checks(
+                    packet_dir,
+                    piece,
+                    limit=_page_limit(root, piece),
+                    count=count,
+                    unmatched=_unmatched(target, exporters) if count is not None else (),
+                    count_before=_known_pages(cache, based_on[piece]),
+                )
+            except (OSError, ValueError):
+                log.warning("couldn't refresh job %s's review checks", job_id, exc_info=True)
 
         preview = _sanitize_preview(cache.preview(packet_dir, job=row))
         replaced = {"piece": piece, "file": target.name, "pages": count}
         return HTTPStatus.OK, preview | {"replaced": replaced}
 
     return _handle(work)
+
+
+def _page_limit(root: Path, piece: str) -> int | None:
+    """The pages a build holds the piece to: 1, or what the conventions of the person's field allow
+    a resume (None: any number), told by the survey, else by prefs.yaml."""
+    if piece != "resume":
+        return 1
+    try:
+        answers = onboarding.Onboarding(root / "onboarding").answers()
+    except (onboarding.OnboardingError, OSError):
+        answers = {}
+    path = root / "prefs.yaml"
+    if not answers.get("fields") and path.is_file():
+        try:
+            prefs = load_prefs(path)
+            answers = field_conventions.answers_from_prefs(prefs.fields, prefs.certifications)
+        except (PrefsError, OSError):
+            pass
+    return field_conventions.for_answers(answers).max_pages
+
+
+def _unmatched(docx: Path, exporters: Mapping[str, pages.Exporter] | None) -> tuple[str, ...]:
+    """The fonts that make docx's page count a guess, when LibreOffice made it (pages.render)."""
+    used = pages.EXPORTERS if exporters is None else exporters
+    return pages.unmatched_fonts(docx) if pages.libreoffice in used.values() else ()
+
+
+def _known_pages(cache: Previews, data: bytes | None) -> int | None:
+    """The page count of a document whose PDF the review already made; None for any other."""
+    pdf = cache.cached(hashlib.sha256(data or b"").hexdigest())
+    try:
+        return pages.pdf_pages(pdf) if pdf else None
+    except pages.ExportError:
+        return None
 
 
 def _check_document(data: bytes, shown: str) -> None:

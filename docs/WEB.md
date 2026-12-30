@@ -207,8 +207,9 @@ packet's documents and say so, also when you mark it while the AI is still worki
 To edit a resume or cover letter yourself, download it from the review, change it in Word, and
 choose the .docx under **Edited it yourself?**. It replaces the saved version, keeping your
 formatting and the packet's file name, and the review shows its new PDF and says how many pages it
-runs to. The version it replaced goes to `old-revisions/`, so **Undo last change** puts it back, and
-an approved packet needs approving again. Nothing is replaced when the file won't convert to a PDF
+runs to. What the review lists to check about that document's blanks and page length is then the new
+file's; everything else on the list stays. The version it replaced goes to `old-revisions/`, so
+**Undo last change** puts it back, with what the list said of it, and an approved packet needs approving again. Nothing is replaced when the file won't convert to a PDF
 or takes a picture, text or template from outside itself, or while a run is on the packet; the
 section is hidden for a job you have marked applied.
 The AI builder writes for the job's posting: the one saved in the packet, else the one it reads again from the
