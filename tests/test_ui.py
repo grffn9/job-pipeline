@@ -9646,6 +9646,38 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     page.wait_for_selector("#review-dialog", state="hidden")
 
 
+@pytest.mark.parametrize("size", [(1440, 900), (1100, 620), (390, 800)])
+def test_the_reviews_lower_sections_never_overlap_or_hide_its_buttons(site, browser, size):
+    packet(site)
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-dialog", state="visible")
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    for summary in page.query_selector_all("#review-packet summary"):
+        summary.click()
+    found = page.evaluate(
+        """() => {
+          const box = (s) => document.querySelector(s).getBoundingClientRect();
+          const text = document.querySelector("#review-packet-text");
+          const dialog = box("#review-dialog");
+          return {
+            clipped: text.scrollHeight - text.clientHeight,
+            order: ["#review-packet-text", "#packet-revise-form", ".review-actions"]
+              .map(box).every((b, i, all) => !i || i === 2 || b.top >= all[i - 1].bottom),
+            wide: document.querySelector(".review").scrollWidth
+              - document.querySelector(".review").clientWidth,
+            footer: ["#review-approve", "#review-zip"]
+              .every((s) => box(s).top >= dialog.top && box(s).bottom <= dialog.bottom),
+          };
+        }"""
+    )
+    assert found["clipped"] <= 0  # the plain text is whole, not a sliver of its first line
+    assert found["order"]
+    assert found["wide"] <= 0
+    if size[0] > 760:  # a phone scrolls the whole review instead
+        assert found["footer"]  # approving and downloading stay in view
+
+
 def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, browser):
     """A real browser loads a frame again whenever it is put back in the page, losing the
     reader's place. Headless browsers may have no PDF viewer, so each PDF the server sends is
