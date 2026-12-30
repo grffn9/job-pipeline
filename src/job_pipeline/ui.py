@@ -1975,6 +1975,8 @@ PACKET_AI_POSTS = frozenset(
     {"/api/review/generate", "/api/review/revise", "/api/review/tailor", "/api/review/questions"}
 )
 PACKET_UPLOAD = "/api/review/upload"  # a resume/CV, as raw bytes (X-File-Name) or JSON base64
+# The person's own edit of a packet document: raw bytes (X-File-Name) for ?job_id= and &piece=
+PACKET_REPLACE = "/api/review/replace"
 SET_UP_GETS = (
     frozenset(
         {
@@ -2996,6 +2998,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == PACKET_UPLOAD:
             self._packet_upload()
             return
+        if path == PACKET_REPLACE:
+            self._packet_replace()
+            return
         body = self._body()
         if path.startswith(("/api/auth/", "/api/users/")) and self._auth_post(path, body):
             return
@@ -3201,6 +3206,8 @@ class Handler(BaseHTTPRequestHandler):
             status, body = handler(
                 folder, {**payload, "approved_by": who}, exporters=exporters, working=working
             )  # fmt: skip
+        elif path == PACKET_REPLACE:
+            status, body = handler(folder, payload, exporters=exporters, working=working)
         elif path == "/api/review/packet.zip":
             self._send_archive(folder, payload, exporters)
             return
@@ -3219,6 +3226,14 @@ class Handler(BaseHTTPRequestHandler):
             payload = {"name": name, "data": data}
         status, body = packet_api.upload_resume(self._ws().account_folder(), payload)
         self._json(body, status)
+
+    def _packet_replace(self) -> None:
+        """The person's own edited .docx in place of a document of the signed-in account's
+        packet: the raw file, for the job_id and piece the address names."""
+        query = parse_qs(self.path.partition("?")[2])
+        asked = {k: query[k][-1] for k in ("job_id", "piece") if k in query}
+        name, data = self._file_body()
+        self._packets(PACKET_REPLACE, {**asked, "name": name, "data": data})
 
     def _send_archive(self, folder: Path, payload: dict, exporters) -> None:
         """The approved packet archive as a download; anything else the handler says (an

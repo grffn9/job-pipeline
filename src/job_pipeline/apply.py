@@ -1617,6 +1617,15 @@ def _add_revisions(folder: Path, row: dict, lines: list[str]) -> None:
     _write_plain(path, text + "\n" + "\n".join(lines) + "\n")
 
 
+def note_replaced(
+    folder: Path, row: dict, piece: str, name: str, today: date | None = None
+) -> None:
+    """Note in the packet's notes.md that the person put their own file (name) in place of piece."""
+    day = (today or date.today()).isoformat()
+    name = " ".join(name.split())
+    _add_revisions(folder, row, [f"- {day} {piece}: replaced with your own file, {name}"])
+
+
 def undo(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
     """Put back the version of one piece of a job's built packet that its last revision
     replaced, from the page's review, and note the undo in notes.md; each undo steps back one

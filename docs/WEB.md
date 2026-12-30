@@ -204,7 +204,14 @@ approved and the review shows the new version to read first. For a job you
 have marked applied, or moved further on, the builder and **Revise with AI** change none of the
 packet's documents and say so, also when you mark it while the AI is still working on a change.
 **Undo last change** still works, to take back an earlier one.
-It writes for the job's posting: the one saved in the packet, else the one it reads again from the
+To edit a resume or cover letter yourself, download it from the review, change it in Word, and
+choose the .docx under **Edited it yourself?**. It replaces the saved version, keeping your
+formatting and the packet's file name, and the review shows its new PDF and says how many pages it
+runs to. The version it replaced goes to `old-revisions/`, so **Undo last change** puts it back, and
+an approved packet needs approving again. Nothing is replaced when the file won't convert to a PDF
+or takes a picture, text or template from outside itself, or while a run is on the packet; the
+section is hidden for a job you have marked applied.
+The AI builder writes for the job's posting: the one saved in the packet, else the one it reads again from the
 job's link, and when neither can be read it says so and writes nothing.
 Its **Revise
 packet** rebuilds a resume or cover letter from its text, so the document's formatting is replaced

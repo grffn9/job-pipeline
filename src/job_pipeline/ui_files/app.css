@@ -2002,6 +2002,10 @@ dialog h2 {
   font-size: 15px;
 }
 
+.review-add input[type="file"] {
+  max-width: 100%;
+}
+
 .review-add select {
   justify-self: start;
 }

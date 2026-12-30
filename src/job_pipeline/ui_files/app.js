@@ -80,6 +80,7 @@ const state = {
   answered: new Set(), // "run:ask" rounds sent, which read as running until the run moves on
   questionDrafts: {}, // each job's custom application questions typed in the review, by job id
   review: null, // the packet open for review: {id, data, piece}
+  replacing: new Set(), // ids of the jobs whose document is being replaced with the person's own
   packetBusy: new Set(), // ids of the jobs whose packet's revision or approval request is out
   scan: null,
   discover: null, // the account's online discovery run, as /api/discover last gave it
@@ -2462,7 +2463,7 @@ async function openReview(job) {
       $("#review-add-details").value = "";
     }
     reviewTextOf = r.id;
-    for (const slot of ["#review-error", "#packet-revise-error", "#review-add-error"]) $(slot).hidden = true;
+    for (const slot of ["#review-error", "#packet-revise-error", "#review-add-error", "#review-replace-error"]) $(slot).hidden = true;
     openDialog($("#review-dialog")); // open first: a Word page is laid out by measuring it
     renderReview();
   } catch (e) {
@@ -2542,6 +2543,7 @@ function renderReview() {
         onclick: () => {
           r.piece = p.piece;
           $("#review-error").hidden = true;
+          $("#review-replace-error").hidden = true;
           renderReview();
         },
       }),
@@ -2616,6 +2618,9 @@ function renderReview() {
   remove.textContent = piece ? `Remove this ${piece.label.toLowerCase()}` : "";
   $("#review-form").hidden = !piece || Boolean(piece.follows); // one made from another piece changes with it
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
+  const own = canReplace(r, piece);
+  $("#review-replace").hidden = !own;
+  $("#review-replace-label").textContent = own ? `Your edited ${piece.label.toLowerCase()} (.docx)` : "";
   $("#review-applied").hidden = data.status !== "ready";
   renderReviewAdd();
   renderReviewBusy();
@@ -2699,6 +2704,31 @@ function renderPacketBuild(r) {
   );
 }
 
+// Send a file's own bytes: the server's answer, or null once signed out (the page is leaving).
+async function sendFile(path, file) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent(String(file.name || "")),
+      "X-Job-Pipeline-Token": TOKEN,
+    },
+    body: file,
+  });
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch {
+    // not JSON
+  }
+  if (resp.status === 401) {
+    location.assign("/signin");
+    return null;
+  }
+  if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+  return data;
+}
+
 async function uploadResume(file) {
   const r = state.review;
   if (!r || !file) return;
@@ -2716,27 +2746,8 @@ async function uploadResume(file) {
   renderPacketBuild(r);
   const current = () => state.review === r && r.uploadSeq === seq;
   try {
-    const resp = await fetch("/api/review/upload", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "X-File-Name": encodeURIComponent(name),
-        "X-Job-Pipeline-Token": TOKEN,
-      },
-      body: file,
-    });
-    let data = {};
-    try {
-      data = await resp.json();
-    } catch {
-      // not JSON
-    }
-    if (resp.status === 401) {
-      location.assign("/signin");
-      return;
-    }
-    if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
-    if (!current()) return;
+    const data = await sendFile("/api/review/upload", file);
+    if (!data || !current()) return;
     r.upload = { upload_id: data.upload_id, name: data.name || name };
   } catch (e) {
     if (current()) packetBuildError(`Couldn't upload ${name}: ${e.message}`);
@@ -2875,6 +2886,10 @@ function renderPacketButtons() {
   if (!r) return;
   const busy = state.packetBusy.has(r.id);
   $("#packet-revise-submit").disabled = busy;
+  $("#review-replace-file").disabled = busy || state.active.has(r.id);
+  const replacing = $("#review-replace-status");
+  replacing.textContent = state.replacing.has(r.id) ? "Uploading your document and making its PDF…" : "";
+  replacing.hidden = !replacing.textContent;
   $("#review-approve").disabled = busy || Boolean(r.packet && r.packet.approved);
 }
 
@@ -3674,6 +3689,7 @@ function renderReviewBusy() {
   $("#review-revise").title = state.agent ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a) || Boolean(kept);
   $("#review-undo").disabled = Boolean(a);
+  renderPacketButtons();
   $("#review-remove").disabled = Boolean(a);
   $("#review-add-submit").disabled = Boolean(a) || !state.agent;
   $("#review-add-submit").title = state.agent ? "" : applyBlocked({ status: "ready" });
@@ -3711,6 +3727,42 @@ async function revisePiece(event) {
     await tellIfEnded(r, "revise", known);
   } catch (e) {
     reviewFailed(r, "#review-error", `Couldn't ask for that change: ${e.message}`);
+  }
+}
+
+// Edited it yourself?: a resume or cover letter the person may replace with their own .docx (not
+// answers, nor a document made from another piece, nor what an applied job was sent with).
+function canReplace(r, piece) {
+  return Boolean(piece) && ["resume", "letter"].includes(piece.piece) && !r.data.kept;
+}
+
+async function replacePiece(file) {
+  const r = state.review;
+  const piece = r && r.data.pieces.find((p) => p.piece === r.piece);
+  if (!file || !canReplace(r, piece) || state.packetBusy.has(r.id)) return;
+  const what = piece.label.toLowerCase();
+  $("#review-replace-error").hidden = true;
+  if (!file.name.toLowerCase().endsWith(".docx")) {
+    reviewFailed(r, "#review-replace-error", `'${file.name}' isn't a Word document: choose a .docx`);
+    return;
+  }
+  r.done = null;
+  renderReviewBusy();
+  state.replacing.add(r.id);
+  setPacketBusy(r.id, true);
+  try {
+    const data = await sendFile(`/api/review/replace?job_id=${r.id}&piece=${piece.piece}`, file);
+    if (!data || !reviewOpenFor(r.id)) return;
+    const n = data.replaced ? data.replaced.pages : null;
+    const length = n ? ` Its PDF is ${n} page${n === 1 ? "" : "s"}.` : "";
+    // the review may have been closed and opened again since: say it in the one open now
+    state.review.done = `Replaced your ${what} with ${file.name}.${length} Read it, then approve the packet again.`;
+    await reloadReview();
+  } catch (e) {
+    reviewFailed(r, "#review-replace-error", `Couldn't replace your ${what}: ${e.message}`);
+  } finally {
+    state.replacing.delete(r.id);
+    setPacketBusy(r.id, false);
   }
 }
 
@@ -6018,6 +6070,11 @@ function wire() {
   });
   $("#packet-answer").addEventListener("click", answerQuestions);
   $("#review-undo").addEventListener("click", undoPiece);
+  $("#review-replace-file").addEventListener("change", (event) => {
+    const input = event.target;
+    replacePiece(input.files && input.files[0]);
+    input.value = ""; // the same file can be chosen again
+  });
   $("#review-remove").addEventListener("click", removePiece);
   $("#review-add-form").addEventListener("submit", addPiece);
   $("#review-add-piece").addEventListener("change", (e) => {

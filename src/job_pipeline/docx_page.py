@@ -260,6 +260,74 @@ _MAX_FILE = 200 * 1024 * 1024  # and the whole file, whose fonts may be large
 UNREADABLE = (OSError, zipfile.BadZipFile, zlib.error, LookupError, RuntimeError, EOFError)
 
 
+# Fields that have Word or LibreOffice read another file or address as the document opens.
+_READING_FIELD = re.compile(
+    r"\s*(?:INCLUDE\w*|IMPORT|LINK|DDE|DDEAUTO|DATABASE|RD)(?![A-Z])", re.IGNORECASE
+)
+
+
+def reads_outside(docx: Path) -> bool:
+    """Whether opening docx could read something outside the file: a linked picture, object or
+    template, an embedded web page (which may link its own) or a field that includes another
+    file. A document from outside is never rendered on the server when it could. A hyperlink
+    reads nothing until it is clicked, and a template on the author's own disk, which Word notes
+    in any document made from one, isn't there to read. ValueError when docx can't be read."""
+    try:
+        with zipfile.ZipFile(docx) as z:
+            if sum(info.file_size for info in z.infolist()) > _MAX_FILE:
+                raise zipfile.BadZipFile("it unpacks to too much")
+            for name in z.namelist():
+                low = name.lower()
+                if low.endswith(".rels"):
+                    root = ElementTree.fromstring(unpacked(z, name, MAX_XML))
+                    if any(_reads_target(rel) for rel in root.iter()):
+                        return True
+                elif low.endswith(".svg"):
+                    root = ElementTree.fromstring(unpacked(z, name, MAX_XML))
+                    if any(_links_out(elem) for elem in root.iter()):
+                        return True
+                elif low.startswith("word/") and low.endswith(".xml"):
+                    root = ElementTree.fromstring(unpacked(z, name, MAX_XML))
+                    if any(_READING_FIELD.match(code) for code in _field_codes(root)):
+                        return True
+    except (*UNREADABLE, ElementTree.ParseError, ValueError) as e:
+        raise ValueError(f"Not a readable .docx: {e}") from e
+    return False
+
+
+def _reads_target(rel: ElementTree.Element) -> bool:
+    """Whether a relationship has the document read what it points to, outside the file."""
+    kind = (rel.get("Type") or "").rsplit("/", 1)[-1].lower()
+    if kind == "afchunk":
+        return True
+    if (rel.get("TargetMode") or "").lower() != "external" or kind == "hyperlink":
+        return False
+    target = (rel.get("Target") or "").strip().lower()
+    # file://server/share is another computer's
+    on_disk = target.startswith("file:///") and not target.startswith("file:////")
+    return not (kind == "attachedtemplate" and on_disk)
+
+
+def _links_out(elem: ElementTree.Element) -> bool:
+    """Whether an SVG element links anything but a part of its own file or data in the link."""
+    links = (v.strip().lower() for k, v in elem.attrib.items() if k.rsplit("}", 1)[-1] == "href")
+    return any(link and not link.startswith(("#", "data:")) for link in links)
+
+
+def _field_codes(root: ElementTree.Element) -> Iterator[str]:
+    """Each field's code in a part. Word may split one over several runs, after its begin mark."""
+    code = ""
+    for elem in root.iter():
+        if elem.tag == f"{_W}fldSimple":
+            yield elem.get(f"{_W}instr") or ""
+        elif elem.tag == f"{_W}fldChar":
+            yield code
+            code = ""
+        elif elem.tag == f"{_W}instrText":
+            code += elem.text or ""
+    yield code
+
+
 def rewrite(docx: Path, name: str, change: Callable[[bytes], bytes]) -> bool:
     """Replace one part of docx with what change makes of it, keeping every other part's bytes:
     whether that changed anything. One of UNREADABLE when it can't, and docx is as it was."""

@@ -9777,6 +9777,30 @@ def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, br
     assert loads == ["resume.pdf", "letter.pdf", "resume.pdf", "resume.pdf"]
 
 
+def test_a_document_edited_by_hand_replaces_the_packets_from_the_review(site, browser, tmp_path):
+    from test_apply_build import write_docx
+
+    folder = packet(site)
+    with_pdfs(site)
+    edited = tmp_path / "My edit.docx"
+    write_docx(edited, ["Jane Doe", "Edited by hand"])
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("iframe.review-pdf")
+    before = page.get_attribute("iframe.review-pdf", "src")
+    page.set_input_files("#review-replace-file", edited)
+    page.wait_for_selector("#review-busy:has-text('Replaced your resume with My edit.docx.')")
+    page.wait_for_function(
+        "(old) => document.querySelector('iframe.review-pdf')?.getAttribute('src') !== old"
+        " && document.querySelector('iframe.review-pdf')",
+        arg=before,
+    )  # the new version's PDF
+    assert (folder / "4_Acme_AI_Resume.docx").read_bytes() == edited.read_bytes()
+    assert page.is_visible("#review-undo")
+    page.click("#review-tabs button[data-piece='answers']")
+    assert page.is_hidden("#review-replace")
+
+
 def test_a_requirement_the_build_missed_is_added_from_the_review(site, browser):
     packet(site, letter=False, answers=False)
     page = jobs_page(site, browser)
@@ -11929,6 +11953,24 @@ def test_a_resume_upload_refuses_other_types_and_big_files_without_paths(site):
     assert status == 413
     plain = upload_headers(site, kind="text/plain")
     assert call(site, "POST", "/api/review/upload", headers=plain, raw=b"x")[0] == 415
+
+
+def test_an_edited_document_uploads_as_raw_bytes_and_replaces_the_packets(site, tmp_path):
+    from test_apply_build import write_docx
+
+    folder = packet(site)
+    file = apply.piece_file(folder, "resume")
+    edited = tmp_path / "edited.docx"
+    write_docx(edited, ["Jane Doe", "Edited by hand"])
+    path = f"/api/review/replace?job_id={site.ids.ready}&piece=resume"
+    headers = upload_headers(site, "My%20edit.docx")
+    status, _, data = call(site, "POST", path, headers=headers, raw=edited.read_bytes())
+    assert status == 200 and data["replaced"]["file"] == file
+    assert (folder / file).read_bytes() == edited.read_bytes()
+    review = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert next(p for p in review["pieces"] if p["piece"] == "resume")["undo"] is True
+    unsigned = {k: v for k, v in headers.items() if k != "X-Job-Pipeline-Token"}
+    assert call(site, "POST", path, headers=unsigned, raw=b"x")[0] == 403
 
 
 def test_a_resume_upload_needs_the_page_token(site):

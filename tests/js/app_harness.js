@@ -66,7 +66,8 @@
 // `confirm` is what window.confirm answers (false unless given).
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
-// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
+// review, {tab: piece} picks a piece, {ownDocument: file} chooses your own .docx for it
+// (`reviewReplace` in the output), {revise: text} asks the AI to change it, "undo" presses
 // Undo last change, "remove" presses the button that removes a piece added from the review
 // (`reviewRemove` in the output: whether it is shown and disabled, and its text),
 // {add: piece, details} picks that piece under Found another application requirement?, types
@@ -576,6 +577,11 @@ async function main() {
       input.files = [action.upload];
       input.fire("change");
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action.ownDocument !== undefined) {
+      const input = node("review-replace-file");
+      input.files = [action.ownDocument];
+      input.fire("change");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.release !== undefined) {
       holding.find((x) => x.path === action.release && x.n === action.n).resolve();
       for (let i = 0; i < 10; i++) await tick();
@@ -1029,6 +1035,13 @@ async function main() {
       interviewSetupLinks: [...node("interview-ai-setup-link").walk()].filter((n) => n.attrs.href).map((n) => n.attrs.href),
       reviewForm: !node("review-form").hidden,
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
+      reviewReplace: {
+        shown: !node("review-replace").hidden,
+        disabled: Boolean(node("review-replace-file").disabled),
+        label: node("review-replace-label").textContent,
+        status: node("review-replace-status").textContent,
+        error: node("review-replace-error").hidden ? "" : node("review-replace-error").textContent,
+      },
       reviewRemove: {
         shown: !node("review-remove").hidden,
         disabled: Boolean(node("review-remove").disabled),
