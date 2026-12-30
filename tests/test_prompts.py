@@ -342,6 +342,17 @@ def test_the_profile_resume_prompt_writes_its_bullets_with_resume_bullets():
     assert "{{" not in text
 
 
+@pytest.mark.parametrize("name", ["profile-resume", "tailor-resume"])
+def test_the_resume_prompts_keep_bullets_about_the_same_work_together(name):
+    # ordered by strength alone, an entry went grader, office hours, then the grader again
+    text, _ = prompts.compose(prompts.bundled_prompts()[name], {"name": "X"}, None)
+    assert "keep every bullet about the same project or duty together" in text
+    assert "finish one group before starting the next" in text
+    assert "STAR" in text
+    assert "Order bullets by relevance, strongest first" not in text
+    assert "Order by impact, strongest first" not in text
+
+
 def shipped_from(folder, files):
     """Bundled prompts read from a folder of their own, so a test controls what ships."""
     for name, text in files.items():
