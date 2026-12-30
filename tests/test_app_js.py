@@ -1235,6 +1235,67 @@ def test_undo_waits_while_a_run_works_on_the_packet():
     assert shown["reviewUndo"] == {"shown": True, "disabled": True}
 
 
+REPLACE = "/api/review/replace?job_id=12&piece=resume"
+MY_EDIT = {"ownDocument": {"name": "Mine.docx"}}
+
+
+def replace_views(**kw):
+    out = review_views(**kw)
+    out[REPLACE] = {"replaced": {"piece": "resume", "file": "12_Acme_Resume.docx", "pages": 2}}
+    return out
+
+
+def test_your_own_edited_document_replaces_the_piece_shown():
+    shown = run_page(replace_views(), actions=[OPEN_REVIEW, MY_EDIT])
+    sent = [c for c in shown["calls"] if c["path"] == REPLACE]
+    assert [c["body"] for c in sent] == [{"file": "Mine.docx"}]
+    assert sent[0]["headers"]["X-File-Name"] == "Mine.docx"
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/12"]) == 2  # reloaded
+    said = " ".join(shown["text"])
+    assert "Replaced your resume with Mine.docx. Its PDF is 2 pages." in said
+    assert shown["reviewReplace"] == {"shown": True, "disabled": False, "status": "", "error": "",
+                                      "label": "Your edited resume (.docx)"}  # fmt: skip
+
+
+def test_replacing_says_it_is_working_and_blocks_approving_meanwhile():
+    shown = run_page(replace_views(approved=False), pending=[REPLACE],
+                     actions=[OPEN_REVIEW, MY_EDIT, MY_EDIT, "approve"])  # fmt: skip
+    assert len([c for c in shown["calls"] if c["path"] == REPLACE]) == 1
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/approve"]
+    assert shown["reviewReplace"]["disabled"] is True
+    assert "making its PDF" in shown["reviewReplace"]["status"]
+
+
+def test_a_refused_document_says_why():
+    shown = run_page(replace_views(), failing={REPLACE: "it couldn't be made into a PDF"},
+                     actions=[OPEN_REVIEW, MY_EDIT])  # fmt: skip
+    why = "Couldn't replace your resume: it couldn't be made into a PDF"
+    assert shown["reviewReplace"]["error"] == why
+    assert shown["reviewReplace"]["disabled"] is False
+
+
+def test_only_a_docx_is_sent():
+    shown = run_page(replace_views(), actions=[OPEN_REVIEW, {"ownDocument": {"name": "cv.pdf"}}])
+    assert not [c for c in shown["calls"] if c["path"] == REPLACE]
+    assert "isn't a Word document" in shown["reviewReplace"]["error"]
+
+
+def test_replacing_is_off_for_answers_and_for_a_job_applied_to():
+    views = replace_views()
+    answers = {"piece": "answers", "label": "Essay answers", "file": "answers.md", "text": "Hi"}
+    views["/api/review/12"] = {**REVIEW, "pieces": [*REVIEW["pieces"], answers]}
+    shown = run_page(views, actions=[OPEN_REVIEW, {"tab": "answers"}])
+    assert shown["reviewReplace"]["shown"] is False
+    views["/api/review/12"] = {**REVIEW, "status": "applied", "kept": "#12 is marked applied"}
+    assert run_page(views, actions=[OPEN_REVIEW])["reviewReplace"]["shown"] is False
+
+
+def test_replacing_waits_while_a_run_works_on_the_packet():
+    revising = run(2, [12], "running", what="revise", job=12, step="Revising your letter")
+    shown = run_page(replace_views(runs=[revising]), actions=[OPEN_REVIEW])
+    assert shown["reviewReplace"]["disabled"] is True
+
+
 def revision_views(after_results: dict, state: str = "done") -> dict:
     """The review's job with a revision running, then ended with after_results by the poll."""
     out = review_views()

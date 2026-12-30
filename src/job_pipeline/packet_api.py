@@ -22,8 +22,8 @@ data through the router's tool-free ``read_posting`` task, and nothing here logs
 
 The handlers that write a packet, and ``approve_packet``, share its folder with ``apply``: they
 answer 409 and change nothing while a run is queued for the job (``working``) or holds the
-packet's ``.lock``, which they take themselves for the write only, never while the AI answers
-(``_writing``). A piece they replace is kept for undo (``apply.replacing``).
+packet's ``.lock``, which they take themselves for the write only, never while the AI answers or
+a PDF is made (``_writing``). A piece they replace is kept for undo (``apply.replacing``).
 
 Every prompt holds the job's posting: the request's ``posting_text``, else the one saved in the
 packet, else what ``read_posting(job row) -> str`` reads again. With none of them the handlers
@@ -89,6 +89,7 @@ __all__ = [
     "export_archive",
     "generate_packet",
     "preview_packet",
+    "replace_document",
     "revise_packet",
     "tailor_packet",
     "upload_resume",
@@ -102,6 +103,7 @@ PACKET_MISSING = "packet_missing"
 PACKET_CHANGED = "packet_changed"  # approve: its files aren't the ones that were shown
 POSTING_MISSING = "posting_missing"
 REVISABLE = ("resume", "letter", "answers")
+REPLACEABLE = {"resume": "resume", "letter": "cover letter"}  # by the person's own .docx
 
 Result = tuple[HTTPStatus, dict]
 AiCaller = Callable[..., str]
@@ -1652,6 +1654,113 @@ def revise_packet(
     return _handle(work)
 
 
+def replace_document(
+    folder: Path | str,
+    payload: object,
+    *,
+    exporters: Mapping[str, pages.Exporter] | None = None,
+    working: Working | None = None,
+) -> Result:
+    """``POST /api/review/replace``: put the person's own edited .docx in place of the packet's
+    resume or cover letter, byte for byte under the name the packet has for it; clears prior
+    approval. ``payload`` is ``{"job_id", "piece": resume|letter, "name": file name, "data": the
+    bytes (or base64 text)}``, and the answer is the preview with ``replaced``: ``{"piece",
+    "file", "pages"}``. Its PDF is made first, for the review to show, so a document that won't
+    convert replaces nothing; without an exporter pages is None. One that could read anything
+    outside itself is refused before it is opened (docx_page.reads_outside). Refused (409) for a
+    job already applied to."""
+
+    def work() -> Result:
+        root = Path(folder)
+        body = _payload(payload)
+        job_id = _id(body, "job_id")
+        piece = _text(body, "piece")
+        if piece not in REPLACEABLE:
+            raise _BadRequest(f"piece must be one of: {', '.join(REPLACEABLE)}")
+        label = REPLACEABLE[piece]
+        shown = resume_text.shown_name(body.get("name"))
+        if PurePosixPath(shown).suffix.lower() != ".docx":
+            raise _Refusal(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                f"'{shown or 'That file'}' isn't a Word document: send a .docx",
+            )
+        data = _upload_bytes(body)
+        if len(data) > UPLOAD_LIMIT:
+            raise _Refusal(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, _too_big())
+        if not data:
+            raise _BadRequest(f"'{shown}' is empty")
+
+        row, packet_dir = _require_packet(root, job_id)
+        _need_free(packet_dir, job_id, working)
+        _need_unsent(packet_dir, row)
+        based_on = _pieces(packet_dir, [piece])
+        if based_on[piece] is None:
+            raise _NoPacket(f"this packet has no {label} to replace")
+        if based_on[piece] == data:
+            raise _Refusal(
+                HTTPStatus.CONFLICT,
+                f"'{shown}' is the same as the {label} already saved: save your changes in "
+                "Word, then choose it again",
+            )
+        _check_document(data, shown)
+
+        cache = _previews(root, exporters=exporters)
+        try:
+            count = pages.pdf_pages(cache.pdf_of(data))
+        except pages.Unavailable:
+            count = None
+        except pages.ExportError as e:
+            log.warning("couldn't make a PDF of job %s's uploaded %s: %s", job_id, label, e)
+            raise _Refusal(
+                HTTPStatus.CONFLICT,
+                f"'{shown}' couldn't be made into a PDF, so nothing was replaced: open it in "
+                "Word, save it again as a .docx and try that one",
+            ) from None
+
+        with _writing(root, job_id, packet_dir, working, based_on) as row:
+            _need_unsent(packet_dir, row)
+            # its name now: the review names an older packet's documents as it opens
+            target = packet_dir / apply.piece_file(packet_dir, piece)
+            # Clear approval BEFORE writing so stale approvals never cover new files.
+            cache.clear_approval(packet_dir, reason="replaced")
+            try:
+                with apply.replacing(packet_dir, [target.name]):
+                    _write_bytes_atomic(target, data)
+            except PermissionError:
+                raise _Refusal(
+                    HTTPStatus.CONFLICT,
+                    f"couldn't replace {target.name}: is it open in Word?",
+                ) from None
+            try:
+                apply.note_replaced(packet_dir, row, piece, shown)
+            except OSError:
+                log.warning("couldn't note job %s's replaced %s", job_id, label, exc_info=True)
+
+        preview = _sanitize_preview(cache.preview(packet_dir, job=row))
+        replaced = {"piece": piece, "file": target.name, "pages": count}
+        return HTTPStatus.OK, preview | {"replaced": replaced}
+
+    return _handle(work)
+
+
+def _check_document(data: bytes, shown: str) -> None:
+    """Refuse (400) bytes that are no readable .docx, or one that could read outside itself."""
+    with tempfile.TemporaryDirectory(prefix="job-pipeline-replace-") as tmp:
+        path = Path(tmp) / "document.docx"
+        path.write_bytes(data)
+        try:
+            apply.docx_text(path)
+            outside = docx_page.reads_outside(path)
+        except ValueError:
+            raise _BadRequest(f"'{shown}' can't be read as a Word document") from None
+    if outside:
+        raise _BadRequest(
+            f"'{shown}' takes a picture, text or template from outside the file, which can't be "
+            "opened here: put it in the document itself (in Word, File > Info > Edit Links to "
+            "Files > Break Link), then try again"
+        )
+
+
 def approve_packet(
     folder: Path | str,
     payload: object,
@@ -1750,6 +1859,7 @@ ENDPOINTS: dict[tuple[str, str], Callable[..., Result]] = {
     ("POST", "/api/review/questions"): answer_questions,
     ("GET", "/api/review/preview"): preview_packet,
     ("POST", "/api/review/revise"): revise_packet,
+    ("POST", "/api/review/replace"): replace_document,
     ("POST", "/api/review/approve"): approve_packet,
     ("GET", "/api/review/packet.zip"): download_archive,
 }

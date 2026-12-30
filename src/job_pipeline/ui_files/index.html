@@ -446,6 +446,16 @@
             <p class="survey-error" id="review-error" role="alert" hidden></p>
             <button type="submit" id="review-revise">Revise with AI</button>
           </form>
+          <section class="review-add" id="review-replace" aria-labelledby="review-replace-title" hidden>
+            <h3 id="review-replace-title">Edited it yourself?</h3>
+            <p class="review-note muted" id="review-replace-note">Download it above, change it in
+              Word, then choose your .docx here. It replaces the saved version, and its PDF is made
+              again.</p>
+            <label for="review-replace-file" id="review-replace-label">Your edited document (.docx)</label>
+            <input type="file" id="review-replace-file" accept=".docx" aria-describedby="review-replace-note">
+            <p class="review-note" id="review-replace-status" role="status" hidden></p>
+            <p class="survey-error" id="review-replace-error" role="alert" hidden></p>
+          </section>
           <section class="review-add" id="review-add" aria-labelledby="review-add-title" hidden>
             <h3 id="review-add-title">Found another application requirement?</h3>
             <p class="review-note muted">If the application form asks for something this packet
